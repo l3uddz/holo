@@ -45,6 +45,12 @@ is `0`, holo caches non-secret last-run sizes in `backup-last-run.toml`
 next to `config.toml` so free-space checks, `backup_min_free`, `--dry-run`,
 and missing-data checks keep working when `backup_dir` is empty.
 
+holo uploads to a Google Drive remote in 128 MiB chunks, which can use
+512 MiB of memory for four files at once. On a host with little memory,
+suggest a smaller `chunk_size`, such as `32M`, under the Drive remote in the
+file that `rclone config file` names. holo keeps that value. Change that file
+only when the user asks, and never print it: it holds credentials.
+
 ## List and verify runs
 
 - `holo backup ls`: local runs, newest first.

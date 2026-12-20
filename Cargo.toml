@@ -34,6 +34,7 @@ holo-templates = { path = "crates/holo-templates", version = "0.28.0" }
 holo-tui = { path = "crates/holo-tui", version = "0.28.0" }
 holo-update = { path = "crates/holo-update", version = "0.28.0" }
 ignore = "0.4.25"
+md-5 = "0.11.0"
 minijinja = { version = "2.24.0", default-features = false, features = [
     "custom_syntax",
     "fuel",

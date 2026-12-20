@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_sys::process::{CancelHandle, kill_group, wait_exited_nowait};
 use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
@@ -84,6 +84,10 @@ impl fmt::Display for Aborted {
 }
 
 impl std::error::Error for Aborted {}
+
+/// Stops one rclone command of holo, without a signal from the user.
+#[derive(Default)]
+pub(crate) struct Stop(AtomicBool);
 
 pub(crate) struct Interrupt {
     state: Arc<State>,
@@ -209,13 +213,30 @@ impl Interrupt {
         ))
     }
 
-    pub(crate) fn spawn_rclone(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
+    /// Prevents the rclone command that has `stop` from starting, or stops
+    /// it when it runs.
+    pub(crate) fn stop_rclone(&self, stop: &Stop) {
+        // A spawn reads `stop` while it holds the tracker lock that
+        // `cancel_rclone` takes, so it either sees `stop` or is tracked.
+        stop.0.store(true, Ordering::Release);
+        cancel_rclone(&self.state, SIGTERM);
+    }
+
+    pub(crate) fn spawn_rclone(
+        &self,
+        command: &mut Command,
+        stop: Option<&Stop>,
+    ) -> Result<(Child, Ticket<'_>)> {
         let mut tracked = self
             .state
             .rclone
             .lock()
             .map_err(|_| anyhow::anyhow!("rclone tracker failed"))?;
         self.check()?;
+        ensure!(
+            !stop.is_some_and(|stop| stop.0.load(Ordering::Acquire)),
+            "rclone was stopped before it started"
+        );
         let child = command.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!("rclone is missing. Install rclone or unset backup_remote")

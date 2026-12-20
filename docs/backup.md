@@ -200,14 +200,13 @@ holo config set backup_keep_local 0
   `backup_keep_local` is `0`. If `backup_remote` is unset, holo stops before
   it stops containers, writes a run, or removes any run.
 - holo writes the local run first, uploads it, and verifies the remote copy
-  (`rclone check` or `rclone cryptcheck` and the remote `manifest.toml`
-  check). Only after verification succeeds does holo remove the local run
+  (the contents of every archive and the remote `manifest.toml`). Only after verification succeeds does holo remove the local run
   (and any older uploaded local runs or older `.partial` folders).
 - If the upload or post-upload check fails (such as a Google Drive daily
   upload limit), holo keeps the local run in `backup_dir` and warns you to
   run `holo backup upload` when the remote works. `holo backup upload`
   removes the local copy once upload and verification succeed.
-- If a pre-upload archive check fails, holo keeps every un-uploaded local
+- If an archive fails its check during the upload, holo keeps every un-uploaded local
   run, including older healthy runs, and deletes only runs already confirmed
   on the remote.
 - While `backup_keep_local` is `0`, holo saves non-secret size and app/stack
@@ -261,6 +260,25 @@ redirect, or reroute files or logs (such as `RCLONE_EXCLUDE`,
 `RCLONE_IMMUTABLE`, `RCLONE_MAX_DELETE*`, and `RCLONE_NO_CHECK_DEST`), and
 keeps backend settings such as `RCLONE_CONFIG`.
 
+rclone sends each file to Google Drive one chunk at a time and waits for a
+reply after each chunk. Its default chunk of 8 MiB makes large archives
+slow, so holo uploads with chunks of 128 MiB. rclone keeps one chunk in
+memory for each file it uploads, and uploads up to four files at once by
+default, so an upload can use 512 MiB. On a host with little memory, set a
+smaller power of two. Open the file that `rclone config file` names, and add
+`chunk_size` to the Drive remote:
+
+```ini
+[holo_backup]
+type = drive
+chunk_size = 32M
+```
+
+Keep the other lines of the remote. If you use a `crypt` remote, change the
+Drive remote under it. When any Drive remote in that file has a
+`chunk_size`, or `RCLONE_DRIVE_CHUNK_SIZE` is set in the environment of
+holo, holo does not set its own.
+
 holo copies runs into the host's folder on the remote. If you want to use
 a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
 If several hosts share a remote, set a different `hostname` on each host.
@@ -269,10 +287,13 @@ If you want to encrypt the copies, set `backup_remote` to an rclone
 `crypt` remote. rclone encrypts files before it sends them. See
 [rclone crypt](https://rclone.org/crypt/).
 
-After each upload, holo compares the remote copy with the local run. On a
-remote with hashes, such as Google Drive, it uses `rclone check`. On a
-`crypt` remote it uses `rclone cryptcheck`, which needs a remote with
-hashes under the `crypt` remote. If rclone can compare only sizes, holo
+After each upload, holo compares the remote copy with the local run. If the
+remote has an MD5 for each file, as Google Drive does, holo compares it with
+the MD5 of the local archive. holo computes that during the upload, so it
+does not read the archives again. On a remote with other hashes, it uses
+`rclone check`, which reads the local archives again. On a `crypt` remote it
+uses `rclone cryptcheck`, which needs a remote with hashes under the `crypt`
+remote. If rclone can compare only sizes, holo
 warns once. This also happens on a remote that lists a hash but has none
 for some files, such as a Swift object above its 5 GiB chunk size.
 
@@ -282,9 +303,12 @@ count. When an upload fails, holo keeps the local runs that still belong
 on the remote and tries again after the next backup. If an upload or
 removal fails, the command exits with 1 after it tries the other runs.
 
-Before each upload, holo checks every archive of the run against the
-SHA-256 in its manifest. A run whose archives changed since the backup is
-not uploaded, so it never replaces an older good run on the remote.
+During each upload, holo checks every archive of the run against the
+SHA-256 in its manifest. If an archive changed since the backup, holo stops
+the upload and removes what it copied. The run does not count as uploaded,
+so it never replaces an older good run on the remote. If an earlier upload
+of the run stopped part way, holo checks the archives before it copies
+more, so a damaged archive never replaces a good one on the remote.
 
 To retry uploads without writing a new run, use `holo backup upload`.
 It also removes old runs under the same rules as `holo backup create`.
@@ -768,9 +792,11 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   removal stopped half way. holo finishes a removal on the next upload or
   backup: before it deletes a run, it renames the run's `manifest.toml` to
   `holo-expiring`, deletes the other files, and deletes that file last.
-  Later runs finish every folder that still has it. holo
-  never deletes an incomplete upload. A later upload of the same local run
-  completes it. Otherwise remove it with `rclone purge`.
+  Later runs finish every folder that still has it. holo removes an
+  incomplete upload only right after it stops that upload because an archive
+  failed its check. If that removal fails, holo warns and the folder stays.
+  Otherwise a later upload of the same local run completes the folder. If you
+  do not need the folder, remove it with `rclone purge`.
 - If an upload fails on every try with `md5 differ` or `hashes differ`,
   the remote run folder holds an archive with the right size and time but
   other bytes, and rclone does not copy it again. Remove that folder with

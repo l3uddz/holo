@@ -23,6 +23,7 @@ holo-http.workspace = true
 holo-log.workspace = true
 holo-sys.workspace = true
 ignore.workspace = true
+md-5.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

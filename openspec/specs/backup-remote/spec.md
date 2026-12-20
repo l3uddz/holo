@@ -129,9 +129,31 @@ holo SHALL run rclone with `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` unless that 
 - **WHEN** holo runs rclone
 - **THEN** rclone gets `false`
 
+### Requirement: Google Drive chunk size
+
+holo SHALL run the `rclone copy` of an upload with `RCLONE_DRIVE_CHUNK_SIZE=128M`, unless that variable is set in holo's environment or a remote of type `drive` in the output of `rclone config redacted` sets `chunk_size`. In those cases, and when rclone cannot print its configuration, holo SHALL leave the variable as it is. Only Google Drive remotes, also inside a `crypt` remote, read it.
+
+#### Scenario: No chunk size set
+
+- **GIVEN** a Google Drive remote without `chunk_size` in `rclone.conf`
+- **WHEN** holo uploads a run
+- **THEN** rclone gets `RCLONE_DRIVE_CHUNK_SIZE=128M`
+
+#### Scenario: Chunk size in rclone.conf
+
+- **GIVEN** a Google Drive remote with `chunk_size = 32M` in `rclone.conf`
+- **WHEN** holo uploads a run
+- **THEN** holo does not set `RCLONE_DRIVE_CHUNK_SIZE`, so rclone uses 32 MiB
+
+#### Scenario: Chunk size in the environment
+
+- **GIVEN** `RCLONE_DRIVE_CHUNK_SIZE=64M` in holo's environment
+- **WHEN** holo uploads a run
+- **THEN** rclone gets `64M`
+
 ### Requirement: Checks before an upload
 
-Before it uploads a run, holo SHALL check that every archive the manifest marks complete is in the run folder with the size and SHA-256 the manifest records, and SHALL not upload into a remote run folder that holds a file the local run lacks. In both cases holo SHALL warn, name the file, and leave the run not uploaded. After a failed archive check, only local runs confirmed on the remote SHALL count toward `backup_keep_local` in that pass; a foreign file counts like a failed copy.
+Before it uploads a run, holo SHALL check that every archive the manifest marks complete is in the run folder with the size the manifest records, and SHALL not upload into a remote run folder that holds a file the local run lacks. In both cases holo SHALL warn, name the file, and leave the run not uploaded.
 
 #### Scenario: Archive missing locally
 
@@ -139,11 +161,45 @@ Before it uploads a run, holo SHALL check that every archive the manifest marks 
 - **WHEN** holo uploads the run
 - **THEN** holo warns, names the archive, and uploads nothing of that run
 
+#### Scenario: Foreign file in the remote folder
+
+- **GIVEN** the remote folder of the run holds `notes.txt`
+- **WHEN** holo uploads the run
+- **THEN** holo warns, names `notes.txt`, and copies no `manifest.toml`
+
+### Requirement: Archive check during an upload
+
+While rclone copies a run whose folder is not in the remote listing, holo SHALL check every archive the manifest marks complete against the SHA-256 the manifest records. When one fails, holo SHALL warn, name it, stop rclone, copy no `manifest.toml`, and then remove the remote run folder as "Removal of a stopped upload" says. The check SHALL finish also when the copy fails.
+
 #### Scenario: Archive changed after the backup
 
 - **GIVEN** `backup_keep_remote` is 1, an older run is uploaded, and one byte of an archive of a newer local run changed after the backup, at the same size
 - **WHEN** the user runs `holo backup upload`
-- **THEN** holo warns that the archive failed its check, copies nothing of the newer run, exits 1, and keeps the older run on the remote
+- **THEN** holo stops the copy, warns that the archive failed its check, leaves nothing of the newer run on the remote, exits 1, and keeps the older run on the remote
+
+### Requirement: Archive check before a resumed upload
+
+When the remote already has a folder for the run, holo SHALL finish the same archive check before it copies a file, because the archives there can be the last good ones. When an archive fails, holo SHALL warn, name it, and change nothing in the remote folder. The detail line then says `checking <run> before the upload`.
+
+#### Scenario: Archive of a resumed upload changed
+
+- **GIVEN** the remote folder of the run holds some archives of an earlier upload that stopped, and a local archive changed after the backup
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns that the archive failed its check, runs no `rclone copy`, and leaves the archives on the remote as they are
+
+### Requirement: Removal of a stopped upload
+
+After holo stops an upload, it SHALL list the remote run folder and remove it with `rclone purge`. If the folder holds a `manifest.toml` or a file that the local run lacks, the upload did not create it alone, and holo SHALL keep it and warn.
+
+#### Scenario: The remote listing missed the run
+
+- **GIVEN** the run folder on the remote is a symlink to a folder with a `manifest.toml`, which the listing of the host leaves out, and a local archive of that run changed after the backup
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns that it cannot remove the incomplete run, and keeps the folder
+
+### Requirement: Local retention after a failed archive check
+
+After a failed archive check, only local runs confirmed on the remote SHALL count toward `backup_keep_local` in that pass; a foreign file counts like a failed copy.
 
 #### Scenario: The last good local run stays
 
@@ -151,21 +207,21 @@ Before it uploads a run, holo SHALL check that every archive the manifest marks 
 - **WHEN** the user runs `holo backup upload`
 - **THEN** holo warns that the archive failed its check, exits 1, and keeps both local runs
 
+#### Scenario: The copy fails before the check ends
+
+- **GIVEN** `backup_keep_local` and `backup_keep_remote` are 1, an older healthy local run, and a newer local run whose archive changed after the backup
+- **WHEN** the user runs `holo backup upload` and `rclone copy` fails at once
+- **THEN** holo still warns that the archive failed its check, and keeps both local runs
+
 #### Scenario: A newer unchecked run is damaged too
 
 - **GIVEN** `backup_keep_local` and `backup_keep_remote` are 1, an empty remote, an older healthy local run, and two newer local runs whose archives changed after the backup
 - **WHEN** the user runs `holo backup upload`
 - **THEN** holo checks only the newest run, warns that its archive failed its check, exits 1, and keeps all three local runs
 
-#### Scenario: Foreign file in the remote folder
-
-- **GIVEN** the remote folder of the run holds `notes.txt`
-- **WHEN** holo uploads the run
-- **THEN** holo warns, names `notes.txt`, and copies no `manifest.toml`
-
 ### Requirement: Upload a run
 
-holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exclude /manifest.toml`. It SHALL then list the remote run folder and check that every file of the local run except `manifest.toml` is there with the same size, and run `rclone <check> --one-way <run folder> <remote run folder> --exclude /manifest.toml`, with the command of "Content check of an upload". Only when both pass SHALL it run `rclone copyto <run folder>/manifest.toml <remote run folder>/manifest.toml`.
+holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exclude /manifest.toml`. It SHALL then list the remote run folder and check that every file of the local run except `manifest.toml` is there with the same size, and compare the contents as "MD5 check of an upload" and "Content check of an upload" say. Only when both pass SHALL it run `rclone copyto <run folder>/manifest.toml <remote run folder>/manifest.toml`.
 
 #### Scenario: Run uploaded
 
@@ -196,12 +252,12 @@ After the copy of `manifest.toml`, holo SHALL list the remote run folder again. 
 
 ### Requirement: Upload output
 
-holo SHALL log `→ uploading <run>` before an upload, the details `checking <run> before the upload` and, after the copy, `checking <run> on the remote`, and `✓ uploaded <run>` after verification. holo SHALL use `--use-json-log` for every rclone command. By default, holo SHALL omit messages from successful commands and expected exit-3 listings. With `-v` it SHALL show each message as a live detail line. A line that cannot be read as a JSON log SHALL count as plain text.
+holo SHALL log `→ uploading <run>` before an upload, the details `checking <run> during the upload` and, after the copy, `checking <run> on the remote`, and `✓ uploaded <run>` after verification. holo SHALL use `--use-json-log` for every rclone command. By default, holo SHALL omit messages from successful commands and expected exit-3 listings. With `-v` it SHALL show each message as a live detail line. A line that cannot be read as a JSON log SHALL count as plain text.
 
 #### Scenario: Upload lines
 
 - **WHEN** holo uploads the run `20261201T030000Z`
-- **THEN** stderr shows `→ uploading 20261201T030000Z`, then `checking 20261201T030000Z before the upload`, then `checking 20261201T030000Z on the remote`, then `✓ uploaded 20261201T030000Z`
+- **THEN** stderr shows `→ uploading 20261201T030000Z`, then `checking 20261201T030000Z during the upload`, then `checking 20261201T030000Z on the remote`, then `✓ uploaded 20261201T030000Z`
 
 ### Requirement: rclone failure message
 
@@ -345,7 +401,7 @@ holo SHALL download into a new folder `<run>.partial` with mode 0700 and set eac
 
 ### Requirement: Interrupted remote commands
 
-On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the parent), holo SHALL send the signal to rclone's process group, wait for it, stop the check before an upload between archives and between reads, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`. A second signal SHALL send SIGKILL to rclone's process group and exit at once.
+On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the parent), holo SHALL send the signal to rclone's process group, wait for it, stop the archive check of an upload between archives and between reads, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`. A second signal SHALL send SIGKILL to rclone's process group and exit at once.
 
 #### Scenario: Signal during a download
 
@@ -370,14 +426,14 @@ On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the
 - **WHEN** a signal stops the upload or retention
 - **THEN** holo warns `! upload interrupted; run holo backup upload to finish it` and exits with 130
 
-#### Scenario: Signal during the check before an upload
+#### Scenario: Signal during the archive check of an upload
 
-- **WHEN** the user presses Ctrl-C while holo checks the archives of a run before its upload
-- **THEN** holo stops reading the archives, uploads nothing of that run, keeps every local run, and exits with 130
+- **WHEN** the user presses Ctrl-C while holo checks the archives of a run and rclone copies them
+- **THEN** rclone gets only that signal, holo stops reading the archives, copies no `manifest.toml`, removes nothing from the remote, keeps every local run, and exits with 130
 
 ### Requirement: rclone credentials
 
-holo SHALL pass rclone only run folders and remote paths. It SHALL never run `rclone config` or print rclone's configuration, and SHALL leave credentials in rclone's own configuration.
+holo SHALL pass rclone only run folders and remote paths. The only `rclone config` command it runs SHALL be `rclone config redacted`, which hides secrets. holo SHALL never print or log rclone's configuration, and SHALL leave credentials there.
 
 #### Scenario: Credentials stay in rclone
 
@@ -435,9 +491,25 @@ After it lists the remote and before its uploads, each upload or backup SHALL re
 - **THEN** holo removes the folder and logs `· finished removing run <name> from the remote`
 - **AND** a folder without `manifest.toml` and without `holo-expiring` stays in place
 
+### Requirement: MD5 check of an upload
+
+At its first upload, a command SHALL run `rclone backend features <remote run folder>`. When it lists `md5`, holo SHALL compute the MD5 of each archive from the same bytes as its SHA-256, and compare it with the one that `rclone lsjson -R --hash --hash-type md5` lists. A different MD5 SHALL fail the upload and name the file. When every file except `manifest.toml` has the same MD5 on both sides, holo SHALL run no other content check.
+
+#### Scenario: Remote with MD5
+
+- **GIVEN** `backup_remote` lists `md5` and has one for every file, such as Google Drive
+- **WHEN** holo uploads a run
+- **THEN** holo compares the MD5 of every archive and runs neither `rclone check` nor `rclone cryptcheck`
+
+#### Scenario: Other bytes on a remote with MD5
+
+- **GIVEN** `backup_remote` lists `md5`, and `holo.tar.zst` on the remote has the right size but other bytes
+- **WHEN** holo uploads the run
+- **THEN** holo warns `remote file holo.tar.zst: md5 differ`, copies no `manifest.toml`, and exits 1
+
 ### Requirement: Content check of an upload
 
-At its first upload, a command SHALL run `rclone backend features <remote run folder>`. When it lists a hash, holo SHALL check uploads with `rclone check`. Otherwise, when `rclone cryptcheck --one-way <empty folder> <remote run folder>` succeeds, holo SHALL use `rclone cryptcheck`. Otherwise holo SHALL use `rclone check`. In that case, and when a passing check logs that it could not check some hashes, holo SHALL warn once per command that the check compares only sizes.
+Without an MD5 for every file, holo SHALL run `rclone <check> --one-way <run folder> <remote run folder> --exclude /manifest.toml`. When the features list a hash, `<check>` is `check`. Otherwise it is `cryptcheck` when `rclone cryptcheck --one-way <empty folder> <remote run folder>` succeeds, and else `check`. In that last case, and when a passing check logs that it could not check some hashes, holo SHALL warn once per command that the check compares only sizes.
 
 #### Scenario: Crypt remote
 
@@ -453,7 +525,7 @@ At its first upload, a command SHALL run `rclone backend features <remote run fo
 
 #### Scenario: Remote that lists a hash but has none for a file
 
-- **GIVEN** `backup_remote` lists a hash, and `rclone check` passes but logs `2 hashes could not be checked`
+- **GIVEN** `backup_remote` lists `md5` but has none for some files, and `rclone check` passes but logs `2 hashes could not be checked`
 - **WHEN** the user runs `holo backup upload` for two runs
 - **THEN** holo warns once that the upload check compares only the sizes of those files, and uploads both runs
 
@@ -469,7 +541,7 @@ When `backup_dir` contains both a finished run `<run>` and an incomplete folder 
 
 ### Requirement: Failed upload checks with zero local retention
 
-When `backup_keep_local` is `0` and any run fails its pre-upload archive check in this pass, local retention SHALL delete only local runs confirmed on the remote, keeping every un-uploaded local run (including older healthy local runs outside the pending remote window).
+When `backup_keep_local` is `0` and any run fails its archive check in this pass, local retention SHALL delete only local runs confirmed on the remote, keeping every un-uploaded local run (including older healthy local runs outside the pending remote window).
 
 #### Scenario: The last good local run stays with zero local retention
 

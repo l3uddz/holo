@@ -14,15 +14,18 @@ use holo_sys::process::CancelHandle;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
-use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
+use crate::manifest::{self, Archive, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
 use crate::notify::Summary;
 use crate::overview::{RemoteRun as RunSummary, configured_dir, local_listing, size};
+use crate::rclone::Transfer;
 use crate::retention::{self, LocalRun, RemotePlan};
-use crate::signals::{Cancelled, Interrupt};
+use crate::signals::{Cancelled, Interrupt, Stop};
 use crate::{combined, rclone, run, table, verify};
 
 type Files = BTreeMap<String, u64>;
 type Runs = BTreeMap<String, RemoteRun>;
+/// The MD5 of files by their path in the run folder.
+type Md5s = BTreeMap<String, String>;
 
 /// The file that marks a run folder whose removal started: expiry moves
 /// `manifest.toml` to it before the purge, so a later run can finish a
@@ -49,6 +52,13 @@ impl RemoteRun {
     }
 }
 
+/// Which hashes the remote has for its files.
+#[derive(Clone, Copy, Default)]
+struct Hashes {
+    any: bool,
+    md5: bool,
+}
+
 struct Remote<'a> {
     address: &'a str,
     root: String,
@@ -57,6 +67,8 @@ struct Remote<'a> {
     /// The rclone command that compares an upload with the local run,
     /// chosen at the first upload.
     check: Cell<Option<&'static str>>,
+    /// The hashes of the remote, read at the first upload.
+    hashes: Cell<Option<Hashes>>,
     /// Whether holo already warned that an upload check compared sizes only.
     warned_sizes: Cell<bool>,
 }
@@ -73,6 +85,7 @@ impl<'a> Remote<'a> {
             host,
             interrupt,
             check: Cell::new(None),
+            hashes: Cell::new(None),
             warned_sizes: Cell::new(false),
         })
     }
@@ -160,10 +173,17 @@ impl<'a> Remote<'a> {
         manifest::create_backup_dir(base)?;
         let run = Run::start_download(base, name)?;
         step!("downloading {name}");
-        self.copy(
-            name,
+        let progress = Progress::start(name, Total::Unknown);
+        rclone::copy(
+            self.interrupt,
             [OsStr::new(&self.run_path(name)), run.partial.as_os_str()],
+            &Transfer {
+                progress: &progress,
+                stop: None,
+                drive_chunk_size: None,
+            },
         )?;
+        drop(progress);
         protect_download(&run.partial)?;
         check_download(&run.partial, name, self.host, &|| {
             self.interrupt.cancelled()
@@ -244,33 +264,70 @@ impl<'a> Remote<'a> {
         Ok(manifest.healthy())
     }
 
-    fn upload(
+    /// Copies the files of the run in `dir`, without its manifest.
+    fn copy(&self, dir: &Path, name: &str, stop: Option<&Stop>) -> Result<()> {
+        let drive_chunk_size = rclone::drive_chunk_size(self.interrupt)?;
+        let progress = Progress::start(name, Total::Unknown);
+        let transfer = Transfer {
+            progress: &progress,
+            stop,
+            drive_chunk_size,
+        };
+        rclone::copy(
+            self.interrupt,
+            copy_args(dir, &self.run_path(name)),
+            &transfer,
+        )
+    }
+
+    /// Copies a run that is not on the remote yet while `check` reads its
+    /// archives, and stops the copy when an archive fails. The check always
+    /// ends, so a failed copy never hides a damaged run. The first result is
+    /// the check.
+    fn copy_while_checking(
         &self,
         dir: &Path,
         name: &str,
-        local: &Files,
-        existing: Option<&RemoteRun>,
-    ) -> Result<()> {
+        check: impl FnOnce() -> Result<Md5s> + Send,
+    ) -> (Result<Md5s>, Result<()>) {
+        let interrupt = self.interrupt;
+        let stop = Stop::default();
+        std::thread::scope(|scope| {
+            let check = scope.spawn(|| {
+                #[cfg(debug_assertions)]
+                wait_for_test_copy(interrupt);
+                let md5s = check();
+                // After a signal from the user, rclone already has that signal.
+                if md5s.is_err() && !interrupt.cancelled() {
+                    interrupt.stop_rclone(&stop);
+                }
+                md5s
+            });
+            let copied = self.copy(dir, name, Some(&stop));
+            let checked = check
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the check of the archives failed")));
+            (checked, copied)
+        })
+    }
+
+    /// Checks the copied files of a run on the remote, and then uploads its
+    /// manifest, which marks the run as uploaded.
+    fn publish(&self, dir: &Path, name: &str, local: &Files, md5s: &Md5s) -> Result<()> {
         let path = self.run_path(name);
-        if let Some(existing) = existing {
-            check_remote_files(local, &existing.files)?;
-        }
-        let args = [
-            dir.as_os_str(),
-            OsStr::new(&path),
-            OsStr::new("--exclude"),
-            OsStr::new("/manifest.toml"),
-        ];
-        self.copy(name, args)?;
         detail!("checking {name} on the remote");
-        let remote = run_files(self.interrupt, &path)?;
+        let (remote, remote_md5s) = run_files(self.interrupt, &path, !md5s.is_empty())?;
         check_remote_files(local, &remote)?;
         check_sizes(local, &remote)?;
-        if rclone::check(
-            self.interrupt,
-            self.check_command(&path)?,
-            [OsStr::new("--one-way")].into_iter().chain(args),
-        )? {
+        if !same_md5s(local, md5s, &remote_md5s)?
+            && rclone::check(
+                self.interrupt,
+                self.check_command(&path)?,
+                [OsStr::new("--one-way")]
+                    .into_iter()
+                    .chain(copy_args(dir, &path)),
+            )?
+        {
             self.warn_sizes_only();
         }
         rclone::run(
@@ -281,8 +338,9 @@ impl<'a> Remote<'a> {
                 OsStr::new(&format!("{path}/{MANIFEST_FILE}")),
             ],
         )?;
+        let (remote, _) = run_files(self.interrupt, &path, false)?;
         ensure!(
-            same_manifest(dir, &run_files(self.interrupt, &path)?)?,
+            same_manifest(dir, &remote)?,
             "remote {MANIFEST_FILE} is missing or has the wrong size"
         );
         Ok(())
@@ -295,7 +353,7 @@ impl<'a> Remote<'a> {
         if let Some(command) = self.check.get() {
             return Ok(command);
         }
-        let command = if self.has_hashes(path)? {
+        let command = if self.hashes(path)?.any {
             "check"
         } else if self.is_crypt(path)? {
             "cryptcheck"
@@ -317,21 +375,20 @@ impl<'a> Remote<'a> {
         }
     }
 
-    fn has_hashes(&self, path: &str) -> Result<bool> {
-        match rclone::run(self.interrupt, "backend", ["features", path]) {
-            Ok(features) => Ok(
-                serde_json::from_str::<serde_json::Value>(&features).is_ok_and(|features| {
-                    features["Hashes"]
-                        .as_array()
-                        .is_some_and(|hashes| !hashes.is_empty())
-                }),
-            ),
+    fn hashes(&self, path: &str) -> Result<Hashes> {
+        if let Some(hashes) = self.hashes.get() {
+            return Ok(hashes);
+        }
+        let hashes = match rclone::run(self.interrupt, "backend", ["features", path]) {
+            Ok(features) => parse_hashes(&features),
             Err(err) => {
                 self.interrupt.check()?;
                 debug!("cannot read the remote's features: {err:#}");
-                Ok(false)
+                Hashes::default()
             }
-        }
+        };
+        self.hashes.set(Some(hashes));
+        Ok(hashes)
     }
 
     /// Whether `rclone cryptcheck` works on `path`: it fails on a remote
@@ -351,11 +408,6 @@ impl<'a> Remote<'a> {
                 Ok(false)
             }
         }
-    }
-
-    fn copy(&self, name: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<()> {
-        let progress = Progress::start(name, Total::Unknown);
-        rclone::copy(self.interrupt, args, &progress)
     }
 
     fn note_nothing_to_upload(&self, local: &[LocalRun]) {
@@ -400,23 +452,80 @@ impl<'a> Remote<'a> {
     }
 
     /// Checks and uploads the run in `dir`, and logs a failure. Only an
-    /// interrupt is an error.
+    /// interrupt is an error. `existing` is what an earlier upload left: its
+    /// archives can be the last good ones, so the check ends before the copy.
     fn upload_run(&self, dir: &Path, name: &str, existing: Option<&RemoteRun>) -> Result<Outcome> {
-        detail!("checking {name} before the upload");
-        let checked = files_for_upload(dir, &|| self.interrupt.cancelled());
-        let (outcome, result) = match checked {
-            Ok(local) => (
-                Outcome::Failed,
-                self.upload(dir, name, &local, existing)
-                    .map(|()| Outcome::Uploaded),
-            ),
-            Err(err) => (Outcome::CheckFailed, Err(err)),
+        let when = if existing.is_some() {
+            "before"
+        } else {
+            "during"
         };
-        result.or_else(|err| {
+        detail!("checking {name} {when} the upload");
+        let local = match files_for_upload(dir) {
+            Ok(local) => local,
+            Err(err) => return self.upload_failed(name, &err, Outcome::CheckFailed),
+        };
+        let with_md5 = self.hashes(&self.run_path(name))?.md5;
+        let interrupt = self.interrupt;
+        let check = || check_archives(dir, &local.manifest, with_md5, &|| interrupt.cancelled());
+        let (checked, copied) = if let Some(existing) = existing {
+            let checked = check();
+            let copied = if checked.is_ok() {
+                check_remote_files(&local.files, &existing.files)
+                    .and_then(|()| self.copy(dir, name, None))
+            } else {
+                Ok(())
+            };
+            (checked, copied)
+        } else {
+            self.copy_while_checking(dir, name, check)
+        };
+        let md5s = match checked {
+            Ok(md5s) => md5s,
+            Err(err) => {
+                let outcome = self.upload_failed(name, &err, Outcome::CheckFailed)?;
+                if existing.is_none() {
+                    self.remove_stopped_upload(name, &local.files)?;
+                }
+                return Ok(outcome);
+            }
+        };
+        match copied.and_then(|()| self.publish(dir, name, &local.files, &md5s)) {
+            Ok(()) => Ok(Outcome::Uploaded),
+            Err(err) => self.upload_failed(name, &err, Outcome::Failed),
+        }
+    }
+
+    fn upload_failed(&self, name: &str, err: &anyhow::Error, outcome: Outcome) -> Result<Outcome> {
+        self.interrupt.check()?;
+        warn!("upload of {name} failed: {err:#}");
+        Ok(outcome)
+    }
+
+    /// Removes the remote folder that a stopped upload created, if rclone
+    /// got that far. A stopped upload leaves only files of the local run and
+    /// no manifest, so holo keeps a folder that holds anything else: the
+    /// host's listing can miss a folder, such as a symlink. A failure leaves
+    /// an incomplete run, which never counts as uploaded.
+    fn remove_stopped_upload(&self, name: &str, local: &Files) -> Result<()> {
+        let path = self.run_path(name);
+        let removed = rclone::lsjson(Some(self.interrupt), &["-R", &path]).and_then(|listing| {
+            let Some(listing) = listing else {
+                return Ok(());
+            };
+            let (remote, _) = parse_files(&listing)?;
+            ensure!(
+                !remote.contains_key(MANIFEST_FILE),
+                "it holds a {MANIFEST_FILE}, which this upload did not copy"
+            );
+            check_remote_files(local, &remote)?;
+            rclone::run(self.interrupt, "purge", [&path]).map(drop)
+        });
+        if let Err(err) = removed {
             self.interrupt.check()?;
-            warn!("upload of {name} failed: {err:#}");
-            Ok(outcome)
-        })
+            warn!("cannot remove the incomplete run {name} from the remote: {err:#}");
+        }
+        Ok(())
     }
 
     /// Removes the uploaded runs `names`: each manifest first becomes the
@@ -530,10 +639,22 @@ impl<'a> Remote<'a> {
     }
 }
 
+/// Holds the check until the file that a test names exists, so that the copy
+/// is always ahead of it.
+#[cfg(debug_assertions)]
+fn wait_for_test_copy(interrupt: &Interrupt) {
+    let Some(path) = std::env::var_os("HOLO_TEST_CHECK_AFTER") else {
+        return;
+    };
+    while !Path::new(&path).exists() && !interrupt.cancelled() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// How the upload of one run ended.
 enum Outcome {
     Uploaded,
-    /// The local run failed its check before the upload.
+    /// An archive of the local run failed its check.
     CheckFailed,
     Failed,
 }
@@ -630,14 +751,14 @@ fn host_runs_with(
     address: &str,
     path: &str,
 ) -> Result<Runs> {
-    let ls = |args| match cancel {
+    let ls = |args: &[&str]| match cancel {
         Some(handle) => rclone::lsjson_cancellable(Some(handle), args),
         None => rclone::lsjson(interrupt, args),
     };
-    if let Some(listing) = ls(["-R", path])? {
+    if let Some(listing) = ls(&["-R", path])? {
         return parse_runs(&listing);
     }
-    if let Some(stat) = ls(["--stat", address])? {
+    if let Some(stat) = ls(&["--stat", address])? {
         let info: Option<FolderStat> = serde_json::from_str(&stat)
             .with_context(|| format!("read rclone stat for {address}"))?;
         ensure!(
@@ -654,6 +775,8 @@ struct ListingEntry {
     path: String,
     size: i64,
     is_dir: bool,
+    #[serde(default)]
+    hashes: BTreeMap<String, String>,
 }
 
 impl ListingEntry {
@@ -701,43 +824,115 @@ fn add_file(files: &mut Files, path: &str, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn run_files(interrupt: &Interrupt, path: &str) -> Result<Files> {
-    let listing = rclone::lsjson(Some(interrupt), ["-R", path])?
-        .with_context(|| format!("remote run folder {path} does not exist"))?;
-    let mut files = Files::new();
-    for entry in listing_entries(&listing)? {
-        if let Some(size) = entry.file_size() {
-            add_file(&mut files, &entry.path, size)?;
-        }
-    }
-    Ok(files)
+/// The arguments that name the files of the run in `dir` and its folder
+/// `path` on the remote, for a copy or a check. The manifest goes last, on
+/// its own.
+fn copy_args<'a>(dir: &'a Path, path: &'a str) -> [&'a OsStr; 4] {
+    [
+        dir.as_os_str(),
+        OsStr::new(path),
+        OsStr::new("--exclude"),
+        OsStr::new("/manifest.toml"),
+    ]
 }
 
-/// The files of the local run `dir`, after checking every complete archive
-/// against the size and SHA-256 that its manifest records, so that a run
-/// whose bytes changed after the backup never counts as uploaded. It stops
-/// before each archive and between hash blocks once `cancelled` is true.
-fn files_for_upload(dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<Files> {
+/// The files in the run folder `path` on the remote, and the MD5 of those
+/// that have one when `with_md5` is set.
+fn run_files(interrupt: &Interrupt, path: &str, with_md5: bool) -> Result<(Files, Md5s)> {
+    let args: &[&str] = if with_md5 {
+        &["-R", "--hash", "--hash-type", "md5", path]
+    } else {
+        &["-R", path]
+    };
+    let listing = rclone::lsjson(Some(interrupt), args)?
+        .with_context(|| format!("remote run folder {path} does not exist"))?;
+    parse_files(&listing)
+}
+
+/// The files in the listing of one run folder, and the MD5s it holds.
+fn parse_files(listing: &str) -> Result<(Files, Md5s)> {
+    let mut files = Files::new();
+    let mut md5s = Md5s::new();
+    for mut entry in listing_entries(listing)? {
+        if let Some(size) = entry.file_size() {
+            add_file(&mut files, &entry.path, size)?;
+            if let Some(md5) = entry.hashes.remove("md5") {
+                md5s.insert(entry.path, md5);
+            }
+        }
+    }
+    Ok((files, md5s))
+}
+
+/// The hashes in the output of `rclone backend features`.
+fn parse_hashes(features: &str) -> Hashes {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Features {
+        hashes: Vec<String>,
+    }
+    serde_json::from_str::<Features>(features).map_or_else(
+        |_| Hashes::default(),
+        |features| Hashes {
+            any: !features.hashes.is_empty(),
+            md5: features.hashes.iter().any(|hash| hash == "md5"),
+        },
+    )
+}
+
+/// The files of a local run, without its manifest, and the manifest.
+struct LocalFiles {
+    files: Files,
+    manifest: Manifest,
+}
+
+/// Reads the local run in `dir`, and checks that every complete archive is
+/// there with the size that the manifest records.
+fn files_for_upload(dir: &Path) -> Result<LocalFiles> {
     let files = local_files(dir)?;
     let manifest = Manifest::read(dir)?;
-    for archive in manifest
-        .archives
-        .iter()
-        .filter(|archive| archive.status == Status::Complete)
-    {
-        if cancelled() {
-            return Err(Cancelled.into());
-        }
+    for archive in complete_archives(&manifest) {
         let path = verify::archive_path(Path::new(""), archive);
         ensure!(
             path.to_str().and_then(|path| files.get(path)) == Some(&archive.size),
             "local archive {} is missing or has the wrong size",
             path.display()
         );
-        verify::checked_file_until(archive, &dir.join(&path), cancelled)
-            .with_context(|| format!("local archive {} failed its check", path.display()))?;
     }
-    Ok(files)
+    Ok(LocalFiles { files, manifest })
+}
+
+fn complete_archives(manifest: &Manifest) -> impl Iterator<Item = &Archive> {
+    manifest
+        .archives
+        .iter()
+        .filter(|archive| archive.status == Status::Complete)
+}
+
+/// Checks every complete archive against the SHA-256 that the manifest
+/// records, so that a run whose bytes changed after the backup never counts
+/// as uploaded. With `with_md5`, it returns the MD5 of the same bytes. It
+/// stops before each archive and between hash blocks once `cancelled` is
+/// true.
+fn check_archives(
+    dir: &Path,
+    manifest: &Manifest,
+    with_md5: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Md5s> {
+    let mut md5s = Md5s::new();
+    for archive in complete_archives(manifest) {
+        if cancelled() {
+            return Err(Cancelled.into());
+        }
+        let path = verify::archive_path(Path::new(""), archive);
+        let md5 = verify::check_archive_until(archive, &dir.join(&path), with_md5, cancelled)
+            .with_context(|| format!("local archive {} failed its check", path.display()))?;
+        if let (Some(md5), Some(path)) = (md5, path.to_str()) {
+            md5s.insert(path.to_owned(), md5);
+        }
+    }
+    Ok(md5s)
 }
 
 fn local_files(dir: &Path) -> Result<Files> {
@@ -795,6 +990,22 @@ fn check_sizes(local: &Files, remote: &Files) -> Result<()> {
     Ok(())
 }
 
+/// Whether the MD5 of every file in `local` is known on both sides and the
+/// same. A different one is an error.
+fn same_md5s(local: &Files, md5s: &Md5s, remote: &Md5s) -> Result<bool> {
+    let mut complete = true;
+    for file in local.keys() {
+        match (md5s.get(file), remote.get(file)) {
+            (Some(md5), Some(remote)) => ensure!(
+                md5.eq_ignore_ascii_case(remote),
+                "remote file {file}: md5 differ"
+            ),
+            _ => complete = false,
+        }
+    }
+    Ok(complete)
+}
+
 fn protect_download(dir: &Path) -> Result<()> {
     for entry in ignore::WalkBuilder::new(dir)
         .standard_filters(false)
@@ -831,10 +1042,7 @@ fn check_download(
         "downloaded manifest names another host ({})",
         manifest.host
     );
-    let completed = manifest
-        .archives
-        .iter()
-        .filter(|archive| archive.status == Status::Complete);
+    let completed = complete_archives(&manifest);
     ensure!(
         verify::archives_valid_until(dir, &manifest, completed, Path::new(""), cancelled)?,
         "download of {name} failed verification"
