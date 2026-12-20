@@ -305,9 +305,10 @@ removal fails, the command exits with 1 after it tries the other runs.
 
 During each upload, holo checks every archive of the run against the
 SHA-256 in its manifest. If an archive changed since the backup, holo stops
-the upload. The run does not count as uploaded, so it never replaces an
-older good run on the remote. If the upload created the remote run folder,
-holo removes that folder.
+the upload and removes what it copied. The run does not count as uploaded,
+so it never replaces an older good run on the remote. If an earlier upload
+of the run stopped part way, holo checks the archives before it copies
+more, so a damaged archive never replaces a good one on the remote.
 
 To retry uploads without writing a new run, use `holo backup upload`.
 It also removes old runs under the same rules as `holo backup create`.
@@ -791,9 +792,11 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   removal stopped half way. holo finishes a removal on the next upload or
   backup: before it deletes a run, it renames the run's `manifest.toml` to
   `holo-expiring`, deletes the other files, and deletes that file last.
-  Later runs finish every folder that still has it. holo
-  never deletes an incomplete upload. A later upload of the same local run
-  completes it. Otherwise remove it with `rclone purge`.
+  Later runs finish every folder that still has it. holo removes an
+  incomplete upload only right after it stops that upload because an archive
+  failed its check. If that removal fails, holo warns and the folder stays.
+  Otherwise a later upload of the same local run completes the folder. If you
+  do not need the folder, remove it with `rclone purge`.
 - If an upload fails on every try with `md5 differ` or `hashes differ`,
   the remote run folder holds an archive with the right size and time but
   other bytes, and rclone does not copy it again. Remove that folder with

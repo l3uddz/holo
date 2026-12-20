@@ -169,7 +169,7 @@ Before it uploads a run, holo SHALL check that every archive the manifest marks 
 
 ### Requirement: Archive check during an upload
 
-While rclone copies a run, holo SHALL check every archive the manifest marks complete against the SHA-256 the manifest records. When one fails, holo SHALL warn, name it, stop rclone, and copy no `manifest.toml`. If this upload created the remote run folder, holo SHALL remove it with `rclone purge`. The check SHALL finish also when the copy fails.
+While rclone copies a run whose folder is not in the remote listing, holo SHALL check every archive the manifest marks complete against the SHA-256 the manifest records. When one fails, holo SHALL warn, name it, stop rclone, copy no `manifest.toml`, and then remove the remote run folder as "Removal of a stopped upload" says. The check SHALL finish also when the copy fails.
 
 #### Scenario: Archive changed after the backup
 
@@ -177,11 +177,25 @@ While rclone copies a run, holo SHALL check every archive the manifest marks com
 - **WHEN** the user runs `holo backup upload`
 - **THEN** holo stops the copy, warns that the archive failed its check, leaves nothing of the newer run on the remote, exits 1, and keeps the older run on the remote
 
+### Requirement: Archive check before a resumed upload
+
+When the remote already has a folder for the run, holo SHALL finish the same archive check before it copies a file, because the archives there can be the last good ones. When an archive fails, holo SHALL warn, name it, and change nothing in the remote folder. The detail line then says `checking <run> before the upload`.
+
 #### Scenario: Archive of a resumed upload changed
 
 - **GIVEN** the remote folder of the run holds some archives of an earlier upload that stopped, and a local archive changed after the backup
 - **WHEN** the user runs `holo backup upload`
-- **THEN** holo stops the copy, warns that the archive failed its check, and keeps the remote folder without `manifest.toml`
+- **THEN** holo warns that the archive failed its check, runs no `rclone copy`, and leaves the archives on the remote as they are
+
+### Requirement: Removal of a stopped upload
+
+After holo stops an upload, it SHALL list the remote run folder and remove it with `rclone purge`. If the folder holds a `manifest.toml` or a file that the local run lacks, the upload did not create it alone, and holo SHALL keep it and warn.
+
+#### Scenario: The remote listing missed the run
+
+- **GIVEN** the run folder on the remote is a symlink to a folder with a `manifest.toml`, which the listing of the host leaves out, and a local archive of that run changed after the backup
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns that it cannot remove the incomplete run, and keeps the folder
 
 ### Requirement: Local retention after a failed archive check
 

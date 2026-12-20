@@ -399,6 +399,8 @@ needs no Docker:
   a fixed number of free bytes. `HOLO_TEST_PROGRESS_MS` changes the time
   between detail lines when stderr goes to a log. `HOLO_TEST_PARALLEL_ARCHIVES=1`
   enables parallel archives on hosts with fewer than four CPUs.
+  `HOLO_TEST_CHECK_AFTER` names a file that the archive check of an upload
+  waits for, so that the copy is ahead of it.
   `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
   `holo system doctor`. `HOLO_TEST_BTRFS_NOCOW` points to a debug-only state
   file simulating btrfs detection and per-inode flags (`nocow`, `compr`,
