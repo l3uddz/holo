@@ -9,6 +9,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
@@ -136,29 +137,51 @@ struct SavedDirTimes {
 /// Remaps recorded `from.uid -> to.uid` and `from.gid -> to.gid` across
 /// `app_root` (keeping root `0` and all other owners unchanged), preserving
 /// `security.capability`, setuid/setgid mode bits, and exact `atime`/`mtime`.
-pub(crate) fn remap_owners(app_root: &Path, remap: Remap) -> Result<()> {
+///
+/// Returns `Ok(true)` if stopped early because `interrupted` was raised.
+pub(crate) fn remap_owners(
+    app_root: &Path,
+    remap: Remap,
+    interrupted: &AtomicBool,
+) -> Result<bool> {
     if remap.from == remap.to {
-        return Ok(());
+        return Ok(interrupted.load(Ordering::Acquire));
+    }
+    if interrupted.load(Ordering::Acquire) {
+        return Ok(true);
     }
     let mut dirs = Vec::new();
     remap_entry(app_root, remap, &mut dirs)?;
-    walk_remap_dir(app_root, remap, &mut dirs)?;
+    if walk_remap_dir(app_root, remap, &mut dirs, interrupted)? {
+        return Ok(true);
+    }
     for dir in dirs.into_iter().rev() {
+        if interrupted.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         apply_times(&dir.path, dir.atime, dir.mtime)?;
     }
-    Ok(())
+    Ok(false)
 }
 
-fn walk_remap_dir(dir: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Result<()> {
+fn walk_remap_dir(
+    dir: &Path,
+    remap: Remap,
+    dirs: &mut Vec<SavedDirTimes>,
+    interrupted: &AtomicBool,
+) -> Result<bool> {
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        if interrupted.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
         let path = entry.path();
         let is_dir = remap_entry(&path, remap, dirs)?;
-        if is_dir {
-            walk_remap_dir(&path, remap, dirs)?;
+        if is_dir && walk_remap_dir(&path, remap, dirs, interrupted)? {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Result<bool> {
@@ -267,26 +290,32 @@ mod tests {
             RawLsNode {
                 raw_rel: Vec::new(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"db".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"bad\xff".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: "literal\u{FFFD}".as_bytes().to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"link".to_vec(),
                 kind: "symlink".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"file".to_vec(),
                 kind: "file".into(),
+                size: 1,
             },
         ];
         let declared = vec![
@@ -360,5 +389,49 @@ mod tests {
         fs::remove_dir_all(&app).unwrap();
         remove_empty_wrapper(&wrap).unwrap();
         assert!(!wrap.exists());
+    }
+
+    #[test]
+    fn remap_owners_and_walk_stop_promptly_when_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_root = dir.path().join("app");
+        fs::create_dir_all(app_root.join("child")).unwrap();
+        fs::write(app_root.join("child/leaf.txt"), b"data").unwrap();
+        // Differing non-matching owner IDs exercise the full walk without chown.
+        let remap = Remap {
+            from: Owner {
+                uid: u32::MAX - 2,
+                gid: u32::MAX - 2,
+            },
+            to: Owner {
+                uid: u32::MAX - 1,
+                gid: u32::MAX - 1,
+            },
+        };
+
+        let mut dirs = Vec::new();
+        assert!(
+            !walk_remap_dir(&app_root, remap, &mut dirs, &AtomicBool::new(false)).unwrap(),
+            "uninterrupted walk must complete"
+        );
+        assert_eq!(dirs.len(), 1);
+
+        let mut interrupted_dirs = Vec::new();
+        assert!(
+            walk_remap_dir(
+                &app_root,
+                remap,
+                &mut interrupted_dirs,
+                &AtomicBool::new(true)
+            )
+            .unwrap(),
+            "walk_remap_dir must return true immediately when interrupted"
+        );
+        assert!(
+            interrupted_dirs.is_empty(),
+            "interrupted walk must not descend into child directories"
+        );
+        assert!(remap_owners(&app_root, remap, &AtomicBool::new(true)).unwrap());
+        assert!(!remap_owners(&app_root, remap, &AtomicBool::new(false)).unwrap());
     }
 }

@@ -363,6 +363,47 @@ mod tests {
     }
 
     #[test]
+    fn accept_loop_handles_multiple_sequential_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let bridge_error = Mutex::new(None);
+        let stop = Arc::clone(&shutdown);
+
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                accept_loop(
+                    &listener,
+                    &stop,
+                    "unused",
+                    None,
+                    &str::to_owned,
+                    &bridge_error,
+                    |_cmd| {
+                        let mut echo = Command::new("/bin/cat");
+                        echo.stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        Ok((echo.spawn()?, None))
+                    },
+                );
+            });
+            for msg in [b"first-dry-run".as_slice(), b"second-restore".as_slice()] {
+                let mut client = UnixStream::connect(&sock).unwrap();
+                client.write_all(msg).unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).unwrap();
+                assert_eq!(reply, msg);
+            }
+            shutdown.store(true, Ordering::Release);
+            server.join().unwrap();
+        });
+    }
+
+    #[test]
     fn record_stderr_text_masks_secrets_and_prefers_error_lines() {
         let slot = Mutex::new(None);
         record_stderr_text(

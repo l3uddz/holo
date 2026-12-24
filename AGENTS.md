@@ -112,7 +112,12 @@ Cargo workspace; run commands from the repository root.
   `--exclude-file` rules and detect mutable-source raced entries.
   `restic_helper.rs` implements `__helper restic-backup` (dropping to host
   UID/GID with ambient `CAP_DAC_READ_SEARCH` before `exec`ing `restic`) and
-  `__helper restic-restore` (forwarding `SIGINT`/`SIGTERM` to `restic`).
+  `__helper restic-restore` (running optional btrfs reflink seeding, dry-run
+  space checks, `restic restore`, owner/timestamp remapping, and `SIGINT`/`SIGTERM`
+  cancellation). `restore_seed.rs` writes the NUL-delimited snapshot-directed
+  seed list and seeds a private btrfs restore stage via `FICLONE` reflinks,
+  skipping `holo.btrfs.nocow` directories, symlinks, special files, and 0-byte
+  files.
   `restore_post.rs` pre-creates verified btrfs `+C` directories, remaps
   owners preserving `security.capability`, mode, and timestamps, and runs
   non-recursive `rmdir` wrapper cleanup. `config_snapshot.rs` stages and
@@ -155,8 +160,9 @@ Cargo workspace; run commands from the repository root.
   `lock.rs` (`FileLock` RAII symlink-safe `0600` advisory locks with exclusive,
   waiting and shared modes), `mountinfo.rs` (`/proc/self/mountinfo` parser),
   `btrfs.rs` (safe Linux `fstatfs` btrfs detection, two-ioctl `FS_NOCOW_FL`
-  setting, symlink-safe traversal/creation, and bounded CoW scanning, with
-  debug-only `HOLO_TEST_BTRFS_NOCOW` in `btrfs_fake.rs`),
+  setting, safe `FICLONE` `reflink_file`, symlink-safe traversal/creation, and
+  bounded CoW scanning, with debug-only `HOLO_TEST_BTRFS_NOCOW` in
+  `btrfs_fake.rs`),
   `process.rs` (PID-reserving `waitid(NOWAIT)`, process-group signalling,
   `exit_code`, and `CancelHandle` for background probes),
   `signals.rs` (unignored signal filtering and once-only conditional
@@ -409,13 +415,18 @@ needs no Docker:
   pre-walk and `restic`, and `HOLO_TEST_NOW` to fix UTC run timestamps. Debug
   builds also accept `HOLO_TEST_MOUNTINFO` to read mount data from a fixture,
   `HOLO_TEST_SYSFS` to read sysfs from a folder, `HOLO_TEST_PLACEHOLDER` to
-  report inode 2 at one path, `HOLO_TEST_FREE_SPACE` to report a fixed number
-  of free bytes, and `HOLO_TEST_PROGRESS_MS` to change the time between detail
-  lines when stderr goes to a log.
+  report inode 2 at one path, `HOLO_TEST_FREE_SPACE` (and optional
+  `HOLO_TEST_FS_CAPACITY`) to report fixed free bytes and capacity,
+  `HOLO_TEST_CHMOD_SEEDED_FILE` to force a `verifyFile` read failure on one
+  seeded file, `HOLO_TEST_RESTORE_PAUSE` (with `HOLO_TEST_RESTORE_PAUSE_READY`)
+  to pause `__helper restic-restore` at a named phase for signal tests, and
+  `HOLO_TEST_PROGRESS_MS` to change the time between detail lines when stderr
+  goes to a log.
   `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
   `holo system doctor`. `HOLO_TEST_BTRFS_NOCOW` points to a debug-only state
-  file simulating btrfs detection and per-inode flags (`nocow`, `compr`,
-  `nocomp`, `immut`, `append`, `subvol`, `fail_set`) on non-btrfs runners.
+  file simulating btrfs detection, `FICLONE` reflinks, and per-inode flags
+  (`nocow`, `compr`, `nocomp`, `immut`, `append`, `subvol`, `fail_set`,
+  `fail_nocow`, `fail_reflink`) on non-btrfs runners.
   In `.github/workflows/docker.yml`, `HOLO_TEST_REAL_BTRFS_DIR` points to a
   loop-mounted btrfs image, `HOLO_TEST_STATIC_BIN` points to the static musl
   binary, and `HOLO_TEST_RESTIC_BIN`/`HOLO_TEST_RCLONE_BIN` point to the

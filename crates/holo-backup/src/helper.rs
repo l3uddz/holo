@@ -16,10 +16,13 @@ use crate::apps::App;
 use crate::extract::Remap;
 use crate::nocow::{CopyStats, ScanReport, SwapResult};
 use crate::proc;
-use crate::restic::{self, BackupResult, EXIT_INCOMPLETE_BACKUP, Restic};
+use crate::restic::{
+    self, BackupResult, EXIT_INCOMPLETE_BACKUP, Restic, RestoreSpaceCheck, RestoreSummary,
+};
 use crate::restic_helper::{
     BackupPayload, CONTAINER_BRIDGE_DIR, CONTAINER_CACHE, CONTAINER_HOLO, CONTAINER_REPO,
-    CONTAINER_RESTIC, CONTAINER_TMP, RestorePayload, WALK_WARNINGS_PREFIX,
+    CONTAINER_RESTIC, CONTAINER_SEED_DIR, CONTAINER_TMP, EXIT_SPACE_SHORTFALL, RestorePayload,
+    SeedConfig, WALK_WARNINGS_PREFIX,
 };
 use crate::restore::Paths;
 use crate::signals::{Interrupt, Ticket};
@@ -62,12 +65,21 @@ pub(crate) struct ResticRestoreRequest<'a> {
     pub app_name: &'a str,
     pub snap_id: &'a str,
     pub wrap_dir: &'a Path,
+    pub live_dir: Option<&'a Path>,
     pub remap: Remap,
     pub nocow_dirs: &'a [PathBuf],
     pub exclude_btrfs_xattrs: bool,
+    pub seed_list_dir: Option<&'a Path>,
+    pub check_delta_space: bool,
     pub local_repo: Option<&'a Path>,
     pub bridge_dir: Option<&'a Path>,
     pub restic: &'a Restic,
+}
+
+/// Outcome of one `__helper restic-restore` container run.
+pub(crate) enum ResticRestoreOutcome {
+    Restored(RestoreSummary),
+    SpaceShortfall(RestoreSpaceCheck),
 }
 
 impl<'a> Helper<'a> {
@@ -545,10 +557,20 @@ impl<'a> Helper<'a> {
     }
 
     /// Runs `restic restore` inside a `--network none` helper container,
-    /// restoring into `<wrap_dir>` and remapping owners/capabilities.
-    pub(crate) fn restic_restore(&self, req: &ResticRestoreRequest<'_>) -> Result<()> {
+    /// optionally seeding unchanged files via btrfs reflinks and checking
+    /// deferred low-space budgets, restoring into `<wrap_dir>`, and remapping
+    /// owners/capabilities.
+    pub(crate) fn restic_restore(
+        &self,
+        req: &ResticRestoreRequest<'_>,
+    ) -> Result<ResticRestoreOutcome> {
         let name = self.next_name();
         let mut command = self.restic_restore_command(&name, req)?;
+        let seeded = req.seed_list_dir.is_some();
+        let seed = req.live_dir.filter(|_| seeded).map(|live| SeedConfig {
+            live_dir: live.to_path_buf(),
+            check_delta_space: req.check_delta_space,
+        });
         let payload = RestorePayload {
             password: req.restic.password().to_owned(),
             repo_arg: if req.bridge_dir.is_some() {
@@ -567,6 +589,7 @@ impl<'a> Helper<'a> {
             to_gid: req.remap.to.gid,
             nocow_dirs: req.nocow_dirs.to_vec(),
             exclude_btrfs_xattrs: req.exclude_btrfs_xattrs,
+            seed,
         };
         let (mut child, ticket) = self.spawn_restic_helper(&name, &mut command)?;
         let stdin = child.stdin.take().context("restore helper stdin missing")?;
@@ -574,20 +597,25 @@ impl<'a> Helper<'a> {
             .stdout
             .take()
             .context("restore helper stdout missing")?;
-        let progress = Progress::start(req.app_name, Total::Unknown);
-        let (output, sent) = std::thread::scope(|scope| {
+        let (output, sent, stream) = std::thread::scope(|scope| {
             let writer = scope.spawn(move || send_json_stdin(stdin, &payload));
-            let reader = scope.spawn(|| restic::stream_restore_json(stdout, Some(&progress)));
+            let reader = scope.spawn(|| restic::stream_restore_json(stdout, req.app_name, seeded));
             let output = ticket.wait_with_output(child);
             let sent = writer
                 .join()
                 .map_err(|_| anyhow::anyhow!("restore payload writer failed"))?;
-            let _ = reader.join();
-            Ok::<_, anyhow::Error>((output?, sent))
+            let stream = reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("restore progress reader failed"))?;
+            Ok::<_, anyhow::Error>((output?, sent, stream))
         })?;
-        drop(progress);
         self.interrupt.check()?;
         sent?;
+        if output.status.code() == Some(i32::from(EXIT_SPACE_SHORTFALL))
+            && let Some(shortfall) = stream.space_shortfall
+        {
+            return Ok(ResticRestoreOutcome::SpaceShortfall(shortfall));
+        }
         if !output.status.success() {
             let msg = restic::sanitize(
                 self.config,
@@ -601,7 +629,9 @@ impl<'a> Helper<'a> {
                 output.status
             );
         }
-        Ok(())
+        Ok(ResticRestoreOutcome::Restored(
+            stream.summary.unwrap_or_default(),
+        ))
     }
 
     fn restic_restore_command(
@@ -656,6 +686,10 @@ impl<'a> Helper<'a> {
             Path::new(CONTAINER_RESTIC),
             true,
         )?);
+        if let Some(seed_dir) = req.seed_list_dir {
+            cmd.arg("--mount")
+                .arg(mount_mapped(seed_dir, Path::new(CONTAINER_SEED_DIR), true)?);
+        }
         if let Some(repo) = req.local_repo {
             cmd.arg("--mount")
                 .arg(mount_mapped(repo, Path::new(CONTAINER_REPO), true)?);

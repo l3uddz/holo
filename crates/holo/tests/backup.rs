@@ -79,7 +79,7 @@ case "$1" in
     if [ "$FAKE_KILL_FAIL" = 1 ]; then exit 1; fi
     sig=KILL
     shift
-    if [ "$1" = --signal ]; then sig=$2; shift 2; fi
+    if [ "$1" = --signal ]; then sig=${2#SIG}; shift 2; fi
     cname=$1
     if [ -f "$FAKE_ROOT/$cname.pid" ]; then kill "-$sig" "$(cat "$FAKE_ROOT/$cname.pid")" 2>/dev/null || true; fi
     ;;
@@ -95,7 +95,7 @@ case "$1" in
         echo 'exec /usr/local/bin/holo: no such file or directory' >&2
         exit 255
     fi
-    m_holo="" m_restic="" m_cache="" m_tmp="" m_repo="" m_bridge="" m_app_src="" m_app_name=""
+    m_holo="" m_restic="" m_cache="" m_tmp="" m_seed="" m_repo="" m_bridge="" m_app_src="" m_app_name=""
     while [ "$1" != --entrypoint ]; do
         case "$1" in
             --name) name=$2; shift ;;
@@ -117,6 +117,7 @@ case "$1" in
                     /usr/local/bin/restic) m_restic=$src ;;
                     /cache) m_cache=$src ;;
                     /var/tmp/holo) m_tmp=$src ;;
+                    /var/tmp/holo-seed) m_seed=$src ;;
                     /repo) m_repo=$src ;;
                     /run/holo) m_bridge=$src ;;
                     /apps/*) m_app_src=$src; m_app_name=${tgt#/apps/} ;;
@@ -162,6 +163,7 @@ case "$1" in
         export HOLO_TEST_MOUNT_PASS_DIR="$pass_dir"
         [ -n "$m_cache" ] && export HOLO_TEST_MOUNT_CACHE="$m_cache"
         [ -n "$m_tmp" ] && export HOLO_TEST_MOUNT_TMP="$m_tmp"
+        [ -n "$m_seed" ] && export HOLO_TEST_MOUNT_SEED_DIR="$m_seed"
         [ -n "$m_repo" ] && export HOLO_TEST_MOUNT_REPO="$m_repo"
         [ -n "$m_bridge" ] && export HOLO_TEST_MOUNT_BRIDGE="$m_bridge"
         if [ "$subcmd" = restic-backup ]; then
@@ -177,8 +179,14 @@ case "$1" in
                 export HOLO_TEST_MOUNT_APP_REL="apps/$m_app_name"
             fi
         fi
-        "$m_holo" "$@"
+        exec 3<&0
+        "$m_holo" "$@" <&3 &
+        hpid=$!
+        exec 3<&-
+        printf '%s\n' "$hpid" > "$FAKE_ROOT/$name.pid"
+        wait "$hpid"
         rc=$?
+        rm -f -- "$FAKE_ROOT/$name.pid"
         rm -rf -- "$pass_dir"
         exit "$rc"
     fi
@@ -6589,4 +6597,767 @@ fn ls_all_json(fx: &Fixture) -> serde_json::Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn has_restore_wrapper(data_dir: &Path) -> bool {
+    fs::read_dir(data_dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".restore-")
+    })
+}
+
+fn write_btrfs_root_state(state: &Path, root: &Path, extra: &str) {
+    fs::write(state, format!("root {}\n{extra}", root.display())).unwrap();
+}
+
+fn setup_seeded_plex_fixture(fx: &Fixture) -> (PathBuf, Vec<u8>, Vec<u8>, i64) {
+    use rustix::fs::{AtFlags, Timespec, Timestamps, XattrFlags};
+    use std::os::unix::fs::symlink;
+
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    fx.write("stack/plex/backup.toml", "exclude = [\"cache/\"]\n");
+    fx.write("stack/zeroapp/compose.yml", "services: {}\n");
+    fx.write("apps/zeroapp/unchanged.bin", &"Z".repeat(12 * 1024));
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "/config/db"},
+                    "volumes": [{
+                        "type": "bind",
+                        "source": fx.path("apps/plex/config"),
+                        "target": "/config"
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let app = fx.path("apps/plex");
+    fs::create_dir_all(app.join("config/db")).unwrap();
+    fs::create_dir_all(app.join("become-dir")).unwrap();
+    let unchanged_body = vec![b'U'; 16 * 1024];
+    let mut zero_lead = vec![0_u8; 4096];
+    zero_lead.extend_from_slice(b"tail-after-zeros");
+
+    fs::write(app.join("unchanged.bin"), &unchanged_body).unwrap();
+    fs::set_permissions(app.join("unchanged.bin"), fs::Permissions::from_mode(0o640)).unwrap();
+    rustix::fs::lsetxattr(
+        app.join("unchanged.bin"),
+        "user.holo_test",
+        b"xattr-ok",
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    let fixed_time = Timespec {
+        tv_sec: 1_735_787_045,
+        tv_nsec: 0,
+    };
+    let set_time = |rel: &str| {
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            app.join(rel),
+            &Timestamps {
+                last_access: fixed_time,
+                last_modification: fixed_time,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+    };
+    set_time("unchanged.bin");
+    fs::write(app.join("corrupt.bin"), b"expected-corrupt-body-1234").unwrap();
+    set_time("corrupt.bin");
+    fs::write(app.join("zero-lead.bin"), &zero_lead).unwrap();
+    fs::write(app.join("become-dir/inside.txt"), b"from-dir").unwrap();
+    symlink("unchanged.bin", app.join("become-link")).unwrap();
+    fs::write(app.join("become-sock"), b"was-file").unwrap();
+    fs::write(app.join("hl1.bin"), b"hardlink-data").unwrap();
+    fs::hard_link(app.join("hl1.bin"), app.join("hl2.bin")).unwrap();
+    fs::write(app.join("config/db/app.sqlite"), b"sqlite-data").unwrap();
+    fs::write(app.join("extra.db"), b"extra-nocow").unwrap();
+    fs::write(app.join("damaged.bin"), b"damaged-original").unwrap();
+
+    fx.create_at(FIRST_RUN).assert().success();
+    (app, unchanged_body, zero_lead, fixed_time.tv_sec)
+}
+
+fn mutate_seeded_plex_live_tree(
+    app: &Path,
+    zero_lead_len: usize,
+    fixed_sec: i64,
+) -> std::os::unix::net::UnixListener {
+    use rustix::fs::{AtFlags, Timespec, Timestamps};
+    use std::os::unix::net::UnixListener;
+
+    let fixed_time = Timespec {
+        tv_sec: fixed_sec,
+        tv_nsec: 0,
+    };
+    fs::write(app.join("corrupt.bin"), b"MUTATED!-corrupt-body-1234").unwrap();
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        app.join("corrupt.bin"),
+        &Timestamps {
+            last_access: fixed_time,
+            last_modification: fixed_time,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+    fs::write(app.join("zero-lead.bin"), vec![0x5a_u8; zero_lead_len]).unwrap();
+    fs::remove_dir_all(app.join("become-dir")).unwrap();
+    fs::write(app.join("become-dir"), b"now-a-file").unwrap();
+    fs::remove_file(app.join("become-link")).unwrap();
+    fs::create_dir_all(app.join("become-link")).unwrap();
+    fs::write(app.join("become-link/stale.txt"), b"stale").unwrap();
+    fs::remove_file(app.join("become-sock")).unwrap();
+    let sock = UnixListener::bind(app.join("become-sock")).unwrap();
+    fs::create_dir_all(app.join("cache")).unwrap();
+    fs::write(app.join("cache/temp.bin"), b"excluded-live").unwrap();
+    sock
+}
+
+#[test]
+fn btrfs_reflink_restore_seeds_repairs_transitions_hardlinks_nocow_and_zero_delta() {
+    let fx = Fixture::new();
+    let (app, unchanged_body, zero_lead, fixed_sec) = setup_seeded_plex_fixture(&fx);
+    let _sock = mutate_seeded_plex_live_tree(&app, zero_lead.len(), fixed_sec);
+
+    let extra_tag = inode_tag(&app.join("extra.db"));
+    let damaged_tag = inode_tag(&app.join("damaged.bin"));
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(
+        &state,
+        &fx.path("apps"),
+        &format!("nocow {extra_tag}\nfail_reflink {damaged_tag} EIO\n"),
+    );
+
+    // Ample-space seeded restore with forced verifyFile read error on zero-lead.bin.
+    let ample = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .env("HOLO_TEST_CHMOD_SEEDED_FILE", "zero-lead.bin")
+        .args(["restore", "latest", "plex", "--discard-old"])
+        .output()
+        .unwrap();
+    let ample_err = String::from_utf8_lossy(&ample.stderr);
+    assert!(ample.status.success(), "{ample_err}");
+    assert!(
+        ample_err.contains("seeding unchanged files from live folder")
+            && ample_err.contains("reused ")
+            && ample_err.contains("from live folder, restored "),
+        "{ample_err}"
+    );
+    assert_seeded_restore_tree(
+        &app,
+        &state,
+        &unchanged_body,
+        b"expected-corrupt-body-1234",
+        &zero_lead,
+        fixed_sec,
+    );
+    assert_zero_delta_deferred_restore(&fx, &state);
+}
+
+fn assert_seeded_restore_tree(
+    app: &Path,
+    state: &Path,
+    unchanged_body: &[u8],
+    corrupt_body: &[u8],
+    zero_lead: &[u8],
+    expected_mtime: i64,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let u_meta = fs::symlink_metadata(app.join("unchanged.bin")).unwrap();
+    let mut xbuf = [0_u8; 32];
+    let xlen =
+        rustix::fs::lgetxattr(app.join("unchanged.bin"), "user.holo_test", &mut xbuf).unwrap();
+    assert_eq!(
+        (u_meta.mode() & 0o777, u_meta.mtime(), &xbuf[..xlen]),
+        (0o640, expected_mtime, &b"xattr-ok"[..])
+    );
+    for (rel, expected) in [
+        ("unchanged.bin", unchanged_body),
+        ("corrupt.bin", corrupt_body),
+        ("zero-lead.bin", zero_lead),
+        ("become-dir/inside.txt", &b"from-dir"[..]),
+        ("become-sock", &b"was-file"[..]),
+        ("damaged.bin", &b"damaged-original"[..]),
+    ] {
+        assert_eq!(fs::read(app.join(rel)).unwrap(), expected, "file {rel}");
+    }
+    assert!(
+        fs::symlink_metadata(app.join("become-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!app.join("cache/temp.bin").exists());
+    let hl1 = fs::symlink_metadata(app.join("hl1.bin")).unwrap();
+    let hl2 = fs::symlink_metadata(app.join("hl2.bin")).unwrap();
+    assert_eq!((hl1.ino(), hl1.nlink()), (hl2.ino(), 2));
+    let nocow = btrfs_state_inodes(state, "nocow");
+    assert!(nocow.contains(&inode_tag(&app.join("config/db/app.sqlite"))));
+}
+
+fn assert_zero_delta_deferred_restore(fx: &Fixture, state: &Path) {
+    let docker_log = fx.path("docker.log");
+    let _ = fs::remove_file(&docker_log);
+    let dry = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "40960")
+        .args(["restore", "latest", "plex", "--dry-run"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry.status.success(), "{dry_err}");
+    assert!(dry_err.contains("space unconfirmed for plex"), "{dry_err}");
+    let logged = fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(
+        !logged.contains("run --rm"),
+        "dry run must not start a helper container:\n{logged}"
+    );
+
+    let plex_low = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "40960")
+        .args(["restore", "latest", "plex", "--discard-old"])
+        .output()
+        .unwrap();
+    let plex_err = String::from_utf8_lossy(&plex_low.stderr);
+    assert!(plex_low.status.success(), "{plex_err}");
+    // Only the 11-byte `config/db/app.sqlite` inside `holo.btrfs.nocow` is unseeded.
+    assert!(
+        plex_err.contains("checking space needed after reusing live files")
+            && plex_err.contains("space check passed: 11 B to restore")
+            && plex_err.contains("restored 11 B"),
+        "{plex_err}"
+    );
+
+    // `zeroapp` has no nocow dirs, so Restic omits `total_bytes` (treated as 0 B).
+    let zero = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "40960")
+        .args(["restore", "latest", "zeroapp", "--discard-old"])
+        .output()
+        .unwrap();
+    let zero_err = String::from_utf8_lossy(&zero.stderr);
+    assert!(zero.status.success(), "{zero_err}");
+    assert!(
+        zero_err.contains("checking space needed after reusing live files")
+            && zero_err.contains("space check passed: 0 B to restore")
+            && zero_err.contains("restored 0 B"),
+        "{zero_err}"
+    );
+}
+
+#[test]
+fn btrfs_reflink_low_space_remote_bridge_shortfall_and_multi_app_hints() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("stack/beta/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/unchanged.bin", &"A".repeat(12 * 1024));
+    fx.write("apps/alpha/small.txt", "original-small");
+    fx.write("apps/beta/file.bin", &"B".repeat(4 * 1024));
+    fx.remote()
+        .env("HOLO_TEST_NOW", FIRST_RUN)
+        .args(["backup", "create"])
+        .assert()
+        .success();
+
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+
+    // 1. Remote low-space seeded restore exercises two sequential bridge connections.
+    fx.write("apps/alpha/small.txt", "changed-small");
+    assert_remote_two_connection_low_space_restore(&fx, &state);
+
+    // 2. Deferred space shortfall refuses before stopping containers and cleans stage.
+    assert_deferred_shortfall_and_enospc_clean_stage(&fx, &state);
+
+    // 3. Multi-app/full btrfs upfront shortfall hints single-app restore; non-btrfs
+    //    and missing-live single-app restores do not defer.
+    assert_upfront_btrfs_and_non_deferred_fallbacks(&fx, &state);
+}
+
+fn assert_remote_two_connection_low_space_restore(fx: &Fixture, state: &Path) {
+    let wrap_dir = fx.path("wrap-rclone");
+    let count_log = fx.path("bridge-count.log");
+    common::write_executable(
+        &wrap_dir.join("rclone"),
+        format!(
+            "#!/bin/sh\npcomm=$(cat \"/proc/$PPID/comm\" 2>/dev/null || true)\nif [ \"$pcomm\" = holo ] && [ \"$1\" = serve ] && [ \"$2\" = restic ]; then echo conn >> \"{}\"; fi\nexec \"{}\" \"$@\"\n",
+            count_log.display(),
+            rclone_bin().display()
+        ),
+    );
+    let path_env = format!(
+        "{}:{}:{}:{}",
+        wrap_dir.display(),
+        fake_bin().display(),
+        restic_bin().parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = fx
+        .remote()
+        .env("PATH", path_env)
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "20000")
+        .args(["restore", "latest", "alpha", "--remote", "--discard-old"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("checking space needed")
+            && stderr.contains("space check passed:")
+            && stderr.contains("reused "),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("apps/alpha/small.txt")).unwrap(),
+        "original-small"
+    );
+    let conns = fs::read_to_string(&count_log).unwrap_or_default();
+    assert_eq!(
+        conns.lines().count(),
+        2,
+        "expected 2 sequential bridge connections (dry-run + restore), got:\n{conns}"
+    );
+}
+
+fn register_running_alpha(fx: &Fixture) {
+    fx.write("running", "aa\n");
+    fx.write(
+        "inspected",
+        &format!(
+            "{}\n",
+            container_line(
+                "aa",
+                "alpha",
+                &serde_json::json!([{
+                    "Type": "bind",
+                    "Source": fx.path("apps/alpha"),
+                    "RW": true,
+                }]),
+                "default",
+                None,
+            )
+        ),
+    );
+}
+
+fn assert_running_alpha_visible(fx: &Fixture, state: &Path) {
+    let probe = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .args(["restore", "latest", "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    assert!(
+        stderr.contains("stop container alpha"),
+        "expected running container `alpha` in dry-run plan:\n{stderr}"
+    );
+}
+
+fn assert_deferred_shortfall_and_enospc_clean_stage(fx: &Fixture, state: &Path) {
+    let docker_log = fx.path("docker.log");
+    register_running_alpha(fx);
+    assert_running_alpha_visible(fx, state);
+
+    // Mutate all 12 KiB so delta exceeds 4 KiB free space.
+    fx.write("apps/alpha/unchanged.bin", &"Z".repeat(12 * 1024));
+    let _ = fs::remove_file(&docker_log);
+    let short = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "20000")
+        .args(["restore", "latest", "alpha"])
+        .output()
+        .unwrap();
+    let short_err = String::from_utf8_lossy(&short.stderr);
+    assert_eq!(short.status.code(), Some(1), "{short_err}");
+    assert!(
+        short_err.contains("alpha needs")
+            && short_err.contains("reserve")
+            && short_err.contains("4.0 KiB free"),
+        "{short_err}"
+    );
+    assert!(!has_restore_wrapper(&fx.path("apps")));
+    assert_eq!(
+        fs::read(fx.path("apps/alpha/unchanged.bin")).unwrap(),
+        vec![b'Z'; 12 * 1024]
+    );
+    assert!(
+        !fs::read_to_string(&docker_log)
+            .unwrap_or_default()
+            .contains("stop aa"),
+        "deferred space shortfall must not stop containers"
+    );
+
+    // Fatal ENOSPC during seeding aborts before stopping containers and cleans stage.
+    let tag = inode_tag(&fx.path("apps/alpha/unchanged.bin"));
+    let enospc_state = fx.path("btrfs-enospc-state");
+    write_btrfs_root_state(
+        &enospc_state,
+        &fx.path("apps"),
+        &format!("fail_reflink {tag} ENOSPC\n"),
+    );
+    let _ = fs::remove_file(&docker_log);
+    let enospc = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", &enospc_state)
+        .args(["restore", "latest", "alpha"])
+        .output()
+        .unwrap();
+    assert_eq!(enospc.status.code(), Some(1));
+    assert!(!has_restore_wrapper(&fx.path("apps")));
+    assert!(
+        !fs::read_to_string(&docker_log)
+            .unwrap_or_default()
+            .contains("stop aa"),
+        "fatal ENOSPC during seeding must not stop containers"
+    );
+    fx.write("running", "");
+    fx.write("inspected", "");
+}
+
+fn assert_upfront_btrfs_and_non_deferred_fallbacks(fx: &Fixture, state: &Path) {
+    let full = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", "latest", "--dry-run"])
+        .output()
+        .unwrap();
+    let full_err = String::from_utf8_lossy(&full.stderr);
+    assert_eq!(full.status.code(), Some(1), "{full_err}");
+    assert!(
+        full_err.contains("restore alpha individually to reuse unchanged live data on btrfs")
+            && full_err.contains("restore other apps separately"),
+        "{full_err}"
+    );
+
+    let multi = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", "latest", "alpha", "beta", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(multi.status.code(), Some(1));
+
+    // Non-btrfs single-app restore does not defer.
+    let non_btrfs = fx
+        .holo()
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", "latest", "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(non_btrfs.status.code(), Some(1));
+
+    // Missing live folder on btrfs does not defer.
+    fs::remove_dir_all(fx.path("apps/alpha")).unwrap();
+    let missing_live = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", "latest", "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let missing_err = String::from_utf8_lossy(&missing_live.stderr);
+    assert_eq!(missing_live.status.code(), Some(1), "{missing_err}");
+    assert!(
+        missing_err.contains("free space in data_dir first"),
+        "{missing_err}"
+    );
+}
+
+fn strip_app_root_from_snapshot(repo: &Path, app: &str) {
+    let snaps_out = Command::new(restic_bin())
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .args(["-r"])
+        .arg(repo)
+        .args(["snapshots", "--json", "--tag", &format!("app:{app}")])
+        .output()
+        .unwrap();
+    assert!(snaps_out.status.success());
+    let snaps: Vec<serde_json::Value> = serde_json::from_slice(&snaps_out.stdout).unwrap();
+    let snap_id = snaps[0]["id"].as_str().unwrap();
+    let rewrite = Command::new(restic_bin())
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .args(["-r"])
+        .arg(repo)
+        .args([
+            "rewrite",
+            "--forget",
+            "--exclude",
+            &format!("/apps/{app}"),
+            snap_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rewrite.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rewrite.stderr)
+    );
+}
+
+#[test]
+fn btrfs_reflink_rejects_missing_app_root_and_preserves_failed_app_dry_run_status() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("stack/emptyapp/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/data.bin", &"D".repeat(12 * 1024));
+    fs::create_dir_all(fx.path("apps/emptyapp")).unwrap();
+    fx.create_at(FIRST_RUN).assert().success();
+
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+
+    // Legitimately empty `/apps/emptyapp` restores cleanly on btrfs.
+    fx.holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["restore", "latest", "emptyapp", "--discard-old"])
+        .assert()
+        .success();
+    assert!(fx.path("apps/emptyapp").is_dir());
+
+    strip_app_root_from_snapshot(&fx.path("backups/repo"), "alpha");
+
+    // Dry run, single-app --discard-old, and full restore must all fail in planning.
+    let live_before = fs::read(fx.path("apps/alpha/data.bin")).unwrap();
+    for args in [
+        &["restore", "latest", "alpha", "--dry-run"][..],
+        &["restore", "latest", "alpha", "--discard-old"][..],
+        &["restore", "latest", "--overwrite-config"][..],
+    ] {
+        let out = fx
+            .holo()
+            .env("HOLO_TEST_BTRFS_NOCOW", &state)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}:\n{stderr}");
+        assert!(stderr.contains("does not contain /apps/alpha"), "{stderr}");
+        assert_eq!(
+            fs::read(fx.path("apps/alpha/data.bin")).unwrap(),
+            live_before
+        );
+    }
+
+    assert_deferred_dry_run_preserves_failed_app_exit_code(&fx, &state);
+}
+
+fn assert_deferred_dry_run_preserves_failed_app_exit_code(fx: &Fixture, state: &Path) {
+    fx.write("stack/beta/compose.yml", "services: {}\n");
+    fx.write("apps/beta/file.txt", "beta");
+    let partial = fx
+        .holo()
+        .env("HOLO_TEST_NOW", SECOND_RUN)
+        .env("FAKE_FAILED_APP", "beta")
+        .args(["backup", "create", "alpha", "beta"])
+        .output()
+        .unwrap();
+    assert_eq!(partial.status.code(), Some(1));
+    let dry_failed = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", SECOND_RUN, "--apps", "--dry-run"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry_failed.stderr);
+    assert_eq!(dry_failed.status.code(), Some(1), "{dry_err}");
+    assert!(
+        dry_err.contains("skipping app beta") && dry_err.contains("space unconfirmed for alpha"),
+        "{dry_err}"
+    );
+}
+
+#[test]
+fn btrfs_reflink_sigint_cancels_all_restore_helper_phases_and_cleans_stage() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/data.bin", &"S".repeat(12 * 1024));
+    fx.create_at(FIRST_RUN).assert().success();
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+    register_running_alpha(&fx);
+
+    for phase in ["seed", "check", "restore", "remap"] {
+        let ready = fx.path(&format!("pause-{phase}.ready"));
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(fx.path("docker.log"));
+        let child = fx
+            .holo()
+            .env("HOLO_TEST_BTRFS_NOCOW", &state)
+            .env("HOLO_TEST_FREE_SPACE", "4096")
+            .env("HOLO_TEST_FS_CAPACITY", "20000")
+            .env("HOLO_TEST_RESTORE_PAUSE", phase)
+            .env("HOLO_TEST_RESTORE_PAUSE_READY", &ready)
+            .args(["restore", "latest", "alpha"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "restore helper never entered phase `{phase}`"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let signaled_at = Instant::now();
+        kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let elapsed = signaled_at.elapsed();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(130),
+            "phase `{phase}` did not exit 130:\n{stderr}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "phase `{phase}` took {elapsed:?} to exit after SIGINT (expected prompt handling, not SIGKILL timeout):\n{stderr}"
+        );
+        assert!(
+            !has_restore_wrapper(&fx.path("apps")),
+            "phase `{phase}` left .restore-* staging folder behind"
+        );
+        assert_eq!(
+            fs::read(fx.path("apps/alpha/data.bin")).unwrap(),
+            vec![b'S'; 12 * 1024]
+        );
+        let docker_log = fs::read_to_string(fx.path("docker.log")).unwrap_or_default();
+        assert!(
+            !docker_log.lines().any(|line| line.starts_with("stop ")),
+            "phase `{phase}` must not stop containers:\n{docker_log}"
+        );
+    }
+}
+
+#[test]
+fn btrfs_reflink_sigint_and_sigterm_forward_to_running_restic_children() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/data.bin", &"R".repeat(12 * 1024));
+    fx.create_at(FIRST_RUN).assert().success();
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+    register_running_alpha(&fx);
+
+    let real_restic = restic_bin();
+    let wrapper = format!(
+        r#"#!/bin/sh
+case " $* " in
+  *" restore "*)
+    is_dry=0
+    case " $* " in *" --dry-run "*) is_dry=1 ;; esac
+    if [ "${{BLOCK_RESTIC_DRY_RUN:-}}" = "$is_dry" ]; then
+      sleep 60 >/dev/null 2>&1 &
+      spid=$!
+      trap 'kill "$spid" 2>/dev/null; printf "INT\n" > "$BLOCK_RESTIC_GOT"; exit 130' INT
+      trap 'kill "$spid" 2>/dev/null; printf "TERM\n" > "$BLOCK_RESTIC_GOT"; exit 143' TERM
+      touch "$BLOCK_RESTIC_READY"
+      wait "$spid"
+      exit 1
+    fi
+    ;;
+esac
+exec '{}' "$@"
+"#,
+        real_restic.display()
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (label, dry_flag, sig) in [
+        ("check-int", "1", Signal::INT),
+        ("check-term", "1", Signal::TERM),
+        ("restore-int", "0", Signal::INT),
+        ("restore-term", "0", Signal::TERM),
+    ] {
+        assert_blocked_restic_receives_sigint(&fx, &state, label, dry_flag, sig);
+    }
+}
+
+fn assert_blocked_restic_receives_sigint(
+    fx: &Fixture,
+    state: &Path,
+    label: &str,
+    dry_flag: &str,
+    sig: Signal,
+) {
+    let ready = fx.path(&format!("block-{label}.ready"));
+    let got = fx.path(&format!("block-{label}.got"));
+    let _ = fs::remove_file(&ready);
+    let _ = fs::remove_file(&got);
+    let _ = fs::remove_file(fx.path("docker.log"));
+    let child = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "20000")
+        .env("BLOCK_RESTIC_DRY_RUN", dry_flag)
+        .env("BLOCK_RESTIC_READY", &ready)
+        .env("BLOCK_RESTIC_GOT", &got)
+        .args(["restore", "latest", "alpha"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "blocking restic child never started for `{label}`"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let signaled_at = Instant::now();
+    kill_process(Pid::from_child(&child), sig).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let elapsed = signaled_at.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{label}:\n{stderr}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "{label} took {elapsed:?} to exit after signal:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&got).unwrap().trim(),
+        "INT",
+        "{label}: restore helper must forward SIGINT to active restic child"
+    );
+    assert!(!has_restore_wrapper(&fx.path("apps")), "{label}");
+    assert_eq!(
+        fs::read(fx.path("apps/alpha/data.bin")).unwrap(),
+        vec![b'R'; 12 * 1024]
+    );
+    let docker_log = fs::read_to_string(fx.path("docker.log")).unwrap_or_default();
+    assert!(
+        !docker_log.lines().any(|line| line.starts_with("stop ")),
+        "{label}: containers must not be stopped:\n{docker_log}"
+    );
 }

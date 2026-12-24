@@ -924,22 +924,27 @@ mod tests {
             RawLsNode {
                 raw_rel: b"keep.txt".to_vec(),
                 kind: "file".into(),
+                size: 1,
             },
             RawLsNode {
                 raw_rel: b"raced.tmp".to_vec(),
                 kind: "file".into(),
+                size: 1,
             },
             RawLsNode {
                 raw_rel: b"NewCache".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"NewCache/junk".to_vec(),
                 kind: "file".into(),
+                size: 1,
             },
             RawLsNode {
                 raw_rel: b"EmptyCache".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
         ];
         let walk = find_raced_excludes("/apps/plex", &nodes, &rules).unwrap();
@@ -986,14 +991,17 @@ mod tests {
             RawLsNode {
                 raw_rel: b"dir\nparent".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"dirXparent".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"dir\nparent/raced.tmp".to_vec(),
                 kind: "file".into(),
+                size: 1,
             },
         ];
         let raced = find_raced_excludes("/apps/plex", &nodes, &rules).unwrap();
@@ -1070,18 +1078,22 @@ mod tests {
             RawLsNode {
                 raw_rel: b"omit\xef\xbf\xbd.tmp".to_vec(),
                 kind: "file".to_owned(),
+                size: 1,
             },
             RawLsNode {
                 raw_rel: b"dir\xef\xbf\xbd".to_vec(),
                 kind: "dir".to_owned(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"dir\xef\xbf\xbd/keep.txt".to_vec(),
                 kind: "file".to_owned(),
+                size: 1,
             },
             RawLsNode {
                 raw_rel: b"keep.txt".to_vec(),
                 kind: "file".to_owned(),
+                size: 1,
             },
         ];
 
@@ -1100,6 +1112,7 @@ mod tests {
         let mixed_nodes = vec![RawLsNode {
             raw_rel: b"omit\xef\xbf\xbd\xff.tmp".to_vec(),
             kind: "file".to_owned(),
+            size: 1,
         }];
         let mixed_rules = matcher(["omit????.tmp"]).unwrap();
         let err = find_raced_excludes("/apps/alpha", &mixed_nodes, &mixed_rules)
@@ -1111,6 +1124,7 @@ mod tests {
         let kept_non_utf8 = vec![RawLsNode {
             raw_rel: b"keep\xff.txt".to_vec(),
             kind: "file".to_owned(),
+            size: 1,
         }];
         let negated_rules = matcher(["*", "!/keep?.txt"]).unwrap();
         let kept_res = find_raced_excludes("/apps/alpha", &kept_non_utf8, &negated_rules).unwrap();

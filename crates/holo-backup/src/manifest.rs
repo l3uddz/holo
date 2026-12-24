@@ -293,12 +293,31 @@ pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create backup_dir {}", path.display()))
 }
 
-pub(crate) fn free_space(path: &Path) -> Result<u64> {
+/// Maximum safety reserve held back during deferred btrfs low-space checks.
+pub(crate) const MAX_DELTA_RESERVE: u64 = 1024 * 1024 * 1024;
+
+/// Available space and total capacity of the filesystem holding a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FilesystemSpace {
+    pub free: u64,
+    pub capacity: u64,
+}
+
+/// Computes the filesystem-scaled safety reserve (`min(1 GiB, capacity / 100)`)
+/// for deferred single-app btrfs low-space checks.
+pub(crate) fn delta_space_reserve(capacity: u64) -> u64 {
+    (capacity / 100).min(MAX_DELTA_RESERVE)
+}
+
+pub(crate) fn filesystem_space(path: &Path) -> Result<FilesystemSpace> {
     #[cfg(debug_assertions)]
     if let Some(value) = std::env::var_os("HOLO_TEST_FREE_SPACE")
-        && let Ok(bytes) = value.to_string_lossy().parse()
+        && let Ok(free) = value.to_string_lossy().parse()
     {
-        return Ok(bytes);
+        let capacity = std::env::var_os("HOLO_TEST_FS_CAPACITY")
+            .and_then(|v| v.to_string_lossy().parse().ok())
+            .unwrap_or(free);
+        return Ok(FilesystemSpace { free, capacity });
     }
     let existing = existing_prefix(path)?;
     let mut probe = existing.as_path();
@@ -309,7 +328,14 @@ pub(crate) fn free_space(path: &Path) -> Result<u64> {
     }
     let stat = rustix::fs::statvfs(probe)
         .with_context(|| format!("check free space at {}", probe.display()))?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    Ok(FilesystemSpace {
+        free: stat.f_bavail.saturating_mul(stat.f_frsize),
+        capacity: stat.f_blocks.saturating_mul(stat.f_frsize),
+    })
+}
+
+pub(crate) fn free_space(path: &Path) -> Result<u64> {
+    Ok(filesystem_space(path)?.free)
 }
 
 /// Whether these bytes match a holo run name, `YYYYMMDDTHHMMSSZ`.
@@ -436,5 +462,22 @@ mod tests {
             redacted.archives[0].skipped[0],
             PathBuf::from("/stacks/s3cr3t/sock")
         );
+    }
+
+    #[test]
+    fn delta_space_reserve_scales_with_capacity_and_caps_at_one_gib() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(delta_space_reserve(0), 0);
+        assert_eq!(delta_space_reserve(512 * MIB), 512 * MIB / 100);
+        assert_eq!(delta_space_reserve(50 * GIB), 50 * GIB / 100);
+        assert_eq!(delta_space_reserve(100 * GIB), GIB);
+        assert_eq!(delta_space_reserve(10 * 1024 * GIB), GIB);
+        assert_eq!(delta_space_reserve(u64::MAX), GIB);
+
+        let dir = tempfile::tempdir().unwrap();
+        let space = filesystem_space(dir.path()).unwrap();
+        assert!(space.capacity > 0);
+        assert!(space.capacity >= space.free);
     }
 }

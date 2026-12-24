@@ -9358,3 +9358,38 @@ fn docker_up_prepares_dotted_bind_nocow_dir_and_masks_stored_env_values() {
     assert!(db_dir.is_dir());
     assert!(has_nocow_in_state(&state, &db_dir));
 }
+
+#[test]
+fn restore_help_keeps_existing_cli_flags_without_adding_options() {
+    let fx = Fixture::new();
+    let out = fx.holo().args(["restore", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    let actual: std::collections::BTreeSet<&str> = help
+        .lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find(|tok| tok.starts_with("--"))
+                .map(|tok| tok.trim_end_matches([',', ':']))
+        })
+        .collect();
+    let expected: std::collections::BTreeSet<&str> = [
+        "--apps",
+        "--config",
+        "--discard-old",
+        "--dry-run",
+        "--help",
+        "--host",
+        "--overwrite-config",
+        "--quiet...",
+        "--remote",
+        "--repo",
+        "--verbose...",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        actual, expected,
+        "unexpected `holo restore --help` flags:\n{help}"
+    );
+}

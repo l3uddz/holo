@@ -17,13 +17,14 @@ use tracing::warn;
 use crate::bridge;
 use crate::config_snapshot::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
-use crate::helper::{Helper, ResticRestoreRequest};
+use crate::helper::{Helper, ResticRestoreOutcome, ResticRestoreRequest};
 use crate::inspect::load_published_run;
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::remote;
 use crate::repo::{self, GroupedRun, RepoTarget};
-use crate::restic::Restic;
+use crate::restic::{RawLsNode, Restic, RestoreSpaceCheck};
 use crate::restore_post;
+use crate::restore_seed;
 use crate::run::warn_leftover_local;
 use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::Host;
@@ -81,20 +82,32 @@ struct AppRestore {
     snap_id: String,
     bytes: u64,
     paths: Paths,
+    seed_eligible: bool,
+    nodes: Option<Vec<RawLsNode>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct OversizedApp {
     name: String,
     bytes: u64,
     has_live: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SpacePlan {
+    Fits,
+    DeferredSingleApp { app: String, needed: u64, free: u64 },
+    Shortfall(SpaceShortfall),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct SpaceShortfall {
     needed: u64,
     free: u64,
     total_apps: usize,
     any_live: bool,
     needs_config_first: bool,
+    on_btrfs: bool,
     oversized: Vec<OversizedApp>,
 }
 
@@ -107,17 +120,7 @@ impl SpaceShortfall {
             size(self.free),
         );
         if self.oversized.is_empty() {
-            let hint = match (self.any_live, self.needs_config_first) {
-                (true, true) => {
-                    "restore config first with --config, then restore one app at a time with \
-                     --discard-old, or free space in data_dir first"
-                }
-                (true, false) => {
-                    "restore one app at a time with --discard-old, or free space in data_dir first"
-                }
-                (false, _) => "free space in data_dir first",
-            };
-            return anyhow::anyhow!("{base}; {hint}");
+            return anyhow::anyhow!("{base}; {}", self.multi_app_hint());
         }
         let names = self
             .oversized
@@ -125,14 +128,42 @@ impl SpaceShortfall {
             .map(|app| format!("{} ({})", app.name, size(app.bytes)))
             .collect::<Vec<_>>()
             .join(", ");
+        let verb = if self.oversized.len() == 1 {
+            "exceeds"
+        } else {
+            "exceed"
+        };
+        anyhow::anyhow!(
+            "{base}; {names} {verb} free space — {}",
+            self.oversized_hint()
+        )
+    }
+
+    fn multi_app_hint(&self) -> &'static str {
+        match (self.any_live, self.needs_config_first) {
+            (true, true) => {
+                "restore config first with --config, then restore one app at a time with \
+                 --discard-old, or free space in data_dir first"
+            }
+            (true, false) => {
+                "restore one app at a time with --discard-old, or free space in data_dir first"
+            }
+            (false, _) => "free space in data_dir first",
+        }
+    }
+
+    fn oversized_hint(&self) -> String {
         let has_live = self.oversized.iter().any(|app| app.has_live);
         let has_smaller = self.total_apps > self.oversized.len();
+        if self.on_btrfs && has_live {
+            return self.btrfs_oversized_hint(has_smaller);
+        }
         let separate = if self.needs_config_first {
             "restore config first with --config and restore other apps separately"
         } else {
             "restore other apps separately"
         };
-        let hint = match (has_live, has_smaller) {
+        match (has_live, has_smaller) {
             (true, true) => format!(
                 "{separate}, or verify the backup, stop containers, and move the live folder \
                  to another filesystem (or free space) first"
@@ -142,14 +173,66 @@ impl SpaceShortfall {
                 .to_owned(),
             (false, true) => format!("{separate}, or free space in data_dir first"),
             (false, false) => "free space in data_dir first".to_owned(),
-        };
-        let verb = if self.oversized.len() == 1 {
-            "exceeds"
-        } else {
-            "exceed"
-        };
-        anyhow::anyhow!("{base}; {names} {verb} free space — {hint}")
+        }
     }
+
+    fn btrfs_oversized_hint(&self, has_smaller: bool) -> String {
+        let live_names: Vec<&str> = self
+            .oversized
+            .iter()
+            .filter(|app| app.has_live)
+            .map(|app| app.name.as_str())
+            .collect();
+        let absent_names: Vec<&str> = self
+            .oversized
+            .iter()
+            .filter(|app| !app.has_live)
+            .map(|app| app.name.as_str())
+            .collect();
+        let individual = format!(
+            "restore {} individually to reuse unchanged live data on btrfs",
+            live_names.join(", ")
+        );
+        let mut clauses = vec![individual];
+        if has_smaller {
+            clauses.push("restore other apps separately".to_owned());
+        }
+        if !absent_names.is_empty() {
+            clauses.push(format!(
+                "free space in data_dir before restoring {}",
+                absent_names.join(", ")
+            ));
+        }
+        let body = join_hint_clauses(&clauses);
+        if self.needs_config_first {
+            format!("restore config first with --config, then {body}")
+        } else {
+            body
+        }
+    }
+}
+
+fn join_hint_clauses(clauses: &[String]) -> String {
+    match clauses {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first}, and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
+fn format_deferred_space_error(data: &Path, app: &str, check: RestoreSpaceCheck) -> anyhow::Error {
+    let total = check.estimated.saturating_add(check.reserve);
+    anyhow::anyhow!(
+        "not enough free space in data_dir {}: {app} needs {} to restore plus {} reserve \
+         ({} total) after reusing unchanged live data, {} free; verify the backup, stop \
+         containers, and move the live folder to another filesystem (or free space) first",
+        data.display(),
+        size(check.estimated),
+        size(check.reserve),
+        size(total),
+        size(check.free),
+    )
 }
 
 pub(crate) struct Paths {
@@ -252,7 +335,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         )
         .and_then(|plan| {
             plan.preview(config, args.discard_old)?;
-            plan.check_space()?;
+            plan.check_space_dry_run()?;
             Ok(plan.status())
         })
     };
@@ -484,7 +567,8 @@ fn restore(
         remap,
         Some(interrupt),
     )?;
-    plan.check_space()?;
+    plan.check_space_apply()?;
+    let check_delta_space = matches!(plan.space, SpacePlan::DeferredSingleApp { .. });
     let status = plan.status();
     interrupt.check()?;
     let mut wrote_config = false;
@@ -512,6 +596,7 @@ fn restore(
         data: &plan.data,
         remap,
         discard: args.discard_old,
+        check_delta_space,
         nocow_by_app: &nocow_by_app,
         interrupt,
     }
@@ -630,7 +715,7 @@ struct Plan {
     config: Option<ConfigPlan>,
     data: PathBuf,
     apps: Vec<AppRestore>,
-    space_shortfall: Option<SpaceShortfall>,
+    space: SpacePlan,
     skipped_failed: bool,
 }
 
@@ -676,8 +761,8 @@ impl Plan {
             || manifest::existing_prefix(&current.data_dir()),
             |cfg| Ok(cfg.data.clone()),
         )?;
-        let (apps, space_shortfall) = if args.scope.config {
-            (Vec::new(), None)
+        let (apps, space) = if args.scope.config {
+            (Vec::new(), SpacePlan::Fits)
         } else {
             let names = config
                 .as_ref()
@@ -687,7 +772,18 @@ impl Plan {
                 .iter()
                 .chain(config.iter().flat_map(|cfg| &cfg.stacks))
                 .collect();
-            plan_apps(target, group, &data, &names, selected, &stacks, current)?
+            plan_apps(
+                restic,
+                target,
+                group,
+                &data,
+                &names,
+                selected,
+                &stacks,
+                current,
+                config.is_some(),
+                interrupt,
+            )?
         };
         leftovers(&data)?;
         if remap.from != remap.to {
@@ -703,16 +799,33 @@ impl Plan {
             config,
             data,
             apps,
-            space_shortfall,
+            space,
             skipped_failed,
         })
     }
 
-    fn check_space(&self) -> Result<()> {
-        if let Some(shortfall) = &self.space_shortfall {
+    fn check_space_apply(&self) -> Result<()> {
+        if let SpacePlan::Shortfall(shortfall) = &self.space {
             return Err(shortfall.format_error(&self.data));
         }
         Ok(())
+    }
+
+    fn check_space_dry_run(&self) -> Result<()> {
+        match &self.space {
+            SpacePlan::Fits => Ok(()),
+            SpacePlan::DeferredSingleApp { app, needed, free } => {
+                warn!(
+                    "space unconfirmed for {app}: a full copy needs {}, {} free; restore will \
+                     seed unchanged files from the live folder on btrfs and check space needed \
+                     before stopping containers",
+                    size(*needed),
+                    size(*free),
+                );
+                Ok(())
+            }
+            SpacePlan::Shortfall(shortfall) => Err(shortfall.format_error(&self.data)),
+        }
     }
 
     fn status(&self) -> ExitCode {
@@ -785,14 +898,18 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
 }
 
 struct PlanContext<'a> {
+    restic: &'a Restic,
+    current: &'a Config,
     target: &'a RepoTarget,
     group: &'a GroupedRun,
     data: &'a Path,
+    data_is_btrfs: bool,
     names: &'a BTreeSet<String>,
     host: &'a Host,
     time: &'a str,
     stacks: &'a [(&'a String, &'a PathBuf)],
     config_paths: Vec<PathBuf>,
+    interrupt: Option<&'a Interrupt>,
 }
 
 impl PlanContext<'_> {
@@ -822,13 +939,101 @@ impl PlanContext<'_> {
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
         protect_config(&self.config_paths, name, &paths.live)?;
         paths.check(self.host)?;
+        let seed_eligible = self.data_is_btrfs && extract::directory(&paths.live)?;
+        let nodes = if seed_eligible {
+            Some(load_verified_app_nodes(
+                self.restic,
+                self.current,
+                self.target,
+                name,
+                &snap.id,
+                self.interrupt,
+            )?)
+        } else {
+            None
+        };
         Ok(AppRestore {
             name: name.clone(),
             snap_id: snap.id.clone(),
             bytes: archive.bytes_read,
             paths,
+            seed_eligible,
+            nodes,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct SpaceCheckScope<'a> {
+    data: &'a Path,
+    current: &'a Config,
+    with_config: bool,
+    on_btrfs: bool,
+    free: u64,
+}
+
+fn plan_space(apps: &[AppRestore], scope: SpaceCheckScope<'_>) -> Result<SpacePlan> {
+    let needed = apps
+        .iter()
+        .map(|app| app.bytes)
+        .fold(0_u64, u64::saturating_add);
+    if scope.free >= needed {
+        return Ok(SpacePlan::Fits);
+    }
+    if !scope.with_config
+        && let [only] = apps
+        && only.seed_eligible
+    {
+        return Ok(SpacePlan::DeferredSingleApp {
+            app: only.name.clone(),
+            needed,
+            free: scope.free,
+        });
+    }
+    let current_names = registered(scope.current).unwrap_or_default();
+    let current_data = manifest::existing_prefix(&scope.current.data_dir())?;
+    let mut any_live = false;
+    let mut needs_config_first = scope.data != current_data;
+    let mut oversized = Vec::new();
+    for app in apps {
+        let has_live = extract::directory(&app.paths.live)?;
+        any_live |= has_live;
+        needs_config_first |= !current_names.contains(&app.name);
+        if app.bytes > scope.free {
+            oversized.push(OversizedApp {
+                name: app.name.clone(),
+                bytes: app.bytes,
+                has_live,
+            });
+        }
+    }
+    Ok(SpacePlan::Shortfall(SpaceShortfall {
+        needed,
+        free: scope.free,
+        total_apps: apps.len(),
+        any_live,
+        needs_config_first,
+        on_btrfs: scope.on_btrfs,
+        oversized,
+    }))
+}
+
+fn load_verified_app_nodes(
+    restic: &Restic,
+    config: &Config,
+    target: &RepoTarget,
+    app_name: &str,
+    snap_id: &str,
+    interrupt: Option<&Interrupt>,
+) -> Result<Vec<RawLsNode>> {
+    let app_root = format!("/apps/{app_name}");
+    let nodes =
+        restic.ls_exact_app_nodes(config, &target.restic_arg(), snap_id, &app_root, interrupt)?;
+    ensure!(
+        restore_seed::has_app_root_dir(&nodes),
+        "snapshot {snap_id} for app `{app_name}` does not contain {app_root}"
+    );
+    Ok(nodes)
 }
 
 /// The configuration can sit beside the app. Only a path the exchange
@@ -889,7 +1094,9 @@ fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_apps(
+    restic: &Restic,
     target: &RepoTarget,
     group: &GroupedRun,
     data: &Path,
@@ -897,58 +1104,42 @@ fn plan_apps(
     selected: Vec<&Archive>,
     stacks: &[(&String, &PathBuf)],
     current: &Config,
-) -> Result<(Vec<AppRestore>, Option<SpaceShortfall>)> {
+    with_config: bool,
+    interrupt: Option<&Interrupt>,
+) -> Result<(Vec<AppRestore>, SpacePlan)> {
     let host = Host::read(data)?;
     let time = manifest::now()?;
+    let data_is_btrfs = holo_sys::btrfs::is_btrfs_statfs(data).unwrap_or(false);
     let ctx = PlanContext {
+        restic,
+        current,
         target,
         group,
         data,
+        data_is_btrfs,
         names,
         host: &host,
         time: &time,
         stacks,
         config_paths: active_config_paths(current)?,
+        interrupt,
     };
     let apps: Vec<AppRestore> = selected
         .into_iter()
         .map(|archive| ctx.plan_app(archive))
         .collect::<Result<_>>()?;
-    let needed = apps
-        .iter()
-        .map(|app| app.bytes)
-        .fold(0_u64, u64::saturating_add);
     let free = manifest::free_space(data)?;
-    let shortfall = if free < needed {
-        let current_names = registered(current).unwrap_or_default();
-        let current_data = manifest::existing_prefix(&current.data_dir())?;
-        let mut any_live = false;
-        let mut needs_config_first = data != current_data;
-        let mut oversized = Vec::new();
-        for app in &apps {
-            let has_live = extract::directory(&app.paths.live)?;
-            any_live |= has_live;
-            needs_config_first |= !current_names.contains(&app.name);
-            if app.bytes > free {
-                oversized.push(OversizedApp {
-                    name: app.name.clone(),
-                    bytes: app.bytes,
-                    has_live,
-                });
-            }
-        }
-        Some(SpaceShortfall {
-            needed,
+    let space = plan_space(
+        &apps,
+        SpaceCheckScope {
+            data,
+            current,
+            with_config,
+            on_btrfs: data_is_btrfs,
             free,
-            total_apps: apps.len(),
-            any_live,
-            needs_config_first,
-            oversized,
-        })
-    } else {
-        None
-    };
-    Ok((apps, shortfall))
+        },
+    )?;
+    Ok((apps, space))
 }
 
 fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
@@ -983,6 +1174,7 @@ struct RestoreContext<'a> {
     data: &'a Path,
     remap: Remap,
     discard: bool,
+    check_delta_space: bool,
     nocow_by_app: &'a BTreeMap<String, Vec<PathBuf>>,
     interrupt: &'a Interrupt,
 }
@@ -1006,42 +1198,19 @@ impl RestoreContext<'_> {
         Ok(idle)
     }
 
-    fn restore_app(&self, helper: &Helper<'_>, app: AppRestore) -> Result<bool> {
+    fn restore_app(&self, helper: &Helper<'_>, mut app: AppRestore) -> Result<bool> {
+        let summary = self.stage_app_restore(helper, &mut app)?;
+        let name = app.name;
         let paths = app.paths;
-        let declared_nocow = self
-            .nocow_by_app
-            .get(&app.name)
-            .map_or(&[][..], Vec::as_slice);
-        let verified_nocow = if declared_nocow.is_empty() {
-            Vec::new()
-        } else {
-            let app_root = format!("/apps/{}", app.name);
-            let nodes = self.restic.ls_exact_app_nodes(
-                self.config,
-                &self.target.restic_arg(),
-                &app.snap_id,
-                &app_root,
-                Some(self.interrupt),
-            )?;
-            restore_post::verified_nocow_dirs(&nodes, declared_nocow)
-        };
-        let exclude_btrfs_xattrs = !verified_nocow.is_empty();
-
-        step!("restoring {}", app.name);
-        if let Err(err) = self.run_restore_helper(
-            helper,
-            &app.name,
-            &app.snap_id,
-            &paths.wrap,
-            &verified_nocow,
-            exclude_btrfs_xattrs,
-        ) {
-            // Strictly pre-exchange: safe to remove the root-owned staging wrapper.
-            cleanup_extract_stage(helper, self.data, &paths.wrap);
-            return Err(err).with_context(|| format!("restore {}", app.name));
+        if summary.bytes_skipped > 0 {
+            detail!(
+                "reused {} from live folder, restored {}",
+                size(summary.bytes_skipped),
+                size(summary.bytes_restored),
+            );
         }
 
-        let mut stopped = self.stop_or_cleanup(helper, &app.name, &paths)?;
+        let mut stopped = self.stop_or_cleanup(helper, &name, &paths)?;
         let restarted = stopped.any();
         // Once exchange begins, NEVER run recursive remove_cleanup on `paths.wrap`:
         // if renaming swapped-out live data to `paths.old` fails, original data
@@ -1058,28 +1227,91 @@ impl RestoreContext<'_> {
         } else if paths.old.is_dir() {
             note!("old data is in {}", paths.old.display());
         }
-        done!("restored {}", app.name);
+        done!("restored {name}");
         Ok(restarted)
+    }
+
+    fn stage_app_restore(
+        &self,
+        helper: &Helper<'_>,
+        app: &mut AppRestore,
+    ) -> Result<crate::restic::RestoreSummary> {
+        let declared_nocow = self
+            .nocow_by_app
+            .get(&app.name)
+            .map_or(&[][..], Vec::as_slice);
+        let nodes = self.resolve_app_nodes(app, declared_nocow)?;
+        let verified_nocow = nodes.as_deref().map_or_else(Vec::new, |entries| {
+            restore_post::verified_nocow_dirs(entries, declared_nocow)
+        });
+        let seed_dir = prepare_seed_dir(app.seed_eligible, nodes.as_deref(), &verified_nocow)?;
+
+        step!("restoring {}", app.name);
+        let outcome = match self.run_restore_helper(
+            helper,
+            app,
+            &verified_nocow,
+            seed_dir.as_ref().map(tempfile::TempDir::path),
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Strictly pre-exchange: safe to remove the root-owned staging wrapper.
+                cleanup_extract_stage(helper, self.data, &app.paths.wrap);
+                return Err(err).with_context(|| format!("restore {}", app.name));
+            }
+        };
+        drop(seed_dir);
+        match outcome {
+            ResticRestoreOutcome::Restored(summary) => Ok(summary),
+            ResticRestoreOutcome::SpaceShortfall(check) => {
+                cleanup_extract_stage(helper, self.data, &app.paths.wrap);
+                Err(format_deferred_space_error(self.data, &app.name, check))
+            }
+        }
+    }
+
+    fn resolve_app_nodes(
+        &self,
+        app: &mut AppRestore,
+        declared_nocow: &[PathBuf],
+    ) -> Result<Option<Vec<RawLsNode>>> {
+        if let Some(cached) = app.nodes.take() {
+            return Ok(Some(cached));
+        }
+        if declared_nocow.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(load_verified_app_nodes(
+            self.restic,
+            self.config,
+            self.target,
+            &app.name,
+            &app.snap_id,
+            Some(self.interrupt),
+        )?))
     }
 
     fn run_restore_helper(
         &self,
         helper: &Helper<'_>,
-        app_name: &str,
-        snap_id: &str,
-        wrap_dir: &Path,
+        app: &AppRestore,
         nocow_dirs: &[PathBuf],
-        exclude_btrfs_xattrs: bool,
-    ) -> Result<()> {
+        seed_list_dir: Option<&Path>,
+    ) -> Result<ResticRestoreOutcome> {
+        let live_dir = seed_list_dir.map(|_| app.paths.live.as_path());
+        let check_delta_space = self.check_delta_space && seed_list_dir.is_some();
         let run_with = |local_repo: Option<&Path>, bridge_dir: Option<&Path>| {
             helper.restic_restore(&ResticRestoreRequest {
                 data_dir: self.data,
-                app_name,
-                snap_id,
-                wrap_dir,
+                app_name: &app.name,
+                snap_id: &app.snap_id,
+                wrap_dir: &app.paths.wrap,
+                live_dir,
                 remap: self.remap,
                 nocow_dirs,
-                exclude_btrfs_xattrs,
+                exclude_btrfs_xattrs: !nocow_dirs.is_empty(),
+                seed_list_dir,
+                check_delta_space,
                 local_repo,
                 bridge_dir,
                 restic: self.restic,
@@ -1124,6 +1356,19 @@ impl RestoreContext<'_> {
             }),
         }
     }
+}
+
+fn prepare_seed_dir(
+    seed_eligible: bool,
+    nodes: Option<&[RawLsNode]>,
+    verified_nocow: &[PathBuf],
+) -> Result<Option<tempfile::TempDir>> {
+    if !seed_eligible {
+        return Ok(None);
+    }
+    let dir = crate::restic::runtime_temp_dir("holo-restore-seed-")?;
+    restore_seed::write_seed_file_list(dir.path(), nodes.unwrap_or(&[]), verified_nocow)?;
+    Ok(Some(dir))
 }
 
 fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, wrap: &Path) {
@@ -1304,17 +1549,20 @@ mod tests {
             has_live,
         };
         let shortfall =
-            |needed, free, total_apps, any_live, needs_config_first, oversized| SpaceShortfall {
-                needed,
-                free,
-                total_apps,
-                any_live,
-                needs_config_first,
-                oversized,
+            |needed, free, total_apps, any_live, needs_config_first, on_btrfs, oversized| {
+                SpaceShortfall {
+                    needed,
+                    free,
+                    total_apps,
+                    any_live,
+                    needs_config_first,
+                    on_btrfs,
+                    oversized,
+                }
             };
         let cases: [(SpaceShortfall, &[&str], &[&str]); 6] = [
             (
-                shortfall(120 * GIB, 80 * GIB, 2, true, false, Vec::new()),
+                shortfall(120 * GIB, 80 * GIB, 2, true, false, false, Vec::new()),
                 &[
                     "need 120.0 GiB, 80.0 GiB free",
                     "restore one app at a time with --discard-old",
@@ -1322,7 +1570,7 @@ mod tests {
                 &["--config", "live folder"],
             ),
             (
-                shortfall(120 * GIB, 80 * GIB, 2, true, true, Vec::new()),
+                shortfall(120 * GIB, 80 * GIB, 2, true, true, false, Vec::new()),
                 &[
                     "restore config first with --config",
                     "restore one app at a time with --discard-old",
@@ -1330,21 +1578,37 @@ mod tests {
                 &[],
             ),
             (
-                shortfall(120 * GIB, 80 * GIB, 2, false, true, Vec::new()),
+                shortfall(120 * GIB, 80 * GIB, 2, false, true, false, Vec::new()),
                 &["free space in data_dir first"],
                 &["--discard-old", "--config"],
             ),
             (
-                shortfall(302 * GIB, 158 * GIB, 10, true, false, vec![plex(true)]),
+                shortfall(
+                    302 * GIB,
+                    158 * GIB,
+                    10,
+                    true,
+                    false,
+                    false,
+                    vec![plex(true)],
+                ),
                 &[
                     "plex (293.0 GiB) exceeds free space",
                     "restore other apps separately",
                     "move the live folder to another filesystem",
                 ],
-                &["--config"],
+                &["--config", "on btrfs"],
             ),
             (
-                shortfall(293 * GIB, 158 * GIB, 1, true, false, vec![plex(true)]),
+                shortfall(
+                    293 * GIB,
+                    158 * GIB,
+                    1,
+                    true,
+                    false,
+                    false,
+                    vec![plex(true)],
+                ),
                 &[
                     "plex (293.0 GiB) exceeds free space",
                     "move the live folder to another filesystem",
@@ -1352,19 +1616,234 @@ mod tests {
                 &["restore other apps separately"],
             ),
             (
-                shortfall(293 * GIB, 158 * GIB, 1, false, false, vec![plex(false)]),
+                shortfall(
+                    293 * GIB,
+                    158 * GIB,
+                    1,
+                    false,
+                    false,
+                    true,
+                    vec![plex(false)],
+                ),
                 &["free space in data_dir first"],
-                &["live folder"],
+                &["live folder", "on btrfs"],
             ),
         ];
+        assert_shortfall_cases(data, &cases);
+    }
+
+    #[test]
+    fn space_shortfall_hints_suggest_btrfs_single_app_reuse() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let data = Path::new("/opt");
+        let plex = || OversizedApp {
+            name: "plex".to_owned(),
+            bytes: 293 * GIB,
+            has_live: true,
+        };
+        let btrfs_shortfall = |needed, total_apps, needs_config_first| SpaceShortfall {
+            needed,
+            free: 158 * GIB,
+            total_apps,
+            any_live: true,
+            needs_config_first,
+            on_btrfs: true,
+            oversized: vec![plex()],
+        };
+        let cases: [(SpaceShortfall, &[&str], &[&str]); 3] = [
+            (
+                btrfs_shortfall(302 * GIB, 10, false),
+                &[
+                    "plex (293.0 GiB) exceeds free space",
+                    "restore plex individually to reuse unchanged live data on btrfs",
+                    "restore other apps separately",
+                ],
+                &["--config"],
+            ),
+            (
+                btrfs_shortfall(302 * GIB, 10, true),
+                &[
+                    "restore config first with --config",
+                    "restore plex individually to reuse unchanged live data on btrfs",
+                    "restore other apps separately",
+                ],
+                &[],
+            ),
+            (
+                btrfs_shortfall(293 * GIB, 1, true),
+                &[
+                    "restore config first with --config",
+                    "restore plex individually to reuse unchanged live data on btrfs",
+                ],
+                &["restore other apps separately"],
+            ),
+        ];
+        assert_shortfall_cases(data, &cases);
+
+        let mixed = SpaceShortfall {
+            needed: 400 * GIB,
+            free: 50 * GIB,
+            total_apps: 4,
+            any_live: true,
+            needs_config_first: false,
+            on_btrfs: true,
+            oversized: vec![
+                OversizedApp {
+                    name: "plex".to_owned(),
+                    bytes: 200 * GIB,
+                    has_live: true,
+                },
+                OversizedApp {
+                    name: "radarr".to_owned(),
+                    bytes: 100 * GIB,
+                    has_live: true,
+                },
+                OversizedApp {
+                    name: "sonarr".to_owned(),
+                    bytes: 90 * GIB,
+                    has_live: false,
+                },
+            ],
+        };
+        assert_shortfall_cases(
+            data,
+            &[(
+                mixed,
+                &[
+                    "restore plex, radarr individually to reuse unchanged live data on btrfs",
+                    "restore other apps separately",
+                    "free space in data_dir before restoring sonarr",
+                ],
+                &["each oversized app"],
+            )],
+        );
+    }
+
+    fn assert_shortfall_cases(data: &Path, cases: &[(SpaceShortfall, &[&str], &[&str])]) {
         for (item, must_have, must_lack) in cases {
             let msg = item.format_error(data).to_string();
-            for needle in must_have {
+            for needle in *must_have {
                 assert!(msg.contains(needle), "missing `{needle}` in `{msg}`");
             }
-            for needle in must_lack {
+            for needle in *must_lack {
                 assert!(!msg.contains(needle), "unexpected `{needle}` in `{msg}`");
             }
+        }
+    }
+
+    #[test]
+    fn space_plan_defers_only_single_app_apps_only_btrfs_with_live_folder() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("opt");
+        fs::create_dir_all(data.join("plex")).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!("data_dir = {:?}\n", data.display().to_string()),
+        )
+        .unwrap();
+        let config = Config::load_from(cfg_path, |_| None).unwrap();
+
+        let make_app = |name: &str, bytes: u64, seed_eligible: bool| AppRestore {
+            name: name.to_owned(),
+            snap_id: "snap".to_owned(),
+            bytes,
+            paths: Paths::new(&data, name, "20261224T000000Z"),
+            seed_eligible,
+            nodes: None,
+        };
+
+        // Single-app, apps-only, btrfs + live folder -> deferred.
+        let deferred = plan_space(
+            &[make_app("plex", 200 * GIB, true)],
+            SpaceCheckScope {
+                data: &data,
+                current: &config,
+                with_config: false,
+                on_btrfs: true,
+                free: 100 * GIB,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            deferred,
+            SpacePlan::DeferredSingleApp {
+                app: "plex".to_owned(),
+                needed: 200 * GIB,
+                free: 100 * GIB,
+            }
+        );
+
+        // Full restore (with_config = true) -> upfront shortfall even for 1 app on btrfs.
+        assert!(matches!(
+            plan_space(
+                &[make_app("plex", 200 * GIB, true)],
+                SpaceCheckScope {
+                    data: &data,
+                    current: &config,
+                    with_config: true,
+                    on_btrfs: true,
+                    free: 100 * GIB,
+                },
+            )
+            .unwrap(),
+            SpacePlan::Shortfall(SpaceShortfall { on_btrfs: true, .. })
+        ));
+
+        // Multi-app or non-seeded -> upfront shortfall.
+        assert!(matches!(
+            plan_space(
+                &[
+                    make_app("plex", 200 * GIB, true),
+                    make_app("radarr", GIB, false)
+                ],
+                SpaceCheckScope {
+                    data: &data,
+                    current: &config,
+                    with_config: false,
+                    on_btrfs: true,
+                    free: 100 * GIB,
+                },
+            )
+            .unwrap(),
+            SpacePlan::Shortfall(_)
+        ));
+        assert!(matches!(
+            plan_space(
+                &[make_app("plex", 200 * GIB, false)],
+                SpaceCheckScope {
+                    data: &data,
+                    current: &config,
+                    with_config: false,
+                    on_btrfs: false,
+                    free: 100 * GIB,
+                },
+            )
+            .unwrap(),
+            SpacePlan::Shortfall(_)
+        ));
+    }
+
+    #[test]
+    fn deferred_space_error_reports_delta_reserve_total_and_free_in_binary_units() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let err = format_deferred_space_error(
+            Path::new("/opt"),
+            "plex",
+            RestoreSpaceCheck {
+                estimated: 120 * GIB,
+                reserve: GIB,
+                free: 100 * GIB,
+            },
+        )
+        .to_string();
+        for needle in [
+            "plex needs 120.0 GiB to restore plus 1.0 GiB reserve (121.0 GiB total)",
+            "100.0 GiB free",
+            "move the live folder to another filesystem",
+        ] {
+            assert!(err.contains(needle), "missing `{needle}` in `{err}`");
         }
     }
 }

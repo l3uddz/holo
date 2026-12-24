@@ -106,7 +106,14 @@ separate download step.
 An app restore stops the app's containers, preserves root metadata and POSIX
 ACLs, remaps recorded `uid`/`gid` (preserving `security.capability` and
 timestamps), keeps old data as `.<service>.replaced-<time>` in `data_dir`, and
-on btrfs marks declared `holo.btrfs.nocow` directories `+C`. Never add
+on btrfs marks declared `holo.btrfs.nocow` directories `+C` and reflink-seeds
+unchanged regular files from the live folder (skipping `holo.btrfs.nocow`
+directories and live `+C` files). On btrfs, when full-copy free space is too
+low for a single-app apps-only restore beside a live folder, holo defers the
+check until after seeding and requires Restic's delta estimate plus a safety
+reserve before stopping containers (`--dry-run` warns without starting a
+helper), and deleting `.<service>.replaced-<time>` reclaims only extents that
+changed. Never add
 `--discard-old`, `--overwrite-config`, `--config`, or `--apps` unless the user
 asks. A restore without an address also restores configuration and stacks.
 
