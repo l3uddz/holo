@@ -81,7 +81,6 @@ impl Notifier {
 
     fn request(&self, title: &str, body: &str, priority: &str) -> Result<()> {
         let title = holo_log::mask_text(title);
-        let body = holo_log::mask_text(body);
         let mut response = self
             .http
             .post(&self.endpoint)
@@ -92,7 +91,7 @@ impl Notifier {
                 ("token", self.app.expose()),
                 ("user", self.user.expose()),
                 ("title", &cut(&title, 250)),
-                ("message", &cut_markup(&body, BODY_LIMIT)),
+                ("message", &cut_markup(body, BODY_LIMIT)),
                 ("priority", priority),
                 ("html", "1"),
             ])

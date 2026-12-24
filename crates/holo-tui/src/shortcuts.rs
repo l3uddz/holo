@@ -71,19 +71,7 @@ fn backup_shortcut(app: &App, code: char) -> Result<Option<Action>, &'static str
     match code {
         'c' => Ok(Some(Action::builtin("backup create", vec![], vec![]))),
         'u' => Ok(Some(Action::builtin("backup upload", vec![], vec![]))),
-        'p' => {
-            let remote_only = app
-                .backups
-                .facts
-                .as_ref()
-                .is_some_and(|facts| !facts.local_enabled);
-            let options = if remote_only {
-                vec!["--remote".into()]
-            } else {
-                vec![]
-            };
-            Ok(Some(Action::builtin("backup prune", options, vec![])))
-        }
+        'p' => Ok(Some(Action::builtin("backup prune", vec![], vec![]))),
         'i' => selected_run_action(app, RunAction::Show).map(Some),
         'v' => selected_run_action(app, RunAction::Verify).map(Some),
         'x' => selected_run_action(app, RunAction::Remove).map(Some),

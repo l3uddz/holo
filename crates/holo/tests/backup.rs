@@ -1672,6 +1672,36 @@ mod notifications {
     }
 
     #[test]
+    fn scheduled_notification_preserves_html_tags_when_secret_matches_tag_letter() {
+        let fx = Fixture::new();
+        fx.app("db");
+        fx.write(
+            "config/env.toml",
+            &format!(
+                "PUSHOVER_APP_TOKEN = \"{APP}\"\n\
+                 PUSHOVER_USER_KEY = \"{USER}\"\n\
+                 RESTIC_PASSWORD = \"{RESTIC_PASS}\"\n\
+                 TAG_SECRET = \"b\"\n"
+            ),
+        );
+        let server = Server::accepting();
+        fx.create_at(FIRST_RUN)
+            .arg("--scheduled")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "box")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .assert()
+            .success();
+        let msgs = server.received(2);
+        let title = &msgs[1].form["title"];
+        let body = &msgs[1].form["message"];
+        assert!(title.contains("********ox"), "{title}");
+        assert!(body.contains("<b>Run</b>"), "{body}");
+        assert!(body.contains("<b>Apps</b>"), "{body}");
+        assert!(body.contains("• d******** "), "{body}");
+    }
+
+    #[test]
     fn scheduled_backup_with_conflicting_remote_config_reports_upload_failed() {
         let fx1 = Fixture::new();
         fx1.remote_create_at(FIRST_RUN).assert().success();
@@ -5631,6 +5661,79 @@ fn upload_with_missing_local_repo_still_applies_remote_retention() {
         .args(["backup", "show", SECOND_RUN, "--remote", "--json"])
         .assert()
         .success();
+}
+
+#[test]
+fn live_backup_newline_exclusion_never_swallows_raced_sibling() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fs::write(fx.path("apps/alpha/a\nb"), "excluded-newline").unwrap();
+    fx.write("stack/alpha/backup.toml", "exclude = [\"a[[:space:]]b\"]\n");
+
+    // Inject kept sibling `aXb` strictly between pre-walk and Restic's scan.
+    // A pre-walk `a?b` wildcard would silently swallow `aXb`; deferring the
+    // newline exclusion to the post-backup immutable snapshot rewrite must keep
+    // `aXb` and remove `a\nb`.
+    fx.create_at(FIRST_RUN)
+        .arg("--live")
+        .env("HOLO_TEST_RACE_FILE", "aXb:precious-sibling")
+        .assert()
+        .success();
+
+    let show = show_run_json(&fx, FIRST_RUN);
+    let snap_id = archive_by_name(&show, "alpha")["snapshot_id"]
+        .as_str()
+        .unwrap();
+    let ls = fx.restic_raw(&fx.local_repo(), &["ls", "--json", snap_id]);
+    let paths: Vec<String> = ls
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["struct_type"] == "node")
+        .filter_map(|v| v["path"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        paths.iter().any(|p| p == "/apps/alpha/aXb"),
+        "raced kept sibling aXb was swallowed: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p == "/apps/alpha/a\nb"),
+        "excluded a\\nb remained in snapshot: {paths:?}"
+    );
+}
+
+#[test]
+fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    // `bb` stops first, `aa` fails `docker stop`, and Drop's rollback `docker
+    // start bb` also fails, leaving `backup-stopped` pending. The run must
+    // abort immediately instead of backing up `beta` or publishing `kind:config`.
+    fx.create_at(FIRST_RUN)
+        .env("FAKE_STOP_FAIL", "aa")
+        .env("FAKE_START_FAIL", "bb")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "containers stopped for this app could not all be started again",
+        ));
+
+    assert!(
+        fx.path("config/backup-stopped").is_file(),
+        "backup-stopped journal must stay on disk for recovery"
+    );
+    let ls: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "ls", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        ls["runs"].as_array().unwrap().len(),
+        0,
+        "aborted run must not publish kind:config or back up beta: {ls}"
+    );
 }
 
 fn ls_all_json(fx: &Fixture) -> serde_json::Value {

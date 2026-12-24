@@ -603,7 +603,7 @@ Pressing `/` in the Stacks, services, or Backups pane SHALL open incremental cas
 
 ### Requirement: Restic backup run actions
 
-In the backups view, `c` SHALL run `holo backup create`, `u` SHALL run `holo backup upload`, and `p` SHALL run `holo backup prune` (with `--remote` when only remote is active) after confirmation. `i` (`backup show`), `v` (`backup verify`), and `x` (`backup rm`, confirmed) SHALL pass `--remote` for remote-only runs. Enter SHALL open the action menu (Details, Verify, Restore dry run, Restore, Remove, More commands…) for both local and remote finished runs.
+In the backups view, `c` SHALL run `holo backup create`, `u` SHALL run `holo backup upload`, and `p` SHALL run `holo backup prune` after confirmation. `i` (`backup show`), `v` (`backup verify`), and `x` (`backup rm`, confirmed) SHALL pass `--remote` for remote-only runs, and read actions SHALL also pass `--remote` when only the remote copy is finished. Enter SHALL open the action menu for finished local and remote runs.
 
 #### Scenario: Run menu of a local run
 

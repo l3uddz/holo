@@ -600,16 +600,23 @@ output, and never passes exclusion patterns or passwords on `docker` or
    holo env set RESTIC_PASSWORD
    ```
 
-3. Preview and restore from the remote or from a mounted repository folder:
+3. Preview and restore from the remote or from a mounted repository folder.
+   Because `holo config set` and `holo env set` create a local `config.toml`
+   and `env.toml` that differ from the archived host files, pass
+   `--overwrite-config` so restore moves those temporary files aside under a
+   `.replaced-<time>` name and replaces them with the archived configuration
+   and secrets:
 
    ```sh
    holo config set backup_remote r2:example-backups
-   holo restore latest --remote --host old-host --dry-run
-   holo restore latest --remote --host old-host
+   holo restore latest --remote --host old-host --dry-run --overwrite-config
+   holo restore latest --remote --host old-host --overwrite-config
    holo config
    ```
 
-   For an explicit local repository path instead of a remote:
+   For an explicit local repository path instead of a remote (add
+   `--overwrite-config` when the `env.toml` created in step 2 differs from the
+   archived `env.toml`):
 
    ```sh
    holo restore latest --repo /mnt/usb/repo --dry-run

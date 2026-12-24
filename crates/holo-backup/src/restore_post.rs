@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -15,36 +16,31 @@ use rustix::fs::{
 };
 
 use crate::extract::{Owner, Remap};
-use crate::restic::LsNode;
+use crate::restic::RawLsNode;
 use crate::xattr;
 
-/// Filters declared `holo.btrfs.nocow` relative paths against the actual
-/// snapshot entries from `restic ls --no-lock --json`, keeping only paths that
-/// exist as real directories (`kind == "dir"`) under `app_root`.
-pub(crate) fn verified_nocow_dirs(
-    app_root: &str,
-    nodes: &[LsNode],
-    declared: &[PathBuf],
-) -> Vec<PathBuf> {
+/// Filters declared `holo.btrfs.nocow` relative paths against the lossless
+/// raw-byte snapshot entries from `ls_exact_app_nodes`, keeping only paths
+/// that exist as real directories (`kind == "dir"`).
+pub(crate) fn verified_nocow_dirs(nodes: &[RawLsNode], declared: &[PathBuf]) -> Vec<PathBuf> {
     if declared.is_empty() {
         return Vec::new();
     }
-    let root = app_root.trim_end_matches('/');
-    let prefix = format!("{root}/");
-    let dirs: BTreeSet<PathBuf> = nodes
+    let dirs: BTreeSet<&[u8]> = nodes
         .iter()
         .filter(|node| node.kind == "dir")
-        .filter_map(|node| {
-            if node.path == root {
-                Some(PathBuf::from("."))
-            } else {
-                node.path.strip_prefix(&prefix).map(PathBuf::from)
-            }
-        })
+        .map(|node| node.raw_rel.as_slice())
         .collect();
     declared
         .iter()
-        .filter(|rel| dirs.contains(*rel))
+        .filter(|rel| {
+            let key: &[u8] = if *rel == Path::new(".") {
+                &[]
+            } else {
+                rel.as_os_str().as_bytes()
+            };
+            dirs.contains(key)
+        })
         .cloned()
         .collect()
 }
@@ -266,34 +262,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verified_nocow_dirs_skips_missing_and_symlink_entries() {
+    fn verified_nocow_dirs_skips_missing_symlink_and_lossy_non_utf8_entries() {
         let nodes = vec![
-            LsNode {
-                path: "/apps/plex".into(),
+            RawLsNode {
+                raw_rel: Vec::new(),
                 kind: "dir".into(),
             },
-            LsNode {
-                path: "/apps/plex/db".into(),
+            RawLsNode {
+                raw_rel: b"db".to_vec(),
                 kind: "dir".into(),
             },
-            LsNode {
-                path: "/apps/plex/link".into(),
+            RawLsNode {
+                raw_rel: b"bad\xff".to_vec(),
+                kind: "dir".into(),
+            },
+            RawLsNode {
+                raw_rel: "literal\u{FFFD}".as_bytes().to_vec(),
+                kind: "dir".into(),
+            },
+            RawLsNode {
+                raw_rel: b"link".to_vec(),
                 kind: "symlink".into(),
             },
-            LsNode {
-                path: "/apps/plex/file".into(),
+            RawLsNode {
+                raw_rel: b"file".to_vec(),
                 kind: "file".into(),
             },
         ];
         let declared = vec![
+            PathBuf::from("."),
             PathBuf::from("db"),
+            PathBuf::from("bad\u{FFFD}"),
+            PathBuf::from("literal\u{FFFD}"),
             PathBuf::from("link"),
             PathBuf::from("file"),
             PathBuf::from("missing"),
         ];
         assert_eq!(
-            verified_nocow_dirs("/apps/plex", &nodes, &declared),
-            vec![PathBuf::from("db")]
+            verified_nocow_dirs(&nodes, &declared),
+            vec![
+                PathBuf::from("."),
+                PathBuf::from("db"),
+                PathBuf::from("literal\u{FFFD}"),
+            ]
         );
     }
 

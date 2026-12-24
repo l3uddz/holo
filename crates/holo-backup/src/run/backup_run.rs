@@ -267,6 +267,11 @@ impl BackupRun<'_> {
                 Ok(stopped) => Some(stopped),
                 Err(err) => {
                     record_app_failure(self.config, self.restic.password(), archive, "stop", &err);
+                    if crate::stops::pending(self.config) {
+                        return Err(err).context(
+                            "containers stopped for this app could not all be started again",
+                        );
+                    }
                     return Ok(false);
                 }
             }

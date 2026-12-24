@@ -866,14 +866,15 @@ impl RestoreContext<'_> {
         let verified_nocow = if declared_nocow.is_empty() {
             Vec::new()
         } else {
-            let nodes = self.restic.ls(
+            let app_root = format!("/apps/{}", app.name);
+            let nodes = self.restic.ls_exact_app_nodes(
                 self.config,
                 &self.target.restic_arg(),
                 &app.snap_id,
+                &app_root,
                 Some(self.interrupt),
             )?;
-            let app_root = format!("/apps/{}", app.name);
-            restore_post::verified_nocow_dirs(&app_root, &nodes, declared_nocow)
+            restore_post::verified_nocow_dirs(&nodes, declared_nocow)
         };
         let exclude_btrfs_xattrs = !verified_nocow.is_empty();
 

@@ -10,7 +10,7 @@ use holo_backup::overview::{
     LocalRun, ScheduleStatus, local_enabled, local_repo_dir, local_runs_cancellable,
     repo_snapshots_mtime, schedule_cancellable,
 };
-use holo_config::Config;
+use holo_config::{Config, Key};
 use holo_docker::overview::{Overview, overview_cancellable};
 use holo_sys::process::CancelHandle;
 use tracing::subscriber::{NoSubscriber, set_default};
@@ -128,18 +128,23 @@ pub(crate) struct BackupFacts {
     pub(crate) schedule: Result<ScheduleStatus, String>,
 }
 
-struct LocalCache {
+#[derive(PartialEq, Eq)]
+struct LocalCacheKey {
     folder: Option<PathBuf>,
+    host: Option<String>,
     mtime: Option<SystemTime>,
+}
+
+struct LocalCache {
+    key: LocalCacheKey,
     runs: Vec<LocalRun>,
 }
 
 impl LocalCache {
     fn read(
         slot: &mut Option<Self>,
-        folder: Option<PathBuf>,
+        key: LocalCacheKey,
         enabled: bool,
-        mtime: Option<SystemTime>,
         force: bool,
         fetch: impl FnOnce() -> Result<Vec<LocalRun>, String>,
     ) -> Result<Vec<LocalRun>, String> {
@@ -149,17 +154,15 @@ impl LocalCache {
         }
         if !force
             && let Some(cached) = slot.as_ref()
-            && cached.folder == folder
-            && mtime.is_some()
-            && cached.mtime == mtime
+            && key.mtime.is_some()
+            && cached.key == key
         {
             return Ok(cached.runs.clone());
         }
         match fetch() {
             Ok(runs) => {
                 *slot = Some(Self {
-                    folder,
-                    mtime,
+                    key,
                     runs: runs.clone(),
                 });
                 Ok(runs)
@@ -285,15 +288,14 @@ fn snapshot(
     let backups = if show_backups.load(Ordering::Acquire) && !cancel.is_cancelled() {
         let enabled = local_enabled(&config);
         let folder = local_repo_dir(&config);
-        let mtime = repo_snapshots_mtime(&config);
-        let local = LocalCache::read(
-            local_cache,
-            folder.clone(),
-            enabled,
-            mtime,
-            force_local,
-            || local_runs_cancellable(&config, cancel).map_err(|err| format!("{err:#}")),
-        );
+        let key = LocalCacheKey {
+            folder: folder.clone(),
+            host: config.get(Key::Hostname).map(str::to_owned),
+            mtime: repo_snapshots_mtime(&config),
+        };
+        let local = LocalCache::read(local_cache, key, enabled, force_local, || {
+            local_runs_cancellable(&config, cancel).map_err(|err| format!("{err:#}"))
+        });
         if cancel.is_cancelled() {
             *local_cache = None;
         }
@@ -420,15 +422,21 @@ mod tests {
         let calls = Cell::new(0_usize);
 
         let steps: Vec<_> = [
-            (true, Some(t1), false),  // initial read
-            (true, Some(t1), false),  // unchanged automatic tick -> cached
-            (true, Some(t1), true),   // forced refresh -> re-probed
-            (true, Some(t2), false),  // changed mtime -> re-probed
-            (false, Some(t2), false), // local disabled -> cleared without probing
+            (true, Some("host-a"), Some(t1), false),  // initial read
+            (true, Some("host-a"), Some(t1), false),  // unchanged automatic tick -> cached
+            (true, Some("host-b"), Some(t1), false),  // changed hostname -> re-probed
+            (true, Some("host-b"), Some(t1), true),   // forced refresh -> re-probed
+            (true, Some("host-b"), Some(t2), false),  // changed mtime -> re-probed
+            (false, Some("host-b"), Some(t2), false), // local disabled -> cleared without probing
         ]
         .into_iter()
-        .map(|(enabled, mtime, force)| {
-            let runs = LocalCache::read(&mut cache, folder.clone(), enabled, mtime, force, || {
+        .map(|(enabled, host, mtime, force)| {
+            let key = LocalCacheKey {
+                folder: folder.clone(),
+                host: host.map(str::to_owned),
+                mtime,
+            };
+            let runs = LocalCache::read(&mut cache, key, enabled, force, || {
                 let next = calls.get() + 1;
                 calls.set(next);
                 Ok(vec![LocalRun {
@@ -451,7 +459,8 @@ mod tests {
                 (Some("20261201T030000Z".into()), 1),
                 (Some("20261202T030000Z".into()), 2),
                 (Some("20261203T030000Z".into()), 3),
-                (None, 3),
+                (Some("20261204T030000Z".into()), 4),
+                (None, 4),
             ]
         );
     }

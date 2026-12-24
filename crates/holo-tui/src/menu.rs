@@ -39,7 +39,11 @@ impl RunAction {
         if !matches!(self, Self::Remove) {
             row.read?;
         }
-        let remote = row.place == RunPlace::Remote;
+        let remote = if matches!(self, Self::Remove) {
+            row.place == RunPlace::Remote
+        } else {
+            row.read_remote
+        };
         let mut options = Vec::new();
         if remote {
             options.push("--remote".into());

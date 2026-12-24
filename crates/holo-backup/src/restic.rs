@@ -1392,11 +1392,16 @@ impl Restic {
         let nodes = self.ls(config, repo, snap_id, interrupt)?;
         let root = app_root.trim_end_matches('/');
         let prefix = format!("{root}/");
+        let root_is_dir = nodes
+            .iter()
+            .any(|node| node.path == root && node.kind == "dir");
         let has_fffd = nodes
             .iter()
             .any(|node| node.path.starts_with(&prefix) && node.path.contains('\u{FFFD}'));
-        if !has_fffd {
-            return Ok(nodes
+        let mut out = if has_fffd {
+            self.ls_exact_app_nodes_via_cat(config, repo, snap_id, root, &nodes, interrupt)?
+        } else {
+            nodes
                 .into_iter()
                 .filter_map(|node| {
                     let rel = node.path.strip_prefix(&prefix)?;
@@ -1405,9 +1410,15 @@ impl Restic {
                         kind: node.kind,
                     })
                 })
-                .collect());
+                .collect()
+        };
+        if root_is_dir {
+            out.push(RawLsNode {
+                raw_rel: Vec::new(),
+                kind: "dir".to_owned(),
+            });
         }
-        self.ls_exact_app_nodes_via_cat(config, repo, snap_id, root, &nodes, interrupt)
+        Ok(out)
     }
 
     fn ls_exact_app_nodes_via_cat(

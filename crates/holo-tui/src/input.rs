@@ -748,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn create_upload_and_prune_ask_first_and_prune_passes_remote_when_local_disabled() {
+    fn create_upload_and_prune_ask_first_and_prune_defers_repo_selection_to_cli() {
         let mut app = backup_example();
         for (name, focus) in [
             (LOCAL, Pane::Backups),
@@ -781,13 +781,15 @@ mod tests {
                 );
             }
         }
-        // When `backup_keep_local == 0`, `p` passes `--remote`.
+        // Even when cached facts still report `local_enabled = false`, `p`
+        // omits `--remote` so `holo backup prune` resolves the active repo from
+        // current configuration.
         app.backups.facts.as_mut().unwrap().local_enabled = false;
         send(&mut app, KeyCode::Char('p'));
         assert_eq!(
             app.pending(),
             Some(&expected_action(
-                &["backup", "prune", "--remote"],
+                &["backup", "prune"],
                 Destination::Terminal,
                 true
             ))

@@ -345,16 +345,22 @@ fn check_stacks(config: &Config) -> Check {
     Check::new(Status::Ok, "stacks", format!("{total} registered"))
 }
 
-fn backups_configured(config: &Config) -> bool {
+fn backups_configured_with(config: &Config, env_has: impl Fn(&str) -> bool) -> bool {
     config.get(Key::BackupRemote).is_some()
-        || has_credential(config, "RESTIC_PASSWORD")
+        || has_credential_with(config, "RESTIC_PASSWORD", env_has)
         || config
             .backup_dir()
             .is_some_and(|dir| dir.join("repo").exists())
 }
 
 fn check_restic(config: &Config) -> Check {
-    if !backups_configured(config) {
+    check_restic_with(config, |name| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    })
+}
+
+fn check_restic_with(config: &Config, env_has: impl Fn(&str) -> bool) -> Check {
+    if !backups_configured_with(config, env_has) {
         return Check::new(Status::Skip, "restic", "backups not configured");
     }
     evaluate_restic_probe(run_probe_removing_env(
@@ -687,14 +693,17 @@ mod tests {
         config
             .set(Key::BackupDir, backups.to_str().unwrap())
             .unwrap();
-        assert!(!backups_configured(&config));
+        assert!(!backups_configured_with(&config, |_| false));
+        assert!(backups_configured_with(&config, |name| {
+            name == "RESTIC_PASSWORD"
+        }));
         assert_eq!(
-            check_restic(&config),
+            check_restic_with(&config, |_| false),
             Check::new(Status::Skip, "restic", "backups not configured")
         );
 
         fs::create_dir_all(backups.join("repo")).unwrap();
-        assert!(backups_configured(&config));
+        assert!(backups_configured_with(&config, |_| false));
     }
 
     #[test]

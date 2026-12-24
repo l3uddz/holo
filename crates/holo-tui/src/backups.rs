@@ -235,6 +235,7 @@ pub(crate) struct RunRow {
     pub(crate) bytes: u64,
     pub(crate) place: RunPlace,
     pub(crate) read: Result<(), &'static str>,
+    pub(crate) read_remote: bool,
 }
 
 impl RunRow {
@@ -260,6 +261,7 @@ impl RunRow {
             bytes: run.bytes,
             place: RunPlace::Local,
             read: Self::read_state(&run.state),
+            read_remote: false,
         }
     }
 
@@ -271,6 +273,7 @@ impl RunRow {
             bytes: run.bytes,
             place: RunPlace::Remote,
             read: Self::read_state(&run.state),
+            read_remote: true,
         }
     }
 }
@@ -303,6 +306,13 @@ fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
             .and_modify(|row| {
                 if run.is_published() {
                     row.place = RunPlace::Both;
+                    if row.read.is_err() {
+                        row.state = run.state.to_string();
+                        row.apps = Some(run.apps);
+                        row.bytes = run.bytes;
+                        row.read = RunRow::read_state(&run.state);
+                        row.read_remote = true;
+                    }
                 }
             })
             .or_insert_with(|| RunRow::remote(run));
@@ -409,6 +419,49 @@ mod tests {
                     "remote",
                     Err("This run is incomplete."),
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_local_with_published_remote_routes_reads_to_remote_and_rm_to_local() {
+        use crate::menu::RunAction;
+
+        let local = [LocalRun {
+            name: "20261205T030000Z".into(),
+            state: LocalRunState::Incomplete,
+            apps: 1,
+            bytes: 512,
+            modes: "snapshot".into(),
+        }];
+        let remote = [RemoteRun {
+            name: "20261205T030000Z".into(),
+            state: LocalRunState::Complete,
+            apps: 2,
+            bytes: 4096,
+        }];
+        let rows = merge(Some(&local), &remote);
+        let row = &rows[0];
+        assert_eq!(
+            (row.place.label(), row.state.as_str(), row.apps, row.bytes),
+            ("both", "complete", Some(2), 4096)
+        );
+        let actual: Vec<Vec<String>> = [
+            RunAction::Show,
+            RunAction::Verify,
+            RunAction::Restore,
+            RunAction::Remove,
+        ]
+        .into_iter()
+        .map(|a| a.action(row).unwrap().args)
+        .collect();
+        assert_eq!(
+            actual,
+            vec![
+                vec!["backup", "show", "--remote", "20261205T030000Z"],
+                vec!["backup", "verify", "--remote"],
+                vec!["restore", "--remote", "20261205T030000Z"],
+                vec!["backup", "rm", "20261205T030000Z"],
             ]
         );
     }

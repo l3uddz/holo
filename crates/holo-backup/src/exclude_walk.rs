@@ -176,13 +176,16 @@ fn classify_entries(
         let ignored = exclude.matched(rel, is_dir).is_ignore();
         if handle_special_or_excluded(
             &child,
+            rel,
+            snapshot,
+            mounts,
             mounted,
             ignored,
             preserved_names,
             non_utf8_preserved,
             excluded_entries,
             walk,
-        ) {
+        )? {
             continue;
         }
         if snapshot {
@@ -208,17 +211,28 @@ fn record_preserved_name(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_special_or_excluded(
     child: &DirChild,
+    rel: &Path,
+    snapshot: bool,
+    mounts: &HashSet<PathBuf>,
     mounted: bool,
     ignored: bool,
     preserved_names: &mut Vec<String>,
     non_utf8_preserved: &mut Vec<Vec<u8>>,
     excluded_entries: &mut Vec<ExcludedEntry>,
     walk: &mut ExcludeWalk,
-) -> bool {
+) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
     let ty = child.meta.file_type();
+    let mutable_newline = !snapshot && rel.as_os_str().as_bytes().contains(&b'\n');
     if mounted {
+        ensure!(
+            !mutable_newline,
+            "cannot safely exclude mount point {} containing a newline during live or stopped backup",
+            child.path.display()
+        );
         warn!("skip mount point {}", child.path.display());
         walk.warnings += 1;
         if ty.is_dir() {
@@ -229,9 +243,22 @@ fn handle_special_or_excluded(
             name: child.name.clone(),
             keep_dir_empty: ty.is_dir(),
         });
-        return true;
+        return Ok(true);
     }
     if ignored {
+        if mutable_newline {
+            // Defer newline-containing exclusions on mutable sources to the
+            // post-backup immutable snapshot rewrite (`find_raced_excludes`),
+            // so a pre-walk `?`/`[^...]` wildcard cannot swallow a sibling
+            // created between pre-walk and Restic's scan.
+            ensure!(
+                !ty.is_dir() || !mounts.iter().any(|m| m.starts_with(&child.path)),
+                "cannot safely exclude directory {} containing a newline and a mount point \
+                 during live or stopped backup",
+                child.path.display()
+            );
+            return Ok(true);
+        }
         if ty.is_dir() {
             record_preserved_name(&child.name, preserved_names, non_utf8_preserved);
         }
@@ -240,9 +267,14 @@ fn handle_special_or_excluded(
             name: child.name.clone(),
             keep_dir_empty: ty.is_dir(),
         });
-        return true;
+        return Ok(true);
     }
     if !ty.is_file() && !ty.is_dir() && !ty.is_symlink() {
+        if mutable_newline {
+            // Defer to post-backup immutable snapshot rewrite so warnings and
+            // sibling-disjoint exclusions are computed once on frozen nodes.
+            return Ok(true);
+        }
         if !ty.is_socket() {
             warn!("skip special file {}", child.path.display());
             walk.warnings += 1;
@@ -252,9 +284,9 @@ fn handle_special_or_excluded(
             name: child.name.clone(),
             keep_dir_empty: false,
         });
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 fn emit_excluded(
@@ -800,7 +832,7 @@ mod tests {
         fs::write(root.join("a]b[c*d?e"), b"drop").unwrap();
 
         let rules = matcher([r"test$secret\ ", "nl*", "!nlXfile", "a]b[c*d?e"]).unwrap();
-        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
+        let walk = walk_excludes(root, true, &rules, &HashSet::new(), None).unwrap();
         let p = root.display().to_string();
         assert!(
             walk.patterns.contains(&format!("{p}/test$$secret[ ]")),
@@ -818,6 +850,34 @@ mod tests {
             walk.patterns
         );
         assert_eq!(walk.patterns.len(), 3, "{:?}", walk.patterns);
+    }
+
+    #[test]
+    fn mutable_walk_defers_newline_exclusions_to_immutable_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a\nb"), b"drop").unwrap();
+        let rules = matcher(["a[[:space:]]b"]).unwrap();
+
+        // Mutable pre-walk must NOT emit `a?b`, which would swallow a sibling
+        // `aXb` created between pre-walk and Restic's scan.
+        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
+        assert!(walk.patterns.is_empty(), "{:?}", walk.patterns);
+
+        // Once frozen in the snapshot alongside newly raced `aXb`, the rewrite
+        // computes a sibling-disjoint negated class excluding only `a\nb`.
+        let nodes = vec![
+            RawLsNode {
+                raw_rel: b"a\nb".to_vec(),
+                kind: "file".into(),
+            },
+            RawLsNode {
+                raw_rel: b"aXb".to_vec(),
+                kind: "file".into(),
+            },
+        ];
+        let raced = find_raced_excludes("/apps/alpha", &nodes, &rules).unwrap();
+        assert_eq!(raced.patterns, vec!["/apps/alpha/a[^X]b"]);
     }
 
     #[test]
@@ -926,7 +986,7 @@ mod tests {
         fs::write(root.join("dirXparent/keep.txt"), b"z").unwrap();
 
         let rules = matcher(["*.tmp"]).unwrap();
-        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
+        let walk = walk_excludes(root, true, &rules, &HashSet::new(), None).unwrap();
         let p = root.display().to_string();
         assert_eq!(walk.patterns, [format!("{p}/dir[^X]parent/drop.tmp")]);
 
@@ -965,7 +1025,7 @@ mod tests {
         fs::write(root.join("a\nbXc/keep.txt"), b"keep").unwrap();
 
         let rules = matcher(["a*b", "*.tmp"]).unwrap();
-        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
+        let walk = walk_excludes(root, true, &rules, &HashSet::new(), None).unwrap();
         let p = root.display().to_string();
         assert!(
             walk.patterns.contains(&format!("{p}/a[^X]b")),
@@ -995,7 +1055,7 @@ mod tests {
         fs::write(root.join(OsStr::from_bytes(b"a\xffb")), b"keep").unwrap();
 
         let rules = matcher(["a[[:space:]]b"]).unwrap();
-        let err = walk_excludes(root, false, &rules, &HashSet::new(), None)
+        let err = walk_excludes(root, true, &rules, &HashSet::new(), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("non-UTF-8 sibling"), "{err}");
@@ -1007,7 +1067,7 @@ mod tests {
         fs::write(root2.join(OsStr::from_bytes(b"a\xe2\x82b")), b"keep").unwrap();
 
         let rules2 = matcher(["a[[:space:]][[:space:]]b"]).unwrap();
-        let err2 = walk_excludes(root2, false, &rules2, &HashSet::new(), None)
+        let err2 = walk_excludes(root2, true, &rules2, &HashSet::new(), None)
             .unwrap_err()
             .to_string();
         assert!(err2.contains("non-UTF-8 sibling"), "{err2}");

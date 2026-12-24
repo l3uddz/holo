@@ -1959,6 +1959,17 @@ fn verify_restored_tree_and_remap(
     );
 }
 
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn verify_sigint_releases_remote_lock(
     fx: &Fixture,
     work_dir: &Path,
@@ -2001,22 +2012,24 @@ fn verify_sigint_releases_remote_lock(
         std::env::var("PATH").unwrap_or_default()
     );
 
-    let child = Process::new(holo_static_bin())
-        .current_dir(fx.tmp.path())
-        .env_clear()
-        .env("PATH", &path_env)
-        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-        .env("HOLO_CONFIG", fx.path("config.toml"))
-        .env("XDG_DATA_HOME", fx.path("data"))
-        .env("XDG_STATE_HOME", fx.path("state"))
-        .env("XDG_CACHE_HOME", fx.path("cache"))
-        .env("RCLONE_CONFIG", rclone_conf)
-        .env("RESTIC_PASSWORD", password)
-        .args(["backup", "create"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(Some(
+        Process::new(holo_static_bin())
+            .current_dir(fx.tmp.path())
+            .env_clear()
+            .env("PATH", &path_env)
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("HOLO_CONFIG", fx.path("config.toml"))
+            .env("XDG_DATA_HOME", fx.path("data"))
+            .env("XDG_STATE_HOME", fx.path("state"))
+            .env("XDG_CACHE_HOME", fx.path("cache"))
+            .env("RCLONE_CONFIG", rclone_conf)
+            .env("RESTIC_PASSWORD", password)
+            .args(["backup", "create"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
 
     let locks_dir = remote_store.join("testhost/repo/locks");
     assert!(
@@ -2029,6 +2042,7 @@ fn verify_sigint_releases_remote_lock(
         locks_dir.display()
     );
 
+    let child = child.0.take().unwrap();
     let pid = Pid::from_child(&child);
     kill_process(pid, Signal::INT).unwrap();
     let out = child.wait_with_output().unwrap();

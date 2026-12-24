@@ -678,7 +678,7 @@ When an app exits non-zero—including exit code `3` unless every Restic error r
 
 ### Requirement: Dry run
 
-With `--dry-run`, `holo backup create` SHALL print the target repository, mode and reason, each app with folder, masked exclusions, and containers to stop, skipped apps, warnings, free space when `backup_keep_local >= 1`, and planned local removals without calling `rclone`. It SHALL make no snapshot, stop no container, and write no repository data or lock files.
+With `--dry-run`, `holo backup create` SHALL print the target repository, mode and reason, each app with folder, masked exclusions, and containers to stop, skipped apps, warnings, free space when `backup_keep_local >= 1`, and planned local removals without calling `rclone`. It SHALL make no snapshot, stop no container, and write no repository data. It SHALL take `backup.lock` and fail when another command holds it.
 
 #### Scenario: Plan only
 

@@ -98,8 +98,10 @@ separate download step.
    remote run, `--host <host>` for another host, or `--repo <path>` for an
    explicit local repository).
 2. Show the user the result and get a yes.
-3. Run `holo restore <run> <service>` or
-   `holo restore <run> <service> --remote`.
+3. Repeat the exact preview command from step 1 with only `--dry-run` removed
+   (keeping any `--remote`, `--host <host>`, or `--repo <path>` flags), such as
+   `holo restore <run> <service>` or
+   `holo restore <run> <service> --remote --host <host>`.
 
 An app restore stops the app's containers, preserves root metadata and POSIX
 ACLs, remaps recorded `uid`/`gid` (preserving `security.capability` and

@@ -41,7 +41,10 @@ To migrate an existing host:
    holo env set RESTIC_PASSWORD
    ```
 
-3. Optionally switch to direct-to-remote mode or GFS remote retention:
+3. Optionally switch to direct-to-remote mode or GFS remote retention. If you
+   previously used an `rclone crypt` remote solely for tar backup encryption
+   and want to drop the extra `crypt` layer, point `backup_remote` at the
+   underlying remote now, before creating your first Restic repository:
 
    ```sh
    holo config set backup_keep_local 0
@@ -51,19 +54,35 @@ To migrate an existing host:
    holo config set backup_keep_monthly 6
    ```
 
-4. Run a first backup and verify the repository:
+4. Run a first backup, verify pack data on every repository you rely on, and
+   confirm a restore preview works:
 
    ```sh
    holo backup create
-   holo backup verify
+   holo backup verify --read-data
+   holo restore latest --dry-run
    ```
 
-5. Once you have a verified Restic backup, remove old tar run folders from
-   `backup_dir` and `backup_remote`, and remove the obsolete
-   `backup-last-run.toml` file beside `config.toml`. If you previously used an
-   `rclone crypt` remote solely for backup encryption, you can point
-   `backup_remote` at the underlying remote directly because Restic encrypts
-   everything client-side.
+   If `backup_keep_local` is at least `1` and `backup_remote` is set, verify
+   the remote repository too:
+
+   ```sh
+   holo backup verify --remote --read-data
+   holo restore latest --remote --dry-run
+   ```
+
+   If you run scheduled backups, check `holo backup schedule show` and confirm
+   that the systemd service can find static `restic` and `RESTIC_PASSWORD`.
+
+5. Keep your old tar backups and a tool that can extract them until every
+   repository you rely on passes `--read-data` verification and a recovery
+   check. Once verified, you can remove old tar run folders from `backup_dir`
+   and `backup_remote`, and remove the obsolete `backup-last-run.toml` file
+   beside `config.toml`. If you created the Restic repository through an
+   `rclone crypt` remote, keep `backup_remote` pointed at that `crypt` remote;
+   switching it to the underlying remote hides the encrypted `<host>/repo`
+   path unless you copy the repository out through the `crypt` remote and
+   verify it at the new path first.
 
 ## Caddy template sets per-namespace TCP defaults
 

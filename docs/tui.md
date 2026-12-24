@@ -104,7 +104,7 @@ logical size, and where the run is (`local`, `remote`, or `both`).
 | --- | --- |
 | `c` | Create a backup with `holo backup create` |
 | `u` | Copy missing runs and apply retention with `holo backup upload` |
-| `p` | Reclaim unreferenced data with `holo backup prune` (`--remote` when local is disabled) |
+| `p` | Reclaim unreferenced data in the active repository with `holo backup prune` |
 | `i` | Show manifest details of the selected finished run in the Output pane (`--remote` for remote-only runs) |
 | `v` | Verify the repository in the Output pane (`--remote` for remote-only runs) |
 | `x` | Remove the selected run with `holo backup rm` (`--remote` for remote-only runs) |
