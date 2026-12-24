@@ -75,10 +75,8 @@ impl Create<'_> {
             check_state_path(self.config)?;
         }
         if self.config.get(Key::BackupRemote).is_some() {
-            let policy = RemotePolicy::from_config(self.config)?;
-            if policy.daily > 0 || policy.weekly > 0 || policy.monthly > 0 {
-                let _ = retention::load_timezone(self.config.get(Key::Timezone))?;
-            }
+            let _ = RemotePolicy::from_config(self.config)?;
+            let _ = retention::load_timezone(self.config.get(Key::Timezone))?;
         }
         Ok(())
     }

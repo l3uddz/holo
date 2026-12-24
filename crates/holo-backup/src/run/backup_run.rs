@@ -86,7 +86,7 @@ impl BackupRun<'_> {
         if let Some(notification) = notification.as_deref_mut() {
             notification.start(&manifest.time, &resolved.apps);
         }
-        let staged = config_snapshot::stage(self.config)?;
+        let staged = config_snapshot::stage(self.config, self.restic.password())?;
         manifest.archives.push(staged.archive.clone());
 
         let (run_apps_failed, had_failed_or_rewritten) =
@@ -185,8 +185,11 @@ impl BackupRun<'_> {
                 }
             }
         }
-        if let Some(mut snap) = snap.take() {
-            snap.clean()?;
+        if let Some(mut snap) = snap.take()
+            && let Err(err) = snap.clean()
+        {
+            warn!("could not remove btrfs snapshot: {err:#}");
+            any_failed = true;
         }
         Ok((any_failed, had_failed_or_rewritten))
     }
@@ -324,6 +327,7 @@ impl BackupRun<'_> {
                 rclone_path,
                 self.restic.drive_chunk_size(),
                 self.interrupt,
+                |text| restic::sanitize(self.config, None, self.restic.password(), text),
                 |bridge_dir| run_with(None, Some(bridge_dir)),
             ),
         }
@@ -342,15 +346,29 @@ impl BackupRun<'_> {
         if out.result.exit_code == EXIT_INCOMPLETE_BACKUP {
             if !restic::only_vanished_below_root(&out.result.errors, &app_root) {
                 self.forget_partial_app(out.result.snapshot_id.as_deref());
-                let detail_err = describe_exit3_error(self.config, self.restic, &out.result.errors);
+                let detail_err = describe_exit3_error(
+                    self.config,
+                    self.restic,
+                    &app_root,
+                    &app.source,
+                    &out.result.errors,
+                );
                 record_app_failure(archive, "backup", &anyhow::anyhow!("{detail_err}"));
                 return Ok(false);
             }
             for rec in &out.result.errors {
-                let item = rec
-                    .item
-                    .replace(&app_root, &app.source.display().to_string());
-                let msg = restic::sanitize(self.config, None, self.restic.password(), &rec.message);
+                let item = restic::sanitize(
+                    self.config,
+                    None,
+                    self.restic.password(),
+                    &rewrite_app_path(&rec.item, &app_root, &app.source),
+                );
+                let msg = restic::sanitize(
+                    self.config,
+                    None,
+                    self.restic.password(),
+                    &rewrite_app_path(&rec.message, &app_root, &app.source),
+                );
                 detail!("vanished while reading {item}: {msg}");
             }
         }
@@ -440,6 +458,11 @@ impl BackupRun<'_> {
             {
                 archive.snapshot_id = Some(updated.snapshot.id.clone());
                 archive.canonical_id = Some(updated.snapshot.canonical_id().to_owned());
+                if let Some(summary) = &updated.snapshot.summary {
+                    archive.size = summary.data_added_packed;
+                    archive.bytes_read = summary.total_bytes_processed;
+                    archive.files = summary.total_files_processed;
+                }
             }
         }
         Ok(true)
@@ -485,13 +508,27 @@ fn record_app_failure(archive: &mut Archive, stage: &'static str, err: &anyhow::
 fn describe_exit3_error(
     config: &Config,
     restic: &Restic,
+    app_root: &str,
+    live_source: &Path,
     errors: &[restic::BackupErrorRecord],
 ) -> String {
     if let Some(first) = errors.first() {
-        let msg = restic::sanitize(config, None, restic.password(), &first.message);
+        let rewritten = rewrite_app_path(&first.message, app_root, live_source);
+        let msg = restic::sanitize(config, None, restic.password(), &rewritten);
         format!("incomplete backup (exit 3): {msg}")
     } else {
         "incomplete backup (exit 3): one or more files could not be read".to_owned()
+    }
+}
+
+fn rewrite_app_path(text: &str, app_root: &str, live_source: &Path) -> String {
+    let live = live_source.display().to_string();
+    let replaced = text.replace(app_root, &live);
+    let rel_root = app_root.trim_start_matches('/');
+    if replaced == text && !rel_root.is_empty() {
+        replaced.replace(rel_root, &live)
+    } else {
+        replaced
     }
 }
 

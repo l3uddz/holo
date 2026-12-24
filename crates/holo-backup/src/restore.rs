@@ -915,6 +915,14 @@ impl RestoreContext<'_> {
                 rclone_path,
                 self.restic.drive_chunk_size(),
                 self.interrupt,
+                |text| {
+                    crate::restic::sanitize(
+                        self.config,
+                        self.post_config,
+                        self.restic.password(),
+                        text,
+                    )
+                },
                 |bridge_dir| run_with(None, Some(bridge_dir)),
             ),
         }

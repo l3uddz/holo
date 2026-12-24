@@ -58,7 +58,7 @@ pub(crate) fn show(
     let mut manifest = Manifest::parse(manifest_text)?;
     enrich_config_archive(&mut manifest, cfg_snap);
     let extra_secrets =
-        config_snapshot::snapshot_env_secrets(&restic, config, &repo_arg, &cfg_snap.id, None);
+        config_snapshot::snapshot_env_secrets(&restic, config, &repo_arg, &cfg_snap.id, None)?;
     let mask = |text: &str| mask_with_secrets(config, restic.password(), &extra_secrets, text);
 
     let mut out = io::stdout().lock();
@@ -124,7 +124,7 @@ fn run_rm(
     if failed {
         bail!("could not remove run {run} from {repo_arg}");
     }
-    let _ = state::clear_prune_pending(config, target.is_remote());
+    state::clear_prune_pending(config, target.is_remote())?;
     done!("removed run {run} from {repo_arg}");
     Ok(ExitCode::SUCCESS)
 }

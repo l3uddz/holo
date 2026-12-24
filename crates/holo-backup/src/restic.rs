@@ -38,7 +38,7 @@ pub(crate) const HARDLINK_FEATURE: &str = "device-id-for-hardlinks=true";
 
 /// Inherited `RESTIC_*` variables stripped from every child `restic` command
 /// so user shell settings cannot conflict with holo's repository or password.
-pub(crate) const CONFLICTING_VARS: &[&str] = &[
+pub const CONFLICTING_VARS: &[&str] = &[
     "RESTIC_PASSWORD",
     "RESTIC_PASSWORD_FILE",
     "RESTIC_PASSWORD_COMMAND",
@@ -125,6 +125,14 @@ pub(crate) struct BackupErrorRecord {
     pub message: String,
 }
 
+/// Classification of one JSON line emitted on stderr by `restic --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsonStderrLine {
+    Error(BackupErrorRecord),
+    ExitError { message: String },
+    Other,
+}
+
 /// One node entry from `restic ls --json`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct LsNode {
@@ -136,6 +144,11 @@ pub(crate) struct LsNode {
 #[derive(Deserialize)]
 struct RawStats {
     total_size: u64,
+}
+
+#[derive(Deserialize)]
+struct RepoConfig {
+    version: u32,
 }
 
 /// RAII private directory (`0700`) holding ephemeral `0600` password files.
@@ -260,6 +273,9 @@ pub fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
 pub(crate) fn check_version(bin: &Path, cancel: Option<&CancelHandle>) -> Result<(u32, u32, u32)> {
     let mut cmd = Command::new(bin);
     cmd.arg("version").stdin(Stdio::null());
+    for var in CONFLICTING_VARS {
+        cmd.env_remove(var);
+    }
     let output = match cancel {
         Some(handle) => handle.output(&mut cmd).context("run `restic version`")?,
         None => cmd.output().context("run `restic version`")?,
@@ -519,6 +535,34 @@ impl Restic {
         }
     }
 
+    /// Reads the repository format version (`1` or `2`) via
+    /// `restic --quiet cat config --no-lock`. Returns `Ok(None)` when the
+    /// repository does not exist yet (exit code `10`).
+    pub(crate) fn repo_version(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Option<u32>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["--quiet", "cat", "config", "--no-lock"]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        if output.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(None);
+        }
+        self.check_status(config, "cat config", &output)?;
+        let json_slice = output
+            .stdout
+            .iter()
+            .position(|&b| b == b'{')
+            .map_or(&output.stdout[..], |idx| &output.stdout[idx..]);
+        let parsed: RepoConfig =
+            serde_json::from_slice(json_slice).context("parse restic repository config JSON")?;
+        Ok(Some(parsed.version))
+    }
+
     /// Initializes a Restic v2 repository, optionally copying chunker
     /// parameters from `from_repo` using an independent `--from-password-file`.
     pub(crate) fn init(
@@ -661,7 +705,7 @@ impl Restic {
         if code != 0 && code != EXIT_INCOMPLETE_BACKUP {
             self.check_status(config, "backup", &output)?;
         }
-        let mut parsed = parse_backup_json(&output.stdout);
+        let mut parsed = parse_backup_json(&output.stdout, &output.stderr);
         parsed.exit_code = code;
         Ok(parsed)
     }
@@ -935,8 +979,42 @@ pub(crate) fn stream_restore_json(reader: impl std::io::Read, progress: Option<&
     }
 }
 
-pub(crate) fn parse_backup_json(stdout: &[u8]) -> BackupResult {
-    stream_backup_json(stdout, None)
+pub(crate) fn parse_backup_json(stdout: &[u8], stderr: &[u8]) -> BackupResult {
+    let mut state = stream_backup_json(stdout, None);
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if let Some(JsonStderrLine::Error(rec)) = parse_json_stderr_line(line) {
+            state.errors.push(rec);
+        }
+    }
+    state
+}
+
+/// Parses one JSON line from Restic's `--json` stderr (`error` or `exit_error`),
+/// returning `None` for plain text lines.
+pub(crate) fn parse_json_stderr_line(line: &str) -> Option<JsonStderrLine> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let kind = val["message_type"].as_str()?;
+    match kind {
+        "error" => Some(JsonStderrLine::Error(extract_error_record(&val))),
+        "exit_error" => Some(JsonStderrLine::ExitError {
+            message: val["message"].as_str().unwrap_or_default().to_owned(),
+        }),
+        _ => Some(JsonStderrLine::Other),
+    }
+}
+
+fn extract_error_record(val: &serde_json::Value) -> BackupErrorRecord {
+    let item = val["item"].as_str().unwrap_or_default().to_owned();
+    let message = val["error"]["message"]
+        .as_str()
+        .or_else(|| val["error"].as_str())
+        .unwrap_or("read error")
+        .to_owned();
+    BackupErrorRecord { item, message }
 }
 
 fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut BackupResult) {
@@ -950,13 +1028,7 @@ fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut Back
             }
         }
         Some("error") => {
-            let item = val["item"].as_str().unwrap_or_default().to_owned();
-            let message = val["error"]["message"]
-                .as_str()
-                .or_else(|| val["error"].as_str())
-                .unwrap_or("read error")
-                .to_owned();
-            state.errors.push(BackupErrorRecord { item, message });
+            state.errors.push(extract_error_record(&val));
         }
         Some("summary") => {
             state.snapshot_id = val["snapshot_id"].as_str().map(str::to_owned);
@@ -1046,9 +1118,11 @@ pub(crate) fn only_vanished_below_root(errors: &[BackupErrorRecord], root: &str)
     if errors.is_empty() {
         return false;
     }
-    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let norm_root = root.trim_matches('/');
+    let prefix = format!("{norm_root}/");
     errors.iter().all(|rec| {
-        rec.item.starts_with(&prefix)
+        let norm_item = rec.item.trim_start_matches('/');
+        norm_item.starts_with(&prefix)
             && rec
                 .message
                 .to_ascii_lowercase()
@@ -1096,19 +1170,46 @@ fn log_verbose_lines(config: &Config, password: &str, bytes: &[u8]) {
 }
 
 fn primary_error(config: &Config, password: &str, stderr: &[u8], stdout: &[u8]) -> String {
+    format_primary_error(
+        config,
+        password,
+        stderr,
+        stdout,
+        tracing::enabled!(tracing::Level::DEBUG),
+    )
+}
+
+fn format_primary_error(
+    config: &Config,
+    password: &str,
+    stderr: &[u8],
+    stdout: &[u8],
+    verbose: bool,
+) -> String {
     let raw = String::from_utf8_lossy(stderr);
-    let lines: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| sanitize(config, None, password, line))
-        .collect();
-    if !lines.is_empty() {
-        let first = lines[0].clone();
-        if lines.len() > 1 && !tracing::enabled!(tracing::Level::DEBUG) {
-            return format!("{first}; run with -v to see every restic message");
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        match parse_json_stderr_line(line) {
+            Some(JsonStderrLine::ExitError { message }) => {
+                for part in message.lines().map(str::trim).filter(|p| !p.is_empty()) {
+                    lines.push(sanitize(config, None, password, part));
+                }
+            }
+            Some(JsonStderrLine::Error(rec)) => {
+                lines.push(sanitize(config, None, password, &rec.message));
+            }
+            Some(JsonStderrLine::Other) => {}
+            None => lines.push(sanitize(config, None, password, line)),
         }
-        return first;
+    }
+    if !lines.is_empty() {
+        if lines.len() > 1 {
+            if verbose {
+                return lines.join("\n");
+            }
+            return format!("{}; run with -v to see every restic message", lines[0]);
+        }
+        return lines.swap_remove(0);
     }
     let out = String::from_utf8_lossy(stdout);
     out.lines()
@@ -1121,7 +1222,9 @@ fn primary_error(config: &Config, password: &str, stderr: &[u8], stdout: &[u8]) 
         )
 }
 
-/// Ensures `dir` exists with mode `0700` (creating parent directories if needed).
+/// Ensures `dir` exists as a user-owned real directory with mode `0700`
+/// (creating parent directories if needed and tightening loose permissions on
+/// existing user-owned directories).
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
@@ -1132,7 +1235,23 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let meta =
                 fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
-            ensure!(meta.is_dir(), "{} must be a directory", dir.display());
+            ensure!(
+                meta.file_type().is_dir(),
+                "{} must be a real directory",
+                dir.display()
+            );
+            let euid = rustix::process::geteuid().as_raw();
+            ensure!(
+                meta.uid() == euid,
+                "{} is owned by UID {}, expected current user UID {euid}",
+                dir.display(),
+                meta.uid()
+            );
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("set mode 0700 on {}", dir.display()))?;
+            }
             Ok(())
         }
         Err(err) => Err(err).with_context(|| format!("create {}", dir.display())),
@@ -1215,6 +1334,12 @@ mod tests {
         }];
         assert!(only_vanished_below_root(&ok, "/apps/plex"));
 
+        let rel_ok = vec![BackupErrorRecord {
+            item: "apps/plex/tmp/a.tmp".to_owned(),
+            message: "lstat apps/plex/tmp/a.tmp: no such file or directory".to_owned(),
+        }];
+        assert!(only_vanished_below_root(&rel_ok, "/apps/plex"));
+
         let root_missing = vec![BackupErrorRecord {
             item: "/apps/plex".to_owned(),
             message: "lstat /apps/plex: no such file or directory".to_owned(),
@@ -1227,6 +1352,49 @@ mod tests {
         }];
         assert!(!only_vanished_below_root(&io_err, "/apps/plex"));
         assert!(!only_vanished_below_root(&[], "/apps/plex"));
+    }
+
+    #[test]
+    fn parses_json_error_records_from_stderr_and_verbose_primary_errors() {
+        let stdout = br#"{"message_type":"summary","snapshot_id":"abc123","data_added_packed":10,"total_files_processed":1,"total_bytes_processed":5}
+"#;
+        let stderr = br#"{"message_type":"error","error":{"message":"open /apps/plex/gone: no such file or directory"},"during":"archival","item":"/apps/plex/gone"}
+{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}
+"#;
+        let parsed = parse_backup_json(stdout, stderr);
+        assert_eq!(parsed.snapshot_id.as_deref(), Some("abc123"));
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].item, "/apps/plex/gone");
+        assert!(only_vanished_below_root(&parsed.errors, "/apps/plex"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let two_line = b"first line secretpw\nsecond line detail\n";
+        let quiet = format_primary_error(&config, "secretpw", two_line, b"", false);
+        assert!(quiet.contains("first line ********"), "{quiet}");
+        assert!(quiet.contains("run with -v"), "{quiet}");
+        assert!(!quiet.contains("second line detail"), "{quiet}");
+
+        let verbose = format_primary_error(&config, "secretpw", two_line, b"", true);
+        assert_eq!(verbose, "first line ********\nsecond line detail");
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_loose_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&repo).unwrap();
+        assert_eq!(
+            fs::metadata(&repo).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let link = dir.path().join("repo-link");
+        symlink(&repo, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
     }
 
     #[test]

@@ -169,7 +169,9 @@ pub(crate) fn plan_remote_uploads(
     policy.validate()?;
     let remote_confirmed: BTreeSet<&str> = confirmed_remote
         .iter()
-        .filter(|run| run.host == host && is_timestamp(run.time.as_bytes()))
+        .filter(|run| {
+            run.host == host && run.health.is_finished() && is_timestamp(run.time.as_bytes())
+        })
         .map(|run| run.time.as_str())
         .collect();
     let pending: Vec<&RepoRun> = local
@@ -183,7 +185,9 @@ pub(crate) fn plan_remote_uploads(
         .collect();
     let mut combined: Vec<&RepoRun> = confirmed_remote
         .iter()
-        .filter(|run| run.host == host && is_timestamp(run.time.as_bytes()))
+        .filter(|run| {
+            run.host == host && run.health.is_finished() && is_timestamp(run.time.as_bytes())
+        })
         .collect();
     combined.extend(pending.iter().copied());
     let kept = kept_remote_set(&combined, policy, tz)?;
@@ -465,6 +469,14 @@ mod tests {
         };
         let sync = plan_remote_uploads(&local, &[], "nuc", policy, &TimeZone::UTC).unwrap();
         assert_eq!(sync.uploads, ["20261203T030000Z", "20261204T030000Z"]);
+
+        // An incomplete remote run (interrupted copy) must NEVER count as
+        // confirmed: it stays in `uploads` and `protected_local`.
+        let incomplete_remote = vec![repo_run("20261203T030000Z", "nuc", RunHealth::Incomplete)];
+        let retry_sync =
+            plan_remote_uploads(&local, &incomplete_remote, "nuc", policy, &TimeZone::UTC).unwrap();
+        assert_eq!(retry_sync.uploads, ["20261203T030000Z", "20261204T030000Z"]);
+        assert!(retry_sync.protected_local.contains("20261203T030000Z"));
 
         let local_plan = plan_local(&local, "nuc", 1, &sync.protected_local);
         assert_eq!(local_plan.expire, ["20261201T030000Z", "20261202T030000Z"]);

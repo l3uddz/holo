@@ -217,8 +217,9 @@ pub(crate) fn sync_local_to_remote(
     };
 
     let local_runs: Vec<RepoRun> = local_groups.iter().map(GroupedRun::to_repo_run).collect();
-    let remote_runs: Vec<RepoRun> = remote_groups.iter().map(GroupedRun::to_repo_run).collect();
-    let sync_plan = retention::plan_remote_uploads(&local_runs, &remote_runs, host, policy, &tz)?;
+    let confirmed_remote = confirmed_remote_runs(&local_groups, &remote_groups);
+    let sync_plan =
+        retention::plan_remote_uploads(&local_runs, &confirmed_remote, host, policy, &tz)?;
     let was_remote_pending = if sync_plan.uploads.is_empty() {
         state::is_prune_pending(config, true)
     } else {
@@ -453,6 +454,11 @@ pub(crate) fn apply_expiry_and_prune(
     summary: Option<&mut Summary>,
 ) -> Result<bool> {
     let (config_ids, app_ids, expired_names) = collect_expiry_ids(groups, expired, host);
+    let will_forget = !config_ids.is_empty() || !app_ids.is_empty();
+    if will_forget {
+        state::mark_prune_pending(config, is_remote)?;
+    }
+    let needs_prune = needs_prune || will_forget;
     if !config_ids.is_empty()
         && let Err(err) = restic.forget(config, repo_arg, &config_ids, None, interrupt)
     {
@@ -467,6 +473,34 @@ pub(crate) fn apply_expiry_and_prune(
     }
     log_expired_runs(&expired_names, is_remote, summary);
     Ok(false)
+}
+
+/// Filters `remote_groups` down to remote runs that are genuinely confirmed:
+/// published (`is_published()`) and, whenever a local run exists with the same
+/// `(host, time)`, verified by `classify_upload == UploadPlace::Synced`
+/// (canonical IDs + tags for config and every completed app).
+fn confirmed_remote_runs(
+    local_groups: &[GroupedRun],
+    remote_groups: &[GroupedRun],
+) -> Vec<RepoRun> {
+    remote_groups
+        .iter()
+        .filter(|remote_run| {
+            if !remote_run.is_published() {
+                return false;
+            }
+            match local_groups
+                .iter()
+                .find(|local| local.host == remote_run.host && local.time == remote_run.time)
+            {
+                Some(local_run) => {
+                    repo::classify_upload(local_run, Some(remote_run)) == UploadPlace::Synced
+                }
+                None => true,
+            }
+        })
+        .map(GroupedRun::to_repo_run)
+        .collect()
 }
 
 fn collect_expiry_ids(

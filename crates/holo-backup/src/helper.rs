@@ -143,6 +143,15 @@ impl<'a> Helper<'a> {
         self.interrupt.spawn(name, command)
     }
 
+    fn spawn_restic_helper<'s>(
+        &'s self,
+        name: &'s str,
+        command: &mut Command,
+    ) -> Result<(Child, Ticket<'s>)> {
+        debug!("run {}", self.mask(&shown(command)));
+        self.interrupt.spawn_restic_helper(name, command)
+    }
+
     fn command(
         &self,
         source: &Path,
@@ -407,7 +416,7 @@ impl<'a> Helper<'a> {
             tags: req.tags.clone(),
             parent: req.parent.clone(),
         };
-        let (mut child, ticket) = self.spawn(&name, &mut command)?;
+        let (mut child, ticket) = self.spawn_restic_helper(&name, &mut command)?;
         let stdin = child.stdin.take().context("backup helper stdin missing")?;
         let stdout = child
             .stdout
@@ -429,7 +438,7 @@ impl<'a> Helper<'a> {
         drop(progress);
         self.interrupt.check()?;
         let code = output.status.code().unwrap_or(1);
-        let walk_warnings = emit_backup_helper_stderr(
+        let stderr_info = parse_backup_helper_stderr(
             self.config,
             self.extra_mask,
             req.restic.password(),
@@ -437,9 +446,11 @@ impl<'a> Helper<'a> {
             &app_root,
             &req.app.source,
         );
+        parsed.errors.extend(stderr_info.json_errors);
         if code != 0 && code != EXIT_INCOMPLETE_BACKUP {
             let err = check_restic_helper_failure(
                 &output,
+                &stderr_info.diagnostics,
                 self.config,
                 self.extra_mask,
                 req.restic.password(),
@@ -452,7 +463,7 @@ impl<'a> Helper<'a> {
         parsed.exit_code = code;
         Ok(ResticBackupOutput {
             result: parsed,
-            walk_warnings,
+            walk_warnings: stderr_info.walk_warnings,
         })
     }
 
@@ -561,7 +572,7 @@ impl<'a> Helper<'a> {
             nocow_dirs: req.nocow_dirs.to_vec(),
             exclude_btrfs_xattrs: req.exclude_btrfs_xattrs,
         };
-        let (mut child, ticket) = self.spawn(&name, &mut command)?;
+        let (mut child, ticket) = self.spawn_restic_helper(&name, &mut command)?;
         let stdin = child.stdin.take().context("restore helper stdin missing")?;
         let stdout = child
             .stdout
@@ -586,7 +597,7 @@ impl<'a> Helper<'a> {
                 self.config,
                 self.extra_mask,
                 req.restic.password(),
-                &helper_message(&output.stderr),
+                &restic_helper_error_text(&output.stderr),
             );
             bail!(
                 "restore app {} failed ({}): {msg}",
@@ -748,41 +759,95 @@ fn send_json_stdin<T: serde::Serialize>(mut stdin: ChildStdin, payload: &T) -> R
     }
 }
 
-fn emit_backup_helper_stderr(
+struct BackupHelperStderr {
+    walk_warnings: u64,
+    json_errors: Vec<restic::BackupErrorRecord>,
+    diagnostics: Vec<String>,
+}
+
+fn parse_backup_helper_stderr(
     config: &Config,
     extra_mask: Option<&Config>,
     password: &str,
     stderr: &[u8],
     app_root: &str,
     live_source: &Path,
-) -> u64 {
-    let mut walk_warnings = 0u64;
+) -> BackupHelperStderr {
+    let mut out = BackupHelperStderr {
+        walk_warnings: 0,
+        json_errors: Vec::new(),
+        diagnostics: Vec::new(),
+    };
     let live = live_source.display().to_string();
     for line in String::from_utf8_lossy(stderr).lines() {
         if let Some(count) = line.strip_prefix(WALK_WARNINGS_PREFIX) {
-            walk_warnings = count.trim().parse().unwrap_or(0);
+            out.walk_warnings = count.trim().parse().unwrap_or(0);
+            continue;
+        }
+        if let Some(parsed) = restic::parse_json_stderr_line(line) {
+            match parsed {
+                restic::JsonStderrLine::Error(rec) => {
+                    out.diagnostics.push(rec.message.clone());
+                    out.json_errors.push(rec);
+                }
+                restic::JsonStderrLine::ExitError { message } => {
+                    if !message.trim().is_empty() {
+                        out.diagnostics.push(message);
+                    }
+                }
+                restic::JsonStderrLine::Other => {}
+            }
             continue;
         }
         let cleaned = holo_log::strip_icon(line);
         if cleaned.is_empty() {
             continue;
         }
+        out.diagnostics.push(cleaned.to_owned());
         let rewritten = cleaned.replace(app_root, &live);
         let masked = restic::sanitize(config, extra_mask, password, &rewritten);
         warn!("{masked}");
     }
-    walk_warnings
+    out
+}
+
+fn restic_helper_error_text(stderr: &[u8]) -> String {
+    let mut lines = Vec::new();
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if line.starts_with(WALK_WARNINGS_PREFIX) {
+            continue;
+        }
+        match restic::parse_json_stderr_line(line) {
+            Some(restic::JsonStderrLine::ExitError { message }) if !message.trim().is_empty() => {
+                lines.push(message);
+            }
+            Some(restic::JsonStderrLine::Error(rec)) => lines.push(rec.message),
+            Some(restic::JsonStderrLine::Other | restic::JsonStderrLine::ExitError { .. }) => {}
+            None => {
+                let cleaned = holo_log::strip_icon(line).trim();
+                if !cleaned.is_empty() {
+                    lines.push(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn check_restic_helper_failure(
     output: &Output,
+    diagnostics: &[String],
     config: &Config,
     extra_mask: Option<&Config>,
     password: &str,
     app_root: &str,
     live_source: &Path,
 ) -> anyhow::Error {
-    let raw = helper_message(&output.stderr);
+    let raw = if diagnostics.is_empty() {
+        restic_helper_error_text(&output.stderr)
+    } else {
+        diagnostics.join("\n")
+    };
     let rewritten = raw.replace(app_root, &live_source.display().to_string());
     let masked = restic::sanitize(config, extra_mask, password, &rewritten);
     if output.status.code() == Some(255)

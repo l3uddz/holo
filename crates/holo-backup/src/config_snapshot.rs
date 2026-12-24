@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{Config, Key};
 use holo_log::{detail, note, step};
-use rustix::fs::{CWD, RenameFlags};
+use rustix::fs::{AtFlags, CWD, RenameFlags, Timespec, Timestamps, futimens, utimensat};
 use rustix::io::Errno;
 use tempfile::{NamedTempFile, TempDir};
 use tracing::warn;
@@ -42,6 +42,12 @@ pub(crate) struct StagedConfig {
     pub archive: Archive,
 }
 
+impl Drop for StagedConfig {
+    fn drop(&mut self) {
+        make_writable_tree(self.dir.path());
+    }
+}
+
 /// Committed and promoted `kind:config` snapshot details.
 pub(crate) struct CommittedConfig {
     pub snapshot_id: String,
@@ -51,28 +57,31 @@ pub(crate) struct CommittedConfig {
 
 /// Stages `config.toml`, `env.toml` (when present), and every registered stack
 /// into a private mode-`0700` temporary directory at run start.
-pub(crate) fn stage(config: &Config) -> Result<StagedConfig> {
+pub(crate) fn stage(config: &Config, password: &str) -> Result<StagedConfig> {
     let dir = restic::runtime_temp_dir("holo-config-stage-")?;
-    let mut info = Archive::new(Kind::Config, "holo".to_owned(), None, "live");
+    let mut staged = StagedConfig {
+        dir,
+        archive: Archive::new(Kind::Config, "holo".to_owned(), None, "live"),
+    };
     stage_config_file(
         config.path(),
-        &dir.path().join("config/config.toml"),
-        &mut info,
+        &staged.dir.path().join("config/config.toml"),
+        &mut staged.archive,
     )?;
     stage_config_file(
         config.env_path(),
-        &dir.path().join("config/env.toml"),
-        &mut info,
+        &staged.dir.path().join("config/env.toml"),
+        &mut staged.archive,
     )?;
     for (index, root) in config.stacks().values().enumerate() {
         let canonical = root
             .canonicalize()
             .with_context(|| format!("open registered stack {}", root.display()))?;
-        let dst = dir.path().join("stacks").join(index.to_string());
+        let dst = staged.dir.path().join("stacks").join(index.to_string());
         fs::create_dir_all(&dst)?;
-        stage_stack(&canonical, &dst, &mut info)?;
+        stage_stack(config, password, &canonical, &dst, &mut staged.archive)?;
     }
-    Ok(StagedConfig { dir, archive: info })
+    Ok(staged)
 }
 
 fn stage_config_file(src: &Path, dst: &Path, info: &mut Archive) -> Result<()> {
@@ -96,17 +105,44 @@ fn copy_regular_file(mut file: File, src: &Path, dst: &Path, info: &mut Archive)
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(meta.permissions().mode() & 0o777)
+        .mode(0o600)
         .open(dst)
         .with_context(|| format!("stage {}", dst.display()))?;
     let copied = io::copy(&mut file, &mut out)?;
+    let _ = futimens(&out, &metadata_times(&meta));
+    // Apply exact permission bits after creation so the process umask never
+    // strips group/other bits from staged stack files, while keeping owner
+    // read permission so Restic can read staged copies of non-owned files.
+    out.set_permissions(fs::Permissions::from_mode(
+        (meta.permissions().mode() & 0o7777) | 0o400,
+    ))
+    .with_context(|| format!("set permissions on {}", dst.display()))?;
     info.files += 1;
     info.bytes_read += copied;
     Ok(())
 }
 
-fn stage_stack(root: &Path, dst_root: &Path, info: &mut Archive) -> Result<()> {
-    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+fn metadata_times(meta: &Metadata) -> Timestamps {
+    Timestamps {
+        last_access: Timespec {
+            tv_sec: meta.atime(),
+            tv_nsec: meta.atime_nsec(),
+        },
+        last_modification: Timespec {
+            tv_sec: meta.mtime(),
+            tv_nsec: meta.mtime_nsec(),
+        },
+    }
+}
+
+fn stage_stack(
+    config: &Config,
+    password: &str,
+    root: &Path,
+    dst_root: &Path,
+    info: &mut Archive,
+) -> Result<()> {
+    let mut dir_meta: Vec<(PathBuf, u32, Timestamps)> = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .filter_entry(keep_stack_entry)
@@ -114,26 +150,39 @@ fn stage_stack(root: &Path, dst_root: &Path, info: &mut Archive) -> Result<()> {
         .build();
     for item in walker {
         match item {
-            Ok(entry) => stage_stack_entry(root, dst_root, &entry, info, &mut dir_modes)?,
-            Err(err) => skip_walk_error(&err, info)?,
+            Ok(entry) => stage_stack_entry(
+                config,
+                password,
+                root,
+                dst_root,
+                &entry,
+                info,
+                &mut dir_meta,
+            )?,
+            Err(err) => skip_walk_error(config, password, &err, info)?,
         }
     }
-    // Apply recorded directory modes bottom-up so read-only folders stay
-    // writable while staging children and keep owner read/search for Restic.
-    dir_modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-    for (path, mode) in dir_modes {
+    // Apply timestamps and recorded directory modes bottom-up so read-only
+    // folders stay writable while staging children and keep owner read/search
+    // for Restic.
+    dir_meta.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
+    for (path, mode, times) in dir_meta {
+        let _ = utimensat(CWD, &path, &times, AtFlags::SYMLINK_NOFOLLOW);
         let safe_mode = (mode & 0o7777) | 0o500;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(safe_mode));
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_stack_entry(
+    config: &Config,
+    password: &str,
     root: &Path,
     dst_root: &Path,
     entry: &ignore::DirEntry,
     info: &mut Archive,
-    dir_modes: &mut Vec<(PathBuf, u32)>,
+    dir_meta: &mut Vec<(PathBuf, u32, Timestamps)>,
 ) -> Result<()> {
     let src = entry.path();
     let rel = src.strip_prefix(root)?;
@@ -142,20 +191,23 @@ fn stage_stack_entry(
     if kind.is_dir() {
         fs::create_dir_all(&dst)?;
         if let Ok(meta) = fs::symlink_metadata(src) {
-            dir_modes.push((dst, meta.permissions().mode()));
+            dir_meta.push((dst, meta.permissions().mode(), metadata_times(&meta)));
         }
         info.files += 1;
     } else if kind.is_symlink() {
         let target = fs::read_link(src)?;
         std::os::unix::fs::symlink(target, &dst)?;
+        if let Ok(meta) = fs::symlink_metadata(src) {
+            let _ = utimensat(CWD, &dst, &metadata_times(&meta), AtFlags::SYMLINK_NOFOLLOW);
+        }
         info.files += 1;
     } else if kind.is_file() {
         match open_nonblocking(src) {
             Ok(file) => copy_regular_file(file, src, &dst, info)?,
-            Err(_) => record_skipped(src, info),
+            Err(_) => record_skipped(config, password, src, info),
         }
     } else {
-        record_skipped(src, info);
+        record_skipped(config, password, src, info);
     }
     Ok(())
 }
@@ -171,26 +223,29 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn skip_walk_error(err: &ignore::Error, info: &mut Archive) -> Result<()> {
+fn skip_walk_error(
+    config: &Config,
+    password: &str,
+    err: &ignore::Error,
+    info: &mut Archive,
+) -> Result<()> {
     if let ignore::Error::WithPath { path, err } = err
         && err.is_io()
     {
-        record_skipped(path, info);
+        record_skipped(config, password, path, info);
         return Ok(());
     }
     if let ignore::Error::WithDepth { err, .. } = err {
-        return skip_walk_error(err, info);
+        return skip_walk_error(config, password, err, info);
     }
     bail!("could not walk a registered stack: {err}");
 }
 
-fn record_skipped(path: &Path, info: &mut Archive) {
-    warn!(
-        "skip unreadable or unsupported stack member {}",
-        path.display()
-    );
-    info.skipped
-        .push(PathBuf::from(path.to_string_lossy().into_owned()));
+fn record_skipped(config: &Config, password: &str, path: &Path, info: &mut Archive) {
+    let display = path.to_string_lossy();
+    let masked = restic::sanitize(config, None, password, &display);
+    warn!("skip unreadable or unsupported stack member {masked}");
+    info.skipped.push(PathBuf::from(display.into_owned()));
     info.warnings += 1;
 }
 
@@ -266,7 +321,6 @@ pub(crate) fn commit(
                 return Err(err).context("promote config snapshot");
             }
         };
-    make_writable_tree(staged.dir.path());
     Ok(CommittedConfig {
         snapshot_id: promoted_id,
         data_added_packed: result.summary.data_added_packed,
@@ -302,35 +356,42 @@ fn summarize_for_tags(manifest: &Manifest) -> (usize, usize, usize, u64, Vec<Str
 }
 
 /// Reads stored secret values from `config/env.toml` inside a `kind:config`
-/// snapshot (if present) so `holo backup show` masks rotated secrets too.
+/// snapshot when present so `holo backup show` masks rotated secrets too.
+/// Returns `Ok(Vec::new())` only when the snapshot contains no
+/// `config/env.toml`; fails closed if it exists but cannot be read or parsed.
 pub(crate) fn snapshot_env_secrets(
     restic: &Restic,
     config: &Config,
     repo_arg: &str,
     config_snap_id: &str,
     interrupt: Option<&Interrupt>,
-) -> Vec<String> {
-    let Ok(bytes) = restic.dump(
-        config,
-        repo_arg,
-        config_snap_id,
-        "/config/env.toml",
-        interrupt,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Vec::new();
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return Vec::new();
-    };
-    table
+) -> Result<Vec<String>> {
+    let nodes = restic.ls(config, repo_arg, config_snap_id, interrupt)?;
+    let has_env = nodes
+        .iter()
+        .any(|node| node.path.trim_start_matches('/') == "config/env.toml");
+    if !has_env {
+        return Ok(Vec::new());
+    }
+    let bytes = restic
+        .dump(
+            config,
+            repo_arg,
+            config_snap_id,
+            "/config/env.toml",
+            interrupt,
+        )
+        .context("read archived config/env.toml to mask rotated secrets")?;
+    let text =
+        std::str::from_utf8(&bytes).context("archived config/env.toml is not valid UTF-8")?;
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|_| anyhow::anyhow!("archived config/env.toml is not valid TOML"))?;
+    Ok(table
         .values()
         .filter_map(toml::Value::as_str)
         .filter(|val| !val.is_empty())
         .map(str::to_owned)
-        .collect()
+        .collect())
 }
 
 /// Restorable configuration and stack plan backed by a Restic `kind:config`
@@ -1139,12 +1200,20 @@ fn hash(path: &Path) -> Result<(String, u64)> {
 }
 
 fn copy_tree(root: &Path, target: &Path) -> Result<()> {
+    let mut dir_times: Vec<(PathBuf, Timestamps)> = Vec::new();
     for entry in stack_walk(root) {
         let entry = entry?;
         let path = entry.path();
-        let target = target.join(path.strip_prefix(root)?);
+        let dst = target.join(path.strip_prefix(root)?);
         let meta = fs::symlink_metadata(path)?;
-        copy_entry(path, &target, &meta, entry.depth())?;
+        if meta.is_dir() {
+            dir_times.push((dst.clone(), metadata_times(&meta)));
+        }
+        copy_entry(path, &dst, &meta, entry.depth())?;
+    }
+    dir_times.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (dir, times) in dir_times {
+        let _ = utimensat(CWD, &dir, &times, AtFlags::SYMLINK_NOFOLLOW);
     }
     Ok(())
 }
@@ -1179,14 +1248,22 @@ fn copy_entry(src: &Path, target: &Path, meta: &Metadata, depth: usize) -> Resul
         fs::create_dir(target)?;
     } else if meta.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(src)?, target)?;
+        let _ = utimensat(
+            CWD,
+            target,
+            &metadata_times(meta),
+            AtFlags::SYMLINK_NOFOLLOW,
+        );
     } else {
         ensure!(meta.is_file(), "unsupported stack member {}", src.display());
         fs::copy(src, target)?;
+        let file = File::open(target)?;
+        let _ = futimens(&file, &metadata_times(meta));
         fs::set_permissions(
             target,
-            fs::Permissions::from_mode(meta.permissions().mode()),
+            fs::Permissions::from_mode(meta.permissions().mode() & 0o7777),
         )?;
-        File::open(target)?.sync_all()?;
+        file.sync_all()?;
     }
     Ok(())
 }
@@ -1249,5 +1326,57 @@ mod tests {
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
         drop(Stage::directory(ro_root));
         assert!(!ro_path.exists());
+    }
+
+    #[test]
+    fn stage_preserves_exact_modes_and_mtimes_and_cleans_readonly_dirs_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let stack = dir.path().join("stack");
+        let ro_sub = stack.join("ro_dir");
+        fs::create_dir_all(&ro_sub).unwrap();
+        let file = stack.join("compose.yml");
+        fs::write(&file, "services: {}\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o660)).unwrap();
+        let target_mtime = Timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        };
+        utimensat(
+            CWD,
+            &file,
+            &Timestamps {
+                last_access: target_mtime,
+                last_modification: target_mtime,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+        fs::write(ro_sub.join("inside.txt"), "data").unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!("[stacks]\napps = \"{}\"\n", stack.display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("env.toml"), "TOKEN = \"secret\"\n").unwrap();
+        let config = Config::load_from(cfg_path, |_| None).unwrap();
+
+        let staged = stage(&config, "restic-pw").unwrap();
+        let staged_root = staged.dir.path().to_path_buf();
+        let staged_file = staged_root.join("stacks/0/compose.yml");
+        let meta = fs::metadata(&staged_file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(meta.mtime(), 1_700_000_000);
+        assert!(staged_root.join("config/env.toml").is_file());
+
+        // Dropping StagedConfig without commit must still remove the 0500 dir
+        // and plaintext config/env.toml cleanly.
+        drop(staged);
+        assert!(!staged_root.exists());
+
+        // Restore write permission so tempfile::TempDir cleans up the fixture.
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

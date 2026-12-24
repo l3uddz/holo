@@ -357,7 +357,11 @@ fn check_restic(config: &Config) -> Check {
     if !backups_configured(config) {
         return Check::new(Status::Skip, "restic", "backups not configured");
     }
-    evaluate_restic_probe(run_probe("restic", &["version"]))
+    evaluate_restic_probe(run_probe_removing_env(
+        "restic",
+        &["version"],
+        holo_backup::CONFLICTING_RESTIC_VARS,
+    ))
 }
 
 fn evaluate_restic_probe(probe: Probe) -> Check {
@@ -493,17 +497,28 @@ fn probe_timeout() -> Duration {
 /// Runs a diagnostic command without forwarding stored `holo env` secrets and
 /// discards stderr so host diagnostics cannot leak sensitive context text.
 pub(crate) fn run_probe(program: &str, args: &[&str]) -> Probe {
-    run_probe_with_timeout(program, args, probe_timeout())
+    run_probe_with_timeout(program, args, &[], probe_timeout())
 }
 
-fn run_probe_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Probe {
-    let mut child = match Command::new(program)
-        .args(args)
+fn run_probe_removing_env(program: &str, args: &[&str], remove_vars: &[&str]) -> Probe {
+    run_probe_with_timeout(program, args, remove_vars, probe_timeout())
+}
+
+fn run_probe_with_timeout(
+    program: &str,
+    args: &[&str],
+    remove_vars: &[&str],
+    timeout: Duration,
+) -> Probe {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    for var in remove_vars {
+        cmd.env_remove(var);
+    }
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == ErrorKind::NotFound => return Probe::NotFound,
         Err(err) => return Probe::Error(err.to_string()),
@@ -597,8 +612,12 @@ mod tests {
 
     #[test]
     fn timed_probe_kills_hung_command_and_returns_timed_out() {
-        let probe =
-            run_probe_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(80));
+        let probe = run_probe_with_timeout(
+            "sh",
+            &["-c", "exec sleep 30"],
+            &[],
+            Duration::from_millis(80),
+        );
         assert!(matches!(probe, Probe::TimedOut));
     }
 

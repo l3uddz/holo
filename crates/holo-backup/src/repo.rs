@@ -552,8 +552,9 @@ pub(crate) fn check_local_repo_dir(repo_dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Ensures `target` is initialized, copying chunker parameters from
-/// `align_from` when that sibling repository already exists.
+/// Ensures `target` is initialized as a Restic v2 repository (and mode `0700`
+/// for local repositories), copying chunker parameters from `align_from` when
+/// that sibling repository already exists.
 pub(crate) fn ensure_initialized(
     restic: &Restic,
     config: &Config,
@@ -563,18 +564,41 @@ pub(crate) fn ensure_initialized(
 ) -> Result<bool> {
     if let Some(local) = target.local_path() {
         if check_local_repo_dir(local)? {
+            ensure_private_dir(local)?;
+            verify_existing_v2(restic, config, &target.restic_arg(), interrupt)?;
             return Ok(false);
         }
         ensure_private_dir(local)?;
-    } else if restic
-        .snapshots(config, &target.restic_arg(), Some(interrupt), None)?
-        .is_some()
+    } else if let Some(version) =
+        restic.repo_version(config, &target.restic_arg(), Some(interrupt))?
     {
+        ensure_v2_version(&target.restic_arg(), version)?;
         return Ok(false);
     }
     let from_arg = resolve_chunker_source(restic, config, align_from, interrupt)?;
     restic.init(config, &target.restic_arg(), from_arg.as_deref(), interrupt)?;
     Ok(true)
+}
+
+fn verify_existing_v2(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    interrupt: &Interrupt,
+) -> Result<()> {
+    let version = restic
+        .repo_version(config, repo_arg, Some(interrupt))?
+        .with_context(|| format!("repository {repo_arg} is missing its config"))?;
+    ensure_v2_version(repo_arg, version)
+}
+
+fn ensure_v2_version(repo_arg: &str, version: u32) -> Result<()> {
+    ensure!(
+        version >= 2,
+        "backup repository {repo_arg} uses Restic format version {version}; \
+         holo requires repository version 2 (run `restic migrate upgrade_repo_v2`)"
+    );
+    Ok(())
 }
 
 fn resolve_chunker_source(
@@ -586,13 +610,17 @@ fn resolve_chunker_source(
     let Some(source) = align_from else {
         return Ok(None);
     };
-    let exists = match source.local_path() {
-        Some(path) => path.join("config").is_file(),
-        None => restic
-            .snapshots(config, &source.restic_arg(), Some(interrupt), None)?
-            .is_some(),
+    let source_arg = source.restic_arg();
+    if let Some(path) = source.local_path()
+        && !path.join("config").is_file()
+    {
+        return Ok(None);
+    }
+    let Some(version) = restic.repo_version(config, &source_arg, Some(interrupt))? else {
+        return Ok(None);
     };
-    Ok(exists.then(|| source.restic_arg()))
+    ensure_v2_version(&source_arg, version)?;
+    Ok(Some(source_arg))
 }
 
 #[cfg(test)]

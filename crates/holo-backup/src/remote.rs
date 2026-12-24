@@ -181,7 +181,7 @@ pub(crate) fn prune_cmd(
         ),
     )?;
     if !dry_run {
-        let _ = state::clear_prune_pending(config, target.is_remote());
+        state::clear_prune_pending(config, target.is_remote())?;
     }
     report_prune_result(&output, dry_run);
     Ok(ExitCode::SUCCESS)

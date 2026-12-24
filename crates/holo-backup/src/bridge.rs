@@ -9,8 +9,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
@@ -18,7 +18,7 @@ use tracing::debug;
 
 use crate::rclone;
 use crate::restic::runtime_temp_dir;
-use crate::signals::Interrupt;
+use crate::signals::{Cancelled, Interrupt};
 
 pub(crate) const SOCKET_NAME: &str = "rclone.sock";
 pub(crate) const SENTINEL: &str = "bridge";
@@ -26,10 +26,13 @@ const ACCEPT_POLL: Duration = Duration::from_millis(25);
 
 /// Runs `operation` with a live host-side `rclone serve restic --stdio` bridge
 /// whose spawned `rclone` children are tracked directly by `interrupt`.
+/// Every `rclone` stderr line is masked through `mask` before debug logging,
+/// and the first error line is attached when `operation` fails.
 pub(crate) fn with_bridge<T>(
     rclone_repo_path: &str,
     drive_chunk_size: Option<&'static str>,
     interrupt: &Interrupt,
+    mask: impl Fn(&str) -> String + Sync,
     operation: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
     let dir = runtime_temp_dir("holo-rclone-bridge-")?;
@@ -42,7 +45,10 @@ pub(crate) fn with_bridge<T>(
         .set_nonblocking(true)
         .context("configure non-blocking bridge socket")?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    std::thread::scope(|scope| {
+    let bridge_error: Mutex<Option<String>> = Mutex::new(None);
+    let mask_ref = &mask;
+    let error_ref = &bridge_error;
+    let result = std::thread::scope(|scope| {
         let stop_flag = Arc::clone(&shutdown);
         let server = scope.spawn(move || {
             accept_loop(
@@ -50,6 +56,8 @@ pub(crate) fn with_bridge<T>(
                 &stop_flag,
                 rclone_repo_path,
                 drive_chunk_size,
+                mask_ref,
+                error_ref,
                 |cmd| {
                     interrupt
                         .spawn_bridge(cmd)
@@ -62,7 +70,18 @@ pub(crate) fn with_bridge<T>(
         shutdown.store(true, Ordering::Release);
         let _ = server.join();
         result
-    })
+    });
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) if err.is::<Cancelled>() => Err(err),
+        Err(err) => {
+            let cause = bridge_error.into_inner().ok().flatten();
+            match cause {
+                Some(msg) => Err(anyhow::anyhow!("{err:#} (rclone: {msg})")),
+                None => Err(err),
+            }
+        }
+    }
 }
 
 fn accept_loop<'a>(
@@ -70,6 +89,8 @@ fn accept_loop<'a>(
     shutdown: &AtomicBool,
     rclone_repo_path: &str,
     drive_chunk_size: Option<&'static str>,
+    mask: &(impl Fn(&str) -> String + Sync),
+    bridge_error: &Mutex<Option<String>>,
     spawn: impl Fn(
         &mut Command,
     ) -> io::Result<(
@@ -84,10 +105,18 @@ fn accept_loop<'a>(
                     let _ = stream.set_nonblocking(false);
                     let spawn_ref = &spawn;
                     scope.spawn(move || {
-                        if let Err(err) =
-                            handle_connection(stream, rclone_repo_path, drive_chunk_size, spawn_ref)
-                        {
-                            debug!("rclone bridge connection ended: {err:#}");
+                        if let Err(err) = handle_connection(
+                            stream,
+                            rclone_repo_path,
+                            drive_chunk_size,
+                            mask,
+                            bridge_error,
+                            spawn_ref,
+                        ) {
+                            debug!(
+                                "rclone bridge connection ended: {}",
+                                mask(&format!("{err:#}"))
+                            );
                         }
                     });
                 }
@@ -107,6 +136,8 @@ fn handle_connection<'a>(
     stream: UnixStream,
     rclone_repo_path: &str,
     drive_chunk_size: Option<&'static str>,
+    mask: &(impl Fn(&str) -> String + Sync),
+    bridge_error: &Mutex<Option<String>>,
     spawn: &impl Fn(
         &mut Command,
     ) -> io::Result<(
@@ -122,7 +153,7 @@ fn handle_connection<'a>(
     let mut reader_stream = stream.try_clone().context("clone bridge socket")?;
     let mut writer_stream = stream;
     std::thread::scope(|scope| {
-        let err_reader = scope.spawn(move || read_stderr_debug(child_err));
+        let err_reader = scope.spawn(move || capture_stderr(child_err, mask, bridge_error));
         let to_child = scope.spawn(move || {
             let _ = copy_stream(&mut reader_stream, &mut child_in);
             drop(child_in);
@@ -142,13 +173,45 @@ fn handle_connection<'a>(
     Ok(())
 }
 
-fn read_stderr_debug(stderr: Option<std::process::ChildStderr>) {
+fn capture_stderr(
+    stderr: Option<std::process::ChildStderr>,
+    mask: &(impl Fn(&str) -> String + Sync),
+    bridge_error: &Mutex<Option<String>>,
+) {
     let Some(mut stderr) = stderr else { return };
     let mut text = String::new();
     let _ = stderr.read_to_string(&mut text);
-    let trimmed = text.trim();
-    if !trimmed.is_empty() {
-        debug!("rclone serve restic stderr: {trimmed}");
+    record_stderr_text(&text, mask, bridge_error);
+}
+
+fn record_stderr_text(
+    raw: &str,
+    mask: impl Fn(&str) -> String,
+    bridge_error: &Mutex<Option<String>>,
+) {
+    let masked_lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(mask)
+        .collect();
+    if masked_lines.is_empty() {
+        return;
+    }
+    for line in &masked_lines {
+        debug!("rclone serve restic stderr: {line}");
+    }
+    let chosen = masked_lines
+        .iter()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error") || lower.contains("critical") || lower.contains("failed")
+        })
+        .unwrap_or(&masked_lines[0]);
+    if let Ok(mut guard) = bridge_error.lock()
+        && guard.is_none()
+    {
+        *guard = Some(chosen.clone());
     }
 }
 
@@ -266,5 +329,19 @@ mod tests {
         client.read_to_end(&mut reply).unwrap();
         server.join().unwrap();
         assert_eq!(reply, b"echo:hello bridge");
+    }
+
+    #[test]
+    fn record_stderr_text_masks_secrets_and_prefers_error_lines() {
+        let slot = Mutex::new(None);
+        record_stderr_text(
+            "2026/01/01 NOTICE: starting\n2026/01/01 ERROR : auth failed for secret-tok\n",
+            |line| line.replace("secret-tok", "********"),
+            &slot,
+        );
+        let captured = slot.into_inner().unwrap().unwrap();
+        assert!(captured.contains("ERROR"), "{captured}");
+        assert!(captured.contains("********"), "{captured}");
+        assert!(!captured.contains("secret-tok"), "{captured}");
     }
 }

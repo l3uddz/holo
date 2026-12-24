@@ -8,6 +8,8 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
 use rustix::fs::{Gid, Uid};
@@ -18,6 +20,7 @@ use rustix::thread::{
 };
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use signal_hook::flag;
 use signal_hook::iterator::Signals;
 
 use crate::exclude_walk::{self, write_exclude_file};
@@ -152,15 +155,29 @@ impl HelperPaths {
 }
 
 /// Runs inside `holo-helper` for app backup:
-/// 1. Reads JSON payload from stdin
-/// 2. Drops UID/GID and supplementary groups to `(host_uid, host_gid)` keeping
+/// 1. Registers `SIGINT`/`SIGTERM` flags immediately so PID 1 catches signals
+///    during stdin read and pre-walk instead of dropping them
+/// 2. Reads JSON payload from stdin
+/// 3. Drops UID/GID and supplementary groups to `(host_uid, host_gid)` keeping
 ///    only `CAP_DAC_READ_SEARCH` (effective, permitted, inheritable, ambient)
-/// 3. Writes `/tmp/pass` (`0600`)
-/// 4. Pre-walks `/apps/<app>` with `.gitignore` rules + `/proc/self/mountinfo`
+/// 4. Writes `/tmp/pass` (`0600`)
+/// 5. Pre-walks `/apps/<app>` with `.gitignore` rules + `/proc/self/mountinfo`
 ///    and writes `/var/tmp/holo/excludes` (`0600`, host-owned)
-/// 5. `exec`s `/usr/local/bin/restic` as PID 1 so `SIGINT` reaches Restic directly.
+/// 6. `exec`s `/usr/local/bin/restic` as PID 1 so `SIGINT` reaches Restic directly.
 pub(crate) fn run_backup() -> Result<ExitCode> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    flag::register(SIGINT, Arc::clone(&interrupted))
+        .context("register SIGINT handler in backup helper")?;
+    flag::register(SIGTERM, Arc::clone(&interrupted))
+        .context("register SIGTERM handler in backup helper")?;
+    if interrupted.load(Ordering::Acquire) {
+        return Ok(ExitCode::from(130));
+    }
+
     let payload: BackupPayload = read_stdin_json()?;
+    if interrupted.load(Ordering::Acquire) {
+        return Ok(ExitCode::from(130));
+    }
     let paths = HelperPaths::resolve(&payload.app_root);
     if paths.drop_privileges {
         drop_to_host_user(payload.host_uid, payload.host_gid)?;
@@ -172,8 +189,16 @@ pub(crate) fn run_backup() -> Result<ExitCode> {
         .into_iter()
         .map(|m| m.path)
         .collect();
-    let walk =
-        exclude_walk::walk_excludes(&paths.walk_root, payload.snapshot_mode, &matcher, &mounts)?;
+    let walk = exclude_walk::walk_excludes(
+        &paths.walk_root,
+        payload.snapshot_mode,
+        &matcher,
+        &mounts,
+        Some(&interrupted),
+    )?;
+    if walk.interrupted || interrupted.load(Ordering::Acquire) {
+        return Ok(ExitCode::from(130));
+    }
     write_exclude_file(&paths.excludes, &walk.patterns)?;
     writeln!(
         io::stderr().lock(),
@@ -181,6 +206,9 @@ pub(crate) fn run_backup() -> Result<ExitCode> {
         walk.warnings
     )?;
     inject_test_race_entry(&paths.walk_root)?;
+    if interrupted.load(Ordering::Acquire) {
+        return Ok(ExitCode::from(130));
+    }
 
     let mut cmd = build_backup_command_with(&payload, &paths);
     let err = cmd.exec();

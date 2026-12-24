@@ -23,6 +23,8 @@ use crate::{proc, stops};
 
 const WATCHED: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
 const UNLOCK_GRACE: Duration = Duration::from_secs(15);
+const GRACEFUL_RESIGNAL_AFTER: Duration = Duration::from_secs(1);
+const FORCE_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_STEP: Duration = Duration::from_millis(50);
 
 /// A backup or restore command stopped by a signal.
@@ -83,10 +85,16 @@ pub(crate) struct Interrupt {
     defaults: ConditionalDefaults,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedHelper {
+    pid: u32,
+    graceful: bool,
+}
+
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
-    children: Mutex<BTreeMap<String, u32>>,
+    children: Mutex<BTreeMap<String, TrackedHelper>>,
     host_restic: Mutex<Option<Pid>>,
     bridges: Mutex<BTreeMap<u64, Pid>>,
     next_bridge_id: AtomicU64,
@@ -119,7 +127,7 @@ impl Interrupt {
             for signal in signals.forever() {
                 if let Some(first) = first_signal {
                     if should_escalate(first, signal) {
-                        force_stop(&thread_state, signal, &journal);
+                        force_stop(&env, &thread_state, signal, &journal);
                     }
                     continue;
                 }
@@ -177,6 +185,25 @@ impl Interrupt {
         name: &'a str,
         command: &mut Command,
     ) -> Result<(Child, Ticket<'a>)> {
+        self.spawn_helper(name, command, false)
+    }
+
+    /// Spawns a Restic backup/restore helper container that handles `SIGINT`
+    /// gracefully to release repository locks before exiting.
+    pub(crate) fn spawn_restic_helper<'a>(
+        &'a self,
+        name: &'a str,
+        command: &mut Command,
+    ) -> Result<(Child, Ticket<'a>)> {
+        self.spawn_helper(name, command, true)
+    }
+
+    fn spawn_helper<'a>(
+        &'a self,
+        name: &'a str,
+        command: &mut Command,
+        graceful: bool,
+    ) -> Result<(Child, Ticket<'a>)> {
         let mut children = self
             .state
             .children
@@ -184,7 +211,13 @@ impl Interrupt {
             .map_err(|_| anyhow::anyhow!("helper tracker failed"))?;
         self.check()?;
         let child = command.spawn().context("run the backup helper")?;
-        children.insert(name.to_owned(), child.id());
+        children.insert(
+            name.to_owned(),
+            TrackedHelper {
+                pid: child.id(),
+                graceful,
+            },
+        );
         Ok((
             child,
             Ticket {
@@ -382,36 +415,46 @@ fn signal_bridges(state: &State, signal: Signal) {
     }
 }
 
-fn has_active_restic(state: &State) -> bool {
+fn has_active_graceful_restic(state: &State) -> bool {
     let helper_active = state
         .children
         .lock()
-        .is_ok_and(|children| !children.is_empty());
+        .is_ok_and(|children| children.values().any(|helper| helper.graceful));
     let host_active = state.host_restic.lock().is_ok_and(|pid| pid.is_some());
     helper_active || host_active
 }
 
-/// Signals Restic (host PID and helper containers via `SIGINT`) first while
-/// keeping bridge `rclone` processes alive for up to `grace` so Restic can
-/// release its repository lock, then shuts down any remaining helpers/bridges.
+/// Signals Restic (host PID and graceful Restic helper containers via
+/// `SIGINT`) first while immediately killing non-Restic helpers and keeping
+/// bridge `rclone` processes alive for up to `grace` so Restic can release its
+/// repository lock, then shuts down any remaining helpers/bridges.
 fn graceful_shutdown(env: &[(String, String)], state: &State, grace: Duration) {
     signal_host_restic(state, Signal::INT);
-    cancel_helpers(env, state, true);
-    wait_for_restic_exit(state, grace);
-    if has_active_restic(state) {
+    cancel_helpers(env, state, HelperCancel::ImmediateNonGraceful);
+    cancel_helpers(env, state, HelperCancel::GracefulInt);
+    wait_for_restic_exit(env, state, grace);
+    if has_active_graceful_restic(state) {
         if let Ok(tracked) = state.host_restic.lock()
             && let Some(pid) = *tracked
         {
             kill_group(pid, Signal::KILL);
         }
-        cancel_helpers(env, state, false);
+        cancel_helpers(env, state, HelperCancel::ForceAll);
     }
     signal_bridges(state, Signal::TERM);
 }
 
-fn wait_for_restic_exit(state: &State, grace: Duration) {
-    let deadline = Instant::now() + grace;
-    while has_active_restic(state) && Instant::now() < deadline {
+fn wait_for_restic_exit(env: &[(String, String)], state: &State, grace: Duration) {
+    let start = Instant::now();
+    let deadline = start + grace;
+    let mut resignaled = false;
+    while has_active_graceful_restic(state) && Instant::now() < deadline {
+        if !resignaled && start.elapsed() >= GRACEFUL_RESIGNAL_AFTER {
+            // Re-deliver SIGINT once in case the first signal landed in the
+            // brief exec window before Go's runtime installed its handler.
+            cancel_helpers(env, state, HelperCancel::GracefulInt);
+            resignaled = true;
+        }
         std::thread::sleep(POLL_STEP);
     }
 }
@@ -424,7 +467,7 @@ const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
     !(first_signal == SIGHUP && next_signal == SIGHUP)
 }
 
-fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
+fn force_stop(env: &[(String, String)], state: &State, signal: i32, journal: &Path) -> ! {
     cancel_probes(state);
     if let Ok(tracked) = state.host_restic.lock()
         && let Some(pid) = *tracked
@@ -437,21 +480,62 @@ fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
     {
         kill_group(pid, Signal::KILL);
     }
-    force_kill_helpers(state);
+    force_kill_helpers(env, state);
     stopped_at_once(signal, journal);
     low_level::exit(130);
 }
 
-fn force_kill_helpers(state: &State) {
-    if let Ok(children) = state.children.lock() {
-        for &pid in children.values() {
-            if let Ok(raw) = i32::try_from(pid)
-                && let Some(pid) = Pid::from_raw(raw)
-            {
-                kill_group(pid, Signal::KILL);
+fn force_kill_helpers(env: &[(String, String)], state: &State) {
+    force_kill_helpers_with(state, |names| {
+        let mut cmd = proc::docker_env(env);
+        cmd.arg("kill")
+            .args(names)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = Instant::now() + FORCE_KILL_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                }
             }
         }
+    });
+}
+
+fn force_kill_helpers_with(state: &State, kill_containers: impl FnOnce(&[String])) {
+    let snapshot: Vec<(String, u32)> = match state.children.lock() {
+        Ok(children) => children
+            .iter()
+            .map(|(name, helper)| (name.clone(), helper.pid))
+            .collect(),
+        Err(_) => return,
+    };
+    if !snapshot.is_empty() {
+        let names: Vec<String> = snapshot.iter().map(|(name, _)| name.clone()).collect();
+        kill_containers(&names);
     }
+    for (_, pid) in snapshot {
+        if let Ok(raw) = i32::try_from(pid)
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            kill_group(pid, Signal::KILL);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HelperCancel {
+    ImmediateNonGraceful,
+    GracefulInt,
+    ForceAll,
 }
 
 fn stopped_message(signal: i32, has_journal: bool) -> String {
@@ -477,21 +561,31 @@ fn stopped_at_once(signal: i32, journal: &Path) {
     }
 }
 
-fn cancel_helpers(env: &[(String, String)], state: &State, graceful: bool) {
-    cancel_helpers_with(state, |name| {
-        if graceful {
+fn cancel_helpers(env: &[(String, String)], state: &State, mode: HelperCancel) {
+    cancel_helpers_with(state, mode, |name| match mode {
+        HelperCancel::GracefulInt => {
             proc::output(proc::docker_env(env).args(["kill", "--signal", "SIGINT", name])).is_ok()
-        } else {
+        }
+        HelperCancel::ImmediateNonGraceful | HelperCancel::ForceAll => {
             proc::output(proc::docker_env(env).args(["kill", name])).is_ok()
         }
     });
 }
 
-fn cancel_helpers_with(state: &State, mut kill_container: impl FnMut(&str) -> bool) {
+fn cancel_helpers_with(
+    state: &State,
+    mode: HelperCancel,
+    mut kill_container: impl FnMut(&str) -> bool,
+) {
     let snapshot: Vec<(String, u32)> = match state.children.lock() {
         Ok(children) => children
             .iter()
-            .map(|(name, &pid)| (name.clone(), pid))
+            .filter(|(_, helper)| match mode {
+                HelperCancel::ImmediateNonGraceful => !helper.graceful,
+                HelperCancel::GracefulInt => helper.graceful,
+                HelperCancel::ForceAll => true,
+            })
+            .map(|(name, helper)| (name.clone(), helper.pid))
             .collect(),
         Err(_) => return,
     };
@@ -499,7 +593,7 @@ fn cancel_helpers_with(state: &State, mut kill_container: impl FnMut(&str) -> bo
         if kill_container(&name) {
             continue;
         }
-        if kill_tracked_group(state, &name, pid) {
+        if !matches!(mode, HelperCancel::GracefulInt) && kill_tracked_group(state, &name, pid) {
             let _ = kill_container(&name);
         }
     }
@@ -509,7 +603,7 @@ fn kill_tracked_group(state: &State, name: &str, pid: u32) -> bool {
     let Ok(children) = state.children.lock() else {
         return false;
     };
-    if children.get(name) != Some(&pid) {
+    if children.get(name).map(|h| h.pid) != Some(pid) {
         return false;
     }
     if let Ok(raw) = i32::try_from(pid)
@@ -650,19 +744,21 @@ mod tests {
     #[test]
     fn cancel_helpers_releases_children_lock_during_docker_kill() {
         let state = State::default();
-        state
-            .children
-            .lock()
-            .unwrap()
-            .insert("holo-helper-1".to_owned(), 999_999);
+        state.children.lock().unwrap().insert(
+            "holo-helper-1".to_owned(),
+            TrackedHelper {
+                pid: 999_999,
+                graceful: false,
+            },
+        );
         let mut calls = 0;
-        cancel_helpers_with(&state, |name| {
+        cancel_helpers_with(&state, HelperCancel::ImmediateNonGraceful, |name| {
             calls += 1;
             let mut guard = state
                 .children
                 .try_lock()
                 .expect("children lock must not be held across docker kill");
-            assert_eq!(guard.remove(name), Some(999_999));
+            assert_eq!(guard.remove(name).map(|h| h.pid), Some(999_999));
             false
         });
         assert_eq!(calls, 1);
@@ -678,14 +774,16 @@ mod tests {
             .spawn()
             .unwrap();
         let state = State::default();
-        state
-            .children
-            .lock()
-            .unwrap()
-            .insert("holo-helper-2".to_owned(), child.id());
+        state.children.lock().unwrap().insert(
+            "holo-helper-2".to_owned(),
+            TrackedHelper {
+                pid: child.id(),
+                graceful: false,
+            },
+        );
 
         let mut attempts = 0;
-        cancel_helpers_with(&state, |name| {
+        cancel_helpers_with(&state, HelperCancel::ImmediateNonGraceful, |name| {
             assert_eq!(name, "holo-helper-2");
             assert!(state.children.try_lock().is_ok());
             attempts += 1;
@@ -695,6 +793,55 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(attempts, 2);
         assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+    }
+
+    #[test]
+    fn force_kill_helpers_kills_containers_and_local_cli_groups() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let state = State::default();
+        state.children.lock().unwrap().insert(
+            "holo-helper-force".to_owned(),
+            TrackedHelper {
+                pid: child.id(),
+                graceful: true,
+            },
+        );
+
+        let mut killed = Vec::new();
+        force_kill_helpers_with(&state, |names| {
+            assert!(state.children.try_lock().is_ok());
+            killed.extend_from_slice(names);
+        });
+        assert_eq!(killed, ["holo-helper-force"]);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+    }
+
+    #[test]
+    fn non_graceful_helpers_do_not_trigger_unlock_grace_wait() {
+        let state = State::default();
+        state.children.lock().unwrap().insert(
+            "holo-helper-remove".to_owned(),
+            TrackedHelper {
+                pid: 123_456,
+                graceful: false,
+            },
+        );
+        assert!(!has_active_graceful_restic(&state));
+        state.children.lock().unwrap().insert(
+            "holo-helper-backup".to_owned(),
+            TrackedHelper {
+                pid: 123_457,
+                graceful: true,
+            },
+        );
+        assert!(has_active_graceful_restic(&state));
     }
 
     #[test]

@@ -790,78 +790,135 @@ fn mutable_source_rewrites_raced_excludes_in_both_live_and_stopped_modes() {
             "/apps/plex/raced.tmp",
         ),
     ] {
-        let fx = Fixture::new();
-        fx.app("plex");
-        fx.write("apps/plex/keep.txt", "keep");
-        fx.write(
-            "stack/plex/backup.toml",
-            "exclude = [\"*.tmp\", \"NewCache/\"]\n",
-        );
-        // In stopped mode, simulate a container marked holo.backup.stop: "false"
-        // that remains running and writes a raced file after the pre-walk.
-        if !live_flag {
-            fx.write("running", "cc\n");
-            fx.write(
-                "inspected",
-                &format!(
-                    "{}\n",
-                    container_line(
-                        "cc",
-                        "writer",
-                        &serde_json::json!([{"Type": "bind", "Source": fx.path("apps/plex"), "RW": true}]),
-                        "default",
-                        Some("false"),
-                    )
-                ),
-            );
-        }
-
-        let mut cmd = fx.remote_create_at(FIRST_RUN);
-        if live_flag {
-            cmd.arg("--live");
-        }
-        cmd.env("HOLO_TEST_RACE_FILE", race_spec).assert().success();
-
-        // Check both local and copied remote snapshots stripped the raced entry,
-        // preserved any excluded directory empty, and confirmed upload via canonical ID.
-        for repo in [fx.local_repo(), fx.remote_repo("host")] {
-            let show = fx
-                .holo()
-                .args(["backup", "show", FIRST_RUN, "--json"])
-                .output()
-                .unwrap();
-            let val: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
-            let plex = val["archives"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|a| a["name"] == "plex")
-                .unwrap();
-            assert!(plex["canonical_id"].as_str().is_some(), "{mode_name}");
-            let snaps: serde_json::Value =
-                serde_json::from_str(&fx.restic_raw(&repo, &["snapshots", "--json"])).unwrap();
-            let app_snap = snaps
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| {
-                    s["tags"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|t| t == "kind:app")
-                })
-                .unwrap();
-            let ls = fx.restic_raw(&repo, &["ls", app_snap["id"].as_str().unwrap()]);
-            assert!(ls.contains(kept_dir), "{mode_name}: {ls}");
-            assert!(!ls.contains(dropped_path), "{mode_name}: {ls}");
-        }
-        fx.remote()
-            .args(["backup", "ls", "--all"])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("local+remote"));
+        assert_mutable_rewrite_case(mode_name, live_flag, race_spec, kept_dir, dropped_path);
     }
+}
+
+fn assert_mutable_rewrite_case(
+    mode_name: &str,
+    live_flag: bool,
+    race_spec: &str,
+    kept_dir: &str,
+    dropped_path: &str,
+) {
+    let fx = Fixture::new();
+    fx.app("plex");
+    fx.write("apps/plex/keep.txt", "keep");
+    fx.write(
+        "stack/plex/backup.toml",
+        "exclude = [\"*.tmp\", \"NewCache/\"]\n",
+    );
+    // In stopped mode, simulate a container marked holo.backup.stop: "false"
+    // that remains running and writes a raced file after the pre-walk.
+    if !live_flag {
+        fx.write("running", "cc\n");
+        fx.write(
+            "inspected",
+            &format!(
+                "{}\n",
+                container_line(
+                    "cc",
+                    "writer",
+                    &serde_json::json!([{"Type": "bind", "Source": fx.path("apps/plex"), "RW": true}]),
+                    "default",
+                    Some("false"),
+                )
+            ),
+        );
+    }
+
+    let mut cmd = fx.remote_create_at(FIRST_RUN);
+    if live_flag {
+        cmd.arg("--live");
+    }
+    cmd.env("HOLO_TEST_RACE_FILE", race_spec).assert().success();
+
+    let local_canonical = assert_rewritten_repo(
+        &fx,
+        &fx.local_repo(),
+        false,
+        mode_name,
+        kept_dir,
+        dropped_path,
+    );
+    let remote_canonical = assert_rewritten_repo(
+        &fx,
+        &fx.remote_repo("host"),
+        true,
+        mode_name,
+        kept_dir,
+        dropped_path,
+    );
+    assert_eq!(local_canonical, remote_canonical, "{mode_name}");
+
+    let all_json: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let runs = all_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{mode_name}: {runs:?}");
+    assert_eq!(runs[0]["name"], FIRST_RUN);
+    assert_eq!(runs[0]["place"], "local+remote");
+}
+
+fn assert_rewritten_repo(
+    fx: &Fixture,
+    repo: &Path,
+    remote_flag: bool,
+    mode_name: &str,
+    kept_dir: &str,
+    dropped_path: &str,
+) -> String {
+    let mut show_cmd = if remote_flag { fx.remote() } else { fx.holo() };
+    show_cmd.args(["backup", "show", FIRST_RUN, "--json"]);
+    if remote_flag {
+        show_cmd.arg("--remote");
+    }
+    let show = show_cmd.output().unwrap();
+    assert!(
+        show.status.success(),
+        "{mode_name} (remote={remote_flag}): {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let plex = val["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "plex")
+        .unwrap();
+    // Post-rewrite stats exclude the 4-byte raced file (`data.txt` 9B + `keep.txt` 4B).
+    assert_eq!(plex["files"], 2, "{mode_name} (remote={remote_flag})");
+    assert_eq!(plex["bytes_read"], 13, "{mode_name} (remote={remote_flag})");
+    let canonical = plex["canonical_id"].as_str().unwrap().to_owned();
+
+    let snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(repo, &["snapshots", "--json"])).unwrap();
+    let app_snap = snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "kind:app")
+        })
+        .unwrap();
+    let snap_canonical = app_snap["original"]
+        .as_str()
+        .or_else(|| app_snap["id"].as_str())
+        .unwrap();
+    assert_eq!(snap_canonical, canonical, "{mode_name}");
+    let ls = fx.restic_raw(repo, &["ls", app_snap["id"].as_str().unwrap()]);
+    assert!(ls.contains(kept_dir), "{mode_name}: {ls}");
+    assert!(!ls.contains(dropped_path), "{mode_name}: {ls}");
+    canonical
 }
 
 // ---------------------------------------------------------------------------
@@ -906,16 +963,29 @@ fn promoted_config_copies_to_remote_confirms_canonical_id_and_enforces_local_vs_
     .unwrap();
     assert_eq!(remote_ls["runs"].as_array().unwrap().len(), 3);
 
-    // Combined ls shows THIRD_RUN as local+remote and older two as remote.
-    let all = fx
-        .remote()
-        .args(["backup", "ls", "--all"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8(all.stdout).unwrap();
-    assert!(stdout.contains(THIRD_RUN), "{stdout}");
-    assert!(stdout.contains("local+remote"), "{stdout}");
-    assert!(stdout.contains("remote"), "{stdout}");
+    // Combined ls JSON shows exact placement for every run.
+    let all: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let places: Vec<(&str, &str)> = all["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["place"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (THIRD_RUN, "local+remote"),
+            (SECOND_RUN, "remote"),
+            (FIRST_RUN, "remote"),
+        ]
+    );
 
     // `holo backup upload` with nothing pending says so and succeeds.
     fx.remote()
@@ -1820,4 +1890,474 @@ fn assert_nocow_migrated(
     assert_eq!(mode(old_root), 0o700);
     assert!(old_slot.join("library.db").is_file());
     assert!(!staging.exists());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Round-1 review regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn interrupted_remote_copy_is_resumed_and_protected_from_local_expiry() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create_at(FIRST_RUN).assert().success();
+
+    // Initialize chunker-aligned remote repo and copy ONLY the kind:app snapshot
+    // (omitting kind:config) to reproduce an interrupted remote copy.
+    let local_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.local_repo(), &["snapshots", "--json"])).unwrap();
+    let app_id = local_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "kind:app")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let remote_repo = fx.remote_repo("host");
+    fs::create_dir_all(remote_repo.parent().unwrap()).unwrap();
+    let init = Command::new(restic_bin())
+        .args([
+            "-r",
+            &remote_repo.display().to_string(),
+            "init",
+            "--from-repo",
+            &fx.local_repo().display().to_string(),
+            "--copy-chunker-params",
+        ])
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_FROM_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_CACHE_DIR", fx.path("restic-cache"))
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let copy = Command::new(restic_bin())
+        .args([
+            "-r",
+            &remote_repo.display().to_string(),
+            "copy",
+            "--from-repo",
+            &fx.local_repo().display().to_string(),
+            app_id,
+        ])
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_FROM_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_CACHE_DIR", fx.path("restic-cache"))
+        .output()
+        .unwrap();
+    assert!(copy.status.success());
+
+    let before: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(before["runs"][0]["place"], "local+remote(incomplete)");
+
+    // Creating a second run with keep_local=1, keep_daily=2 must finish copying
+    // FIRST_RUN before expiring it locally so FIRST_RUN survives intact on remote.
+    fx.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "0")
+        .env("HOLO_BACKUP_KEEP_DAILY", "2")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")))
+        .stderr(predicate::str::contains(format!("✓ uploaded {SECOND_RUN}")));
+
+    let after: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let rows: Vec<(&str, &str, &str)> = after["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap(),
+                r["place"].as_str().unwrap(),
+                r["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (SECOND_RUN, "local+remote", "complete"),
+            (FIRST_RUN, "remote", "complete"),
+        ]
+    );
+}
+
+#[test]
+fn exit_3_vanished_file_completes_with_warning_while_other_read_errors_fail() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    // Establish a healthy baseline run so we also prove a failed exit-3 run
+    // never displaces it under backup_keep_local=1.
+    fx.create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+
+    common::write_executable(
+        &fx.path("bin/restic"),
+        format!(
+            r#"#!/bin/sh
+if [ "${{FAKE_EXIT3_KIND-}}" != "" ]; then
+    for arg in "$@"; do
+        if [ "$arg" = "apps/alpha" ]; then
+            "{}" "$@"
+            rc=$?
+            if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+            if [ "$FAKE_EXIT3_KIND" = "vanished" ]; then
+                printf '{{"message_type":"error","error":{{"message":"open apps/alpha/tmp/gone.tmp: no such file or directory"}},"during":"archival","item":"apps/alpha/tmp/gone.tmp"}}\n' >&2
+            else
+                printf '{{"message_type":"error","error":{{"message":"open apps/alpha/db.sqlite: permission denied"}},"during":"archival","item":"apps/alpha/db.sqlite"}}\n' >&2
+            fi
+            printf '{{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}}\n' >&2
+            exit 3
+        fi
+    done
+fi
+exec "{}" "$@"
+"#,
+            restic_bin().display(),
+            restic_bin().display(),
+        ),
+    );
+
+    // 1. Vanished file below app root -> completes with warning, zero raw JSON on stderr.
+    let vanished = fx
+        .create_at(SECOND_RUN)
+        .env("FAKE_EXIT3_KIND", "vanished")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    assert!(
+        vanished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&vanished.stderr)
+    );
+    let vanished_err = String::from_utf8_lossy(&vanished.stderr);
+    assert!(!vanished_err.contains("\"message_type\""), "{vanished_err}");
+    let show_ok: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "show", SECOND_RUN, "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(show_ok["state"], "complete");
+    let alpha = show_ok["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha["warnings"], 1);
+
+    // 2. Non-vanished read error -> fails app, preserves SECOND_RUN as healthy recovery point.
+    let failed = fx
+        .create_at(THIRD_RUN)
+        .env("FAKE_EXIT3_KIND", "eacces")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    let failed_err = String::from_utf8_lossy(&failed.stderr);
+    assert!(failed_err.contains("permission denied"), "{failed_err}");
+    assert!(!failed_err.contains("\"message_type\""), "{failed_err}");
+    let ls: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "ls", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let runs: Vec<(&str, &str)> = ls["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(runs, [(THIRD_RUN, "failed: 1"), (SECOND_RUN, "complete")]);
+}
+
+#[test]
+fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    // Stack file with 0660 mode and fixed mtime + unreadable file containing secrets.
+    fx.write("stack/alpha/shared.cfg", "mode-check\n");
+    let shared = fx.path("stack/alpha/shared.cfg");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o660)).unwrap();
+    let fixed_ts = rustix::fs::Timespec {
+        tv_sec: 1_700_000_000,
+        tv_nsec: 0,
+    };
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        &shared,
+        &rustix::fs::Timestamps {
+            last_access: fixed_ts,
+            last_modification: fixed_ts,
+        },
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+
+    let secret_file = fx.path(&format!(
+        "stack/alpha/sample-secret-value-{RESTIC_PASS}.txt"
+    ));
+    fs::write(&secret_file, "secret").unwrap();
+    fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let out = fx.create_at(FIRST_RUN).output().unwrap();
+    fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let create_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !create_stderr.contains("sample-secret-value"),
+        "{create_stderr}"
+    );
+    assert!(!create_stderr.contains(RESTIC_PASS), "{create_stderr}");
+
+    // Restoring stack must preserve 0660 mode and mtime (not reduced by umask).
+    fs::remove_dir_all(fx.path("stack")).unwrap();
+    fx.holo()
+        .args(["restore", FIRST_RUN, "--config", "--overwrite-config"])
+        .assert()
+        .success();
+    let restored_meta = fs::metadata(&shared).unwrap();
+    assert_eq!(restored_meta.permissions().mode() & 0o777, 0o660);
+    assert_eq!(restored_meta.mtime(), 1_700_000_000);
+
+    // Rotate TOKEN and fail ONLY `dump ... /config/env.toml`: `backup show` must fail closed.
+    fx.write(
+        "config/env.toml",
+        &format!("TOKEN = \"rotated\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    );
+    common::write_executable(
+        &fx.path("bin/restic"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *\" dump \"*\" /config/env.toml\"*) echo 'simulated dump error' >&2; exit 1 ;; esac\nexec \"{}\" \"$@\"\n",
+            restic_bin().display()
+        ),
+    );
+    let show_fail = fx
+        .holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show_fail.status.code(), Some(1));
+    assert!(
+        !String::from_utf8_lossy(&show_fail.stdout).contains("sample-secret-value"),
+        "show leaked secret on failed env.toml dump"
+    );
+}
+
+#[test]
+fn failed_config_cleans_readonly_staging_verbose_prints_all_lines_and_rm_marks_prune_pending() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create_at(FIRST_RUN).assert().success();
+
+    common::write_executable(
+        &fx.path("bin/restic"),
+        format!(
+            r#"#!/bin/sh
+if [ "${{FAKE_FAIL_RM_PHASE2-}}" = 1 ]; then
+    case "$*" in *" forget "*" --prune "*) echo 'simulated phase2 forget error' >&2; exit 1 ;; esac
+fi
+if [ "${{FAKE_FAIL_CONFIG_BACKUP-}}" = 1 ]; then
+    case "$*" in *" backup . "*) printf 'first diagnostic line\nsecond diagnostic line\n' >&2; exit 1 ;; esac
+fi
+exec "{}" "$@"
+"#,
+            restic_bin().display()
+        ),
+    );
+
+    // Failed config backup with 0500 stack dir must clean staging AND `-v` must print both lines.
+    let ro_dir = fx.path("stack/ro_only");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("file.txt"), "x").unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let runtime_dir = fx.path("runtime");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let verbose_fail = fx
+        .create_at(SECOND_RUN)
+        .arg("-v")
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("FAKE_FAIL_CONFIG_BACKUP", "1")
+        .output()
+        .unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(verbose_fail.status.code(), Some(1));
+    let v_err = String::from_utf8_lossy(&verbose_fail.stderr);
+    assert!(v_err.contains("first diagnostic line"), "{v_err}");
+    assert!(v_err.contains("second diagnostic line"), "{v_err}");
+    let leftovers: Vec<_> = fs::read_dir(&runtime_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+
+    // Phase-2 failure during `backup rm` must leave `local_prune_pending = true`.
+    fx.write("config/backup-state.toml", "local_prune_pending = false\n");
+    fx.holo()
+        .args(["backup", "rm", FIRST_RUN])
+        .env("FAKE_FAIL_RM_PHASE2", "1")
+        .assert()
+        .code(1);
+    let state_text = fs::read_to_string(fx.path("config/backup-state.toml")).unwrap();
+    assert!(
+        state_text.contains("local_prune_pending = true"),
+        "{state_text}"
+    );
+}
+
+#[test]
+fn rejects_v1_repo_enforces_private_dir_strips_conflicting_env_and_handles_newline_ancestors() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+
+    // Conflicting RESTIC_* env var must not break dry-run `restic version` probe.
+    fx.holo()
+        .args(["backup", "create", "--dry-run"])
+        .env("RESTIC_PACK_SIZE", "invalid")
+        .assert()
+        .success();
+
+    // Existing Restic v1 repo with loose 0755 mode is tightened to 0700 and refused.
+    let v1_repo = fx.local_repo();
+    fs::create_dir_all(&v1_repo).unwrap();
+    fs::set_permissions(&v1_repo, fs::Permissions::from_mode(0o755)).unwrap();
+    let init = Command::new(restic_bin())
+        .args([
+            "-r",
+            &v1_repo.display().to_string(),
+            "init",
+            "--repository-version",
+            "1",
+        ])
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_CACHE_DIR", fx.path("restic-cache"))
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fx.create_at(FIRST_RUN)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("repository version 2"));
+    assert_eq!(mode(&v1_repo), 0o700);
+    fs::remove_dir_all(&v1_repo).unwrap();
+
+    // Excluded file inside an ancestor directory containing a newline succeeds cleanly.
+    fs::create_dir(fx.path("apps/alpha/dir\nparent")).unwrap();
+    fx.write("apps/alpha/dir\nparent/drop.tmp", "drop");
+    fx.write("apps/alpha/dir\nparent/keep.txt", "keep");
+    fs::create_dir(fx.path("apps/alpha/dirXparent")).unwrap();
+    fx.write("apps/alpha/dirXparent/keep.txt", "sibling");
+    fx.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    fx.create_at(FIRST_RUN)
+        .env("RESTIC_PACK_SIZE", "invalid")
+        .assert()
+        .success();
+    let show: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "show", FIRST_RUN, "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let snap_id = show["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "alpha")
+        .unwrap()["snapshot_id"]
+        .as_str()
+        .unwrap();
+    let ls = fx.restic_raw(&fx.local_repo(), &["ls", snap_id]);
+    assert!(ls.contains("/apps/alpha/dir\nparent/keep.txt"), "{ls}");
+    assert!(ls.contains("/apps/alpha/dirXparent/keep.txt"), "{ls}");
+    assert!(!ls.contains("drop.tmp"), "{ls}");
+}
+
+#[test]
+fn failed_btrfs_snapshot_delete_still_publishes_run_and_bridge_error_masks_secrets() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+
+    // Failed btrfs snapshot delete warns and exits 1, but publishes the complete run.
+    fx.create_at(FIRST_RUN)
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_DELETE_ERROR", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("could not remove btrfs snapshot"));
+    let ls: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "ls", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(ls["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(ls["runs"][0]["name"], FIRST_RUN);
+    assert_eq!(ls["runs"][0]["state"], "complete");
+
+    // Bridge rclone failure surfaces masked cause even with -v and hides internal markers.
+    common::write_executable(
+        &fx.path("bin/rclone"),
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = serve ] && [ "$2" = restic ]; then
+    echo '2026/12/24 00:00:00 ERROR : remote auth rejected sample-secret-value' >&2
+    exit 1
+fi
+exec "{}" "$@"
+"#,
+            rclone_bin().display()
+        ),
+    );
+    let bridge_fail = fx
+        .remote_create_at(SECOND_RUN)
+        .arg("-v")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .output()
+        .unwrap();
+    assert_eq!(bridge_fail.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bridge_fail.stderr);
+    assert!(err.contains("remote auth rejected ********"), "{err}");
+    assert!(!err.contains("sample-secret-value"), "{err}");
+    assert!(!err.contains("holo-helper-walk-warnings"), "{err}");
 }

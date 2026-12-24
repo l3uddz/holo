@@ -6,6 +6,7 @@ use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
 use ignore::gitignore::Gitignore;
@@ -18,6 +19,7 @@ use crate::restic::LsNode;
 pub(crate) struct ExcludeWalk {
     pub patterns: Vec<String>,
     pub warnings: u64,
+    pub interrupted: bool,
 }
 
 /// Walks `root` (e.g. `/apps/<app>`) with `exclude` (`.gitignore` rules) and
@@ -28,23 +30,41 @@ pub(crate) fn walk_excludes(
     snapshot: bool,
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<ExcludeWalk> {
     let meta = fs::symlink_metadata(root)
         .with_context(|| format!("inspect app folder {}", root.display()))?;
     ensure!(meta.is_dir(), "{} must be a real directory", root.display());
+    let root_escaped = escape_root_path(root);
     let mut walk = ExcludeWalk::default();
-    walk_dir(root, root, snapshot, exclude, mounts, &mut walk)?;
+    walk_dir(
+        root,
+        root,
+        &root_escaped,
+        snapshot,
+        exclude,
+        mounts,
+        cancelled,
+        &mut walk,
+    )?;
     Ok(walk)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir(
     root: &Path,
     dir: &Path,
+    escaped_dir: &std::result::Result<String, String>,
     snapshot: bool,
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
+    cancelled: Option<&AtomicBool>,
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        walk.interrupted = true;
+        return Ok(());
+    }
     let entries = match read_dir_entries(dir) {
         Ok(entries) => entries,
         Err(err) if dir != root && is_not_found(&err) => {
@@ -56,7 +76,7 @@ fn walk_dir(
     };
     let mut kept_names: Vec<String> = Vec::new();
     let mut excluded_entries: Vec<ExcludedEntry> = Vec::new();
-    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
     classify_entries(
         root,
         entries,
@@ -68,9 +88,22 @@ fn walk_dir(
         &mut subdirs,
         walk,
     )?;
-    emit_excluded(root, dir, &excluded_entries, &kept_names, walk)?;
-    for subdir in subdirs {
-        walk_dir(root, &subdir, snapshot, exclude, mounts, walk)?;
+    emit_excluded(root, escaped_dir, &excluded_entries, &kept_names, walk)?;
+    for (subdir, name) in subdirs {
+        let child_escaped = extend_escaped_dir(escaped_dir, &name, &kept_names, &subdir);
+        walk_dir(
+            root,
+            &subdir,
+            &child_escaped,
+            snapshot,
+            exclude,
+            mounts,
+            cancelled,
+            walk,
+        )?;
+        if walk.interrupted {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -116,7 +149,7 @@ fn classify_entries(
     mounts: &HashSet<PathBuf>,
     kept_names: &mut Vec<String>,
     excluded_entries: &mut Vec<ExcludedEntry>,
-    subdirs: &mut Vec<PathBuf>,
+    subdirs: &mut Vec<(PathBuf, std::ffi::OsString)>,
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
     for child in entries {
@@ -134,7 +167,7 @@ fn classify_entries(
             kept_names.push(name.to_owned());
         }
         if is_dir {
-            subdirs.push(child.path);
+            subdirs.push((child.path, child.name));
         }
     }
     Ok(())
@@ -183,7 +216,7 @@ fn handle_special_or_excluded(
 
 fn emit_excluded(
     root: &Path,
-    parent: &Path,
+    escaped_parent: &std::result::Result<String, String>,
     excluded: &[ExcludedEntry],
     kept_siblings: &[String],
     walk: &mut ExcludeWalk,
@@ -191,7 +224,10 @@ fn emit_excluded(
     if excluded.is_empty() {
         return Ok(());
     }
-    let parent_escaped = escape_ancestor_path(parent)?;
+    let parent_escaped = match escaped_parent {
+        Ok(escaped) => escaped,
+        Err(reason) => anyhow::bail!("{reason}"),
+    };
     for entry in excluded {
         ensure!(
             entry.path != root,
@@ -245,6 +281,9 @@ pub(crate) fn find_raced_excludes(
 
     let mut walk = ExcludeWalk::default();
     let mut excluded_dirs: Vec<String> = Vec::new();
+    let mut escaped_parents: BTreeMap<String, std::result::Result<String, String>> =
+        BTreeMap::new();
+    escaped_parents.insert(root.to_owned(), escape_root_path(Path::new(root)));
     for (parent, children) in by_parent {
         if excluded_dirs
             .iter()
@@ -252,32 +291,40 @@ pub(crate) fn find_raced_excludes(
         {
             continue;
         }
+        let parent_escaped = escaped_parents
+            .get(&parent)
+            .cloned()
+            .unwrap_or_else(|| escape_path_fallback(&parent));
         collect_raced_in_dir(
             &prefix,
-            &parent,
+            &parent_escaped,
             &children,
             &dir_has_children,
             exclude,
             &mut excluded_dirs,
+            &mut escaped_parents,
             &mut walk,
         )?;
     }
     Ok(walk)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_raced_in_dir(
     prefix: &str,
-    parent: &str,
+    parent_escaped: &std::result::Result<String, String>,
     children: &[(&LsNode, &str)],
     dir_has_children: &BTreeSet<String>,
     exclude: &Gitignore,
     excluded_dirs: &mut Vec<String>,
+    escaped_parents: &mut BTreeMap<String, std::result::Result<String, String>>,
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
     let mut kept_siblings = Vec::new();
+    let mut kept_dirs = Vec::new();
     let mut raced = Vec::new();
     for &(node, name) in children {
-        classify_raced_node(
+        let is_kept = classify_raced_node(
             prefix,
             node,
             name,
@@ -288,8 +335,16 @@ fn collect_raced_in_dir(
             &mut raced,
             walk,
         );
+        if is_kept && node.kind == "dir" {
+            kept_dirs.push((node, name));
+        }
     }
-    emit_raced_patterns(parent, &raced, &kept_siblings, walk)
+    for (node, name) in kept_dirs {
+        let child_escaped =
+            extend_escaped_str(parent_escaped, name, &kept_siblings, Path::new(&node.path));
+        escaped_parents.insert(node.path.clone(), child_escaped);
+    }
+    emit_raced_patterns(parent_escaped, &raced, &kept_siblings, walk)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,7 +358,7 @@ fn classify_raced_node<'a>(
     kept_siblings: &mut Vec<String>,
     raced: &mut Vec<(&'a LsNode, &'a str, bool)>,
     walk: &mut ExcludeWalk,
-) {
+) -> bool {
     let rel = node.path.strip_prefix(prefix).unwrap_or(&node.path);
     let is_dir = node.kind == "dir";
     let ignored = exclude.matched(rel, is_dir).is_ignore();
@@ -313,21 +368,25 @@ fn classify_raced_node<'a>(
         if dir_has_children.contains(&node.path) {
             raced.push((node, name, true));
         }
+        false
     } else if ignored {
         raced.push((node, name, false));
+        false
     } else if is_special {
         if node.kind != "socket" {
             warn!("skip special file {}", node.path);
             walk.warnings += 1;
         }
         raced.push((node, name, false));
+        false
     } else {
         kept_siblings.push(name.to_owned());
+        true
     }
 }
 
 fn emit_raced_patterns(
-    parent: &str,
+    parent_escaped: &std::result::Result<String, String>,
     raced: &[(&LsNode, &str, bool)],
     kept_siblings: &[String],
     walk: &mut ExcludeWalk,
@@ -335,7 +394,10 @@ fn emit_raced_patterns(
     if raced.is_empty() {
         return Ok(());
     }
-    let parent_escaped = escape_ancestor_path(Path::new(parent))?;
+    let parent_escaped = match parent_escaped {
+        Ok(escaped) => escaped,
+        Err(reason) => anyhow::bail!("{reason}"),
+    };
     for &(node, name, keep_dir_empty) in raced {
         let comp = escape_component(name, kept_siblings, Path::new(&node.path))?;
         let pattern = if keep_dir_empty {
@@ -373,19 +435,67 @@ pub(crate) fn write_exclude_file(path: &Path, patterns: &[String]) -> Result<()>
     Ok(())
 }
 
-fn escape_ancestor_path(path: &Path) -> Result<String> {
-    let text = path.to_str().with_context(|| {
-        format!(
+fn escape_root_path(path: &Path) -> std::result::Result<String, String> {
+    let Some(text) = path.to_str() else {
+        return Err(format!(
             "cannot represent non-UTF-8 parent path {} in restic exclude file",
             path.display()
-        )
-    })?;
-    ensure!(
-        !text.contains('\n'),
-        "cannot represent ancestor directory with newline {} in restic exclude file",
-        path.display()
-    );
-    Ok(escape_plain_str(text))
+        ));
+    };
+    escape_path_fallback(text)
+}
+
+fn escape_path_fallback(text: &str) -> std::result::Result<String, String> {
+    let leading = text.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in text.split('/').filter(|s| !s.is_empty()) {
+        let escaped = escape_component(seg, &[], Path::new(text)).map_err(|e| format!("{e:#}"))?;
+        parts.push(escaped);
+    }
+    let joined = parts.join("/");
+    Ok(if leading {
+        format!("/{joined}")
+    } else {
+        joined
+    })
+}
+
+fn extend_escaped_dir(
+    parent: &std::result::Result<String, String>,
+    name: &std::ffi::OsStr,
+    kept_siblings: &[String],
+    full_path: &Path,
+) -> std::result::Result<String, String> {
+    let Some(name_str) = name.to_str() else {
+        return Err(format!(
+            "cannot represent non-UTF-8 parent path {} in restic exclude file",
+            full_path.display()
+        ));
+    };
+    extend_escaped_str(parent, name_str, kept_siblings, full_path)
+}
+
+fn extend_escaped_str(
+    parent: &std::result::Result<String, String>,
+    name: &str,
+    kept_siblings: &[String],
+    full_path: &Path,
+) -> std::result::Result<String, String> {
+    let parent = match parent {
+        Ok(p) => p,
+        Err(err) => return Err(err.clone()),
+    };
+    let others: Vec<String> = if name.contains('\n') {
+        kept_siblings
+            .iter()
+            .filter(|sib| sib.as_str() != name)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let comp = escape_component(name, &others, full_path).map_err(|e| format!("{e:#}"))?;
+    Ok(format!("{parent}/{comp}"))
 }
 
 fn escape_plain_str(text: &str) -> String {
@@ -518,7 +628,7 @@ mod tests {
         fs::write(root.join("a]b[c*d?e"), b"drop").unwrap();
 
         let rules = matcher([r"test$secret\ ", "nl*", "!nlXfile", "a]b[c*d?e"]).unwrap();
-        let walk = walk_excludes(root, false, &rules, &HashSet::new()).unwrap();
+        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
         let p = root.display().to_string();
         assert!(
             walk.patterns.contains(&format!("{p}/test$$secret[ ]")),
@@ -553,7 +663,7 @@ mod tests {
         let mounts = HashSet::from([root.join("dir_mount"), root.join("file_mount")]);
         // Slashless rule matching a directory must keep that directory empty (`Cache/*`).
         let rules = matcher(["Cache"]).unwrap();
-        let walk = walk_excludes(root, false, &rules, &mounts).unwrap();
+        let walk = walk_excludes(root, false, &rules, &mounts, None).unwrap();
         let p = root.display().to_string();
         assert!(
             walk.patterns.contains(&format!("{p}/Cache/*")),
@@ -635,5 +745,43 @@ mod tests {
             "{:?}",
             walk.patterns
         );
+    }
+
+    #[test]
+    fn escapes_newlines_in_ancestor_directories_with_sibling_disambiguation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("dir\nparent")).unwrap();
+        fs::write(root.join("dir\nparent/drop.tmp"), b"x").unwrap();
+        fs::write(root.join("dir\nparent/keep.txt"), b"y").unwrap();
+        fs::create_dir(root.join("dirXparent")).unwrap();
+        fs::write(root.join("dirXparent/keep.txt"), b"z").unwrap();
+
+        let rules = matcher(["*.tmp"]).unwrap();
+        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
+        let p = root.display().to_string();
+        assert_eq!(walk.patterns, [format!("{p}/dir[^X]parent/drop.tmp")]);
+
+        // Also works in find_raced_excludes for mutable-source snapshots.
+        let nodes = vec![
+            LsNode {
+                path: "/apps/plex".into(),
+                kind: "dir".into(),
+            },
+            LsNode {
+                path: "/apps/plex/dir\nparent".into(),
+                kind: "dir".into(),
+            },
+            LsNode {
+                path: "/apps/plex/dirXparent".into(),
+                kind: "dir".into(),
+            },
+            LsNode {
+                path: "/apps/plex/dir\nparent/raced.tmp".into(),
+                kind: "file".into(),
+            },
+        ];
+        let raced = find_raced_excludes("/apps/plex", &nodes, &rules).unwrap();
+        assert_eq!(raced.patterns, ["/apps/plex/dir[^X]parent/raced.tmp"]);
     }
 }
