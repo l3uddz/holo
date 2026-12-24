@@ -13,6 +13,7 @@ use holo_sys::process::CancelHandle;
 use ratatui::widgets::TableState;
 use tracing::subscriber::{NoSubscriber, set_default};
 
+use crate::action::BackupTarget;
 use crate::app::clamp;
 use crate::refresh::BackupFacts;
 
@@ -164,6 +165,46 @@ impl Backups {
             if showing && self.stale && !self.listing() {
                 self.request_remote();
             }
+        }
+    }
+
+    pub(crate) fn target_for_run(&self, remote: bool) -> BackupTarget {
+        if remote {
+            let location = self
+                .last_remote
+                .as_ref()
+                .and_then(|report| report.list.as_ref().ok()?.as_ref())
+                .map(|list| list.location.clone())
+                .or_else(|| {
+                    self.facts
+                        .as_ref()
+                        .and_then(|facts| facts.remote_location.clone())
+                });
+            BackupTarget::Remote(location)
+        } else {
+            BackupTarget::Local {
+                folder: self.facts.as_ref().and_then(|facts| facts.folder.clone()),
+                host: self.facts.as_ref().and_then(|facts| facts.host.clone()),
+            }
+        }
+    }
+
+    pub(crate) fn target_matches(&self, target: &BackupTarget) -> bool {
+        match target {
+            BackupTarget::Remote(expected) => {
+                let facts_ok = self
+                    .facts
+                    .as_ref()
+                    .is_none_or(|facts| facts.remote_location == *expected);
+                let report_ok = self
+                    .last_remote
+                    .as_ref()
+                    .is_none_or(|report| report_matches_location(report, expected.as_deref()));
+                facts_ok && report_ok
+            }
+            BackupTarget::Local { folder, host } => self.facts.as_ref().is_none_or(|facts| {
+                facts.local_enabled && facts.folder == *folder && facts.host == *host
+            }),
         }
     }
 
@@ -574,7 +615,20 @@ mod tests {
             RunAction::Remove,
         ]
         .into_iter()
-        .map(|a| a.action(row).unwrap().args)
+        .map(|a| {
+            a.action(row, |remote| {
+                if remote {
+                    BackupTarget::Remote(Some("example:backups/host/repo".into()))
+                } else {
+                    BackupTarget::Local {
+                        folder: Some("/srv/backups/repo".into()),
+                        host: Some("host".into()),
+                    }
+                }
+            })
+            .unwrap()
+            .args
+        })
         .collect();
         assert_eq!(
             actual,
@@ -619,6 +673,7 @@ mod tests {
         let make_facts = |host: &str, local_state: LocalRunState| BackupFacts {
             local_enabled: true,
             folder: Some("/srv/backups/repo".into()),
+            host: Some(host.into()),
             remote_location: Some(format!("example:backups/{host}/repo")),
             local: Ok(vec![LocalRun {
                 name: "20261205T030000Z".into(),
@@ -648,6 +703,7 @@ mod tests {
         BackupFacts {
             local_enabled: true,
             folder: Some("/srv/backups/repo".into()),
+            host: Some(host.into()),
             remote_location: Some(format!("example:backups/{host}/repo")),
             local: Ok(Vec::new()),
             schedule: Ok(holo_backup::overview::ScheduleStatus::Off),

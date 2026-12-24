@@ -6,7 +6,7 @@ use holo_docker::overview::{Overview, ServiceRow, StackOverview};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{ListState, TableState};
 
-use crate::action::Action;
+use crate::action::{Action, BackupTarget};
 use crate::backups::{Backups, RunRow};
 use crate::form::Form;
 use crate::menu::Menu;
@@ -155,6 +155,7 @@ impl App {
                     let filter = self.filter_query(Pane::Backups).map(str::to_owned);
                     self.backups
                         .refresh(facts, filter.as_deref(), self.show_backups);
+                    self.invalidate_stale_backup_overlay(false);
                 }
             }
             Err(err) => self.refresh(Err(err)),
@@ -163,8 +164,31 @@ impl App {
 
     pub(crate) fn poll_remote(&mut self) -> bool {
         let filter = self.filter_query(Pane::Backups).map(str::to_owned);
-        self.backups
-            .poll_remote_with(filter.as_deref(), self.show_backups)
+        let mismatched = self
+            .backups
+            .poll_remote_with(filter.as_deref(), self.show_backups);
+        if mismatched {
+            self.invalidate_stale_backup_overlay(true);
+        }
+        mismatched
+    }
+
+    fn invalidate_stale_backup_overlay(&mut self, remote_mismatched: bool) {
+        let target_stale = |target: &BackupTarget| {
+            (remote_mismatched && matches!(target, BackupTarget::Remote(_)))
+                || !self.backups.target_matches(target)
+        };
+        let stale = match &self.overlay {
+            Some(Overlay::Confirm { action, .. }) => {
+                action.backup_target.as_ref().is_some_and(target_stale)
+            }
+            Some(Overlay::Menu(menu)) => !menu.backup_targets_match(|target| !target_stale(target)),
+            _ => false,
+        };
+        if stale {
+            self.overlay = None;
+            self.hint = Some("Backup repository changed; action cancelled.".into());
+        }
     }
 
     pub(crate) fn refresh(&mut self, view: Result<Overview, String>) {

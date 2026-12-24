@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 const PANE_COMMANDS: &[&str] = &[
     "agent",
@@ -111,6 +112,18 @@ pub(crate) enum Destination {
     Restart,
 }
 
+/// Repository identity a backup-run action was built against, used to
+/// invalidate pending run menus/confirmations and reject execution if
+/// `backup_remote`, `backup_dir`, or `hostname` changed before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackupTarget {
+    Local {
+        folder: Option<PathBuf>,
+        host: Option<String>,
+    },
+    Remote(Option<String>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Action {
     pub(crate) args: Vec<String>,
@@ -120,6 +133,8 @@ pub(crate) struct Action {
     /// terminal banner (used for `docker exec` so command arguments stay out
     /// of terminal scrollback).
     pub(crate) redact_from: Option<usize>,
+    /// Backup repository identity bound at menu/shortcut creation time.
+    pub(crate) backup_target: Option<BackupTarget>,
 }
 
 impl Action {
@@ -147,7 +162,13 @@ impl Action {
             destination,
             confirm,
             redact_from,
+            backup_target: None,
         }
+    }
+
+    pub(crate) fn with_backup_target(mut self, target: BackupTarget) -> Self {
+        self.backup_target = Some(target);
+        self
     }
 
     pub(crate) fn plugin(args: Vec<String>) -> Self {
@@ -156,6 +177,7 @@ impl Action {
             destination: Destination::Terminal,
             confirm: false,
             redact_from: None,
+            backup_target: None,
         }
     }
 

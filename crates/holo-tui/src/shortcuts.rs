@@ -61,6 +61,14 @@ pub(crate) fn request(app: &mut App, action: Action) -> Effect {
 
 pub(crate) fn dispatch(app: &mut App, action: Action) -> Effect {
     app.overlay = None;
+    if action
+        .backup_target
+        .as_ref()
+        .is_some_and(|target| !app.backups.target_matches(target))
+    {
+        app.hint = Some("Backup repository changed; action cancelled.".into());
+        return Effect::Refresh;
+    }
     match action.destination {
         Destination::Pane => Effect::Run(action),
         Destination::Terminal | Destination::Restart => Effect::Handoff(action),
@@ -83,7 +91,8 @@ fn selected_run_action(app: &App, action: RunAction) -> Result<Action, &'static 
     if app.focus != Pane::Backups {
         return Err("Focus the Backups pane to choose a run.");
     }
-    action.action(app.selected_backup().ok_or(SELECT_RUN)?)
+    let row = app.selected_backup().ok_or(SELECT_RUN)?;
+    action.action(row, |remote| app.backups.target_for_run(remote))
 }
 
 fn stack_shortcut(app: &App, code: char) -> Option<Action> {

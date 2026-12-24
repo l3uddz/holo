@@ -2,7 +2,7 @@ use holo_docker::overview::{ServiceRow, StackOverview};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
 
-use crate::action::Action;
+use crate::action::{Action, BackupTarget};
 use crate::backups::{RunPlace, RunRow};
 
 pub(crate) struct Menu {
@@ -35,7 +35,11 @@ pub(crate) enum RunAction {
 }
 
 impl RunAction {
-    pub(crate) fn action(self, row: &RunRow) -> Result<Action, &'static str> {
+    pub(crate) fn action(
+        self,
+        row: &RunRow,
+        target: impl FnOnce(bool) -> BackupTarget,
+    ) -> Result<Action, &'static str> {
         if !matches!(self, Self::Remove) {
             row.read?;
         }
@@ -58,7 +62,7 @@ impl RunAction {
             Self::Restore => ("restore", vec![row.name.clone()]),
             Self::Remove => ("backup rm", vec![row.name.clone()]),
         };
-        Ok(Action::builtin(path, options, positionals))
+        Ok(Action::builtin(path, options, positionals).with_backup_target(target(remote)))
     }
 }
 
@@ -111,7 +115,11 @@ impl Menu {
         Self::with_items(title, anchor, items)
     }
 
-    pub(crate) fn for_run(row: &RunRow, anchor: Position) -> Self {
+    pub(crate) fn for_run(
+        row: &RunRow,
+        anchor: Position,
+        target: impl Fn(bool) -> BackupTarget,
+    ) -> Self {
         let remove_label = if row.place == RunPlace::Remote {
             "Remove remote"
         } else {
@@ -129,11 +137,18 @@ impl Menu {
             Some(Item {
                 name,
                 key,
-                command: Command::Run(command.action(row).ok()?),
+                command: Command::Run(command.action(row, &target).ok()?),
             })
         })
         .collect();
         Self::with_items(row.name.clone(), anchor, items)
+    }
+
+    pub(crate) fn backup_targets_match(&self, matches: impl Fn(&BackupTarget) -> bool) -> bool {
+        self.items.iter().all(|item| match &item.command {
+            Command::Run(action) => action.backup_target.as_ref().is_none_or(&matches),
+            Command::OpenPalette => true,
+        })
     }
 
     fn with_items(title: String, anchor: Position, mut items: Vec<Item>) -> Self {

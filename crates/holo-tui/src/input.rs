@@ -147,7 +147,9 @@ fn open_menu(app: &mut App, anchor: Position) {
         return;
     }
     let menu = match app.focus {
-        Pane::Backups => app.selected_backup().map(|row| Menu::for_run(row, anchor)),
+        Pane::Backups => app
+            .selected_backup()
+            .map(|row| Menu::for_run(row, anchor, |remote| app.backups.target_for_run(remote))),
         Pane::Stacks | Pane::Services => stack_menu(app, anchor),
         Pane::Output => None,
     };
@@ -451,7 +453,7 @@ mod tests {
     use holo_docker::overview::{Directory, Overview, ServiceRow, StackOverview};
     use ratatui::layout::Rect;
 
-    use crate::action::{Action, Destination};
+    use crate::action::{Action, BackupTarget, Destination};
     use crate::app::PaneArea;
     use crate::backups::Backups;
     use crate::refresh::{BackupFacts, Snapshot};
@@ -712,6 +714,7 @@ mod tests {
             BackupFacts {
                 local_enabled: true,
                 folder: Some("/srv/backups/repo".into()),
+                host: Some("host".into()),
                 remote_location: Some("example:backups/host/repo".into()),
                 local: Ok(runs.into()),
                 schedule: Ok(ScheduleStatus::Off),
@@ -746,7 +749,20 @@ mod tests {
             destination,
             confirm,
             redact_from: None,
+            backup_target: None,
         }
+    }
+
+    fn expected_run_action(args: &[&str], destination: Destination, confirm: bool) -> Action {
+        let target = if args.contains(&"--remote") {
+            BackupTarget::Remote(Some("example:backups/host/repo".into()))
+        } else {
+            BackupTarget::Local {
+                folder: Some("/srv/backups/repo".into()),
+                host: Some("host".into()),
+            }
+        };
+        expected_action(args, destination, confirm).with_backup_target(target)
     }
 
     #[test]
@@ -813,7 +829,7 @@ mod tests {
             );
             assert_eq!(
                 verify,
-                Effect::Run(expected_action(expected_args, Destination::Pane, false))
+                Effect::Run(expected_run_action(expected_args, Destination::Pane, false))
             );
         }
         // `d` no longer runs `backup download` in the Backups view.
@@ -920,7 +936,7 @@ mod tests {
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             key(&mut app, enter),
-            Effect::Handoff(expected_action(
+            Effect::Handoff(expected_run_action(
                 &["restore", "--dry-run", LOCAL],
                 Destination::Terminal,
                 false
@@ -934,7 +950,7 @@ mod tests {
         send(&mut app, KeyCode::Enter);
         assert_eq!(
             app.pending(),
-            Some(&expected_action(
+            Some(&expected_run_action(
                 &["restore", LOCAL],
                 Destination::Terminal,
                 true
@@ -946,7 +962,7 @@ mod tests {
         );
         assert_eq!(
             confirmed,
-            Effect::Handoff(expected_action(
+            Effect::Handoff(expected_run_action(
                 &["restore", LOCAL],
                 Destination::Terminal,
                 true
@@ -1179,7 +1195,11 @@ mod tests {
                     &mut app,
                     KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)
                 ),
-                Effect::Run(expected_action(&expected_args, Destination::Pane, false))
+                Effect::Run(expected_run_action(
+                    &expected_args,
+                    Destination::Pane,
+                    false
+                ))
             );
         }
         for (name, expected_args) in [
@@ -1196,14 +1216,18 @@ mod tests {
             send(&mut app, KeyCode::Char('x'));
             assert_eq!(
                 app.pending(),
-                Some(&expected_action(&expected_args, Destination::Pane, true))
+                Some(&expected_run_action(
+                    &expected_args,
+                    Destination::Pane,
+                    true
+                ))
             );
             assert_eq!(
                 key(
                     &mut app,
                     KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
                 ),
-                Effect::Run(expected_action(&expected_args, Destination::Pane, true))
+                Effect::Run(expected_run_action(&expected_args, Destination::Pane, true))
             );
         }
     }
@@ -1344,6 +1368,7 @@ mod tests {
             backups: Some(BackupFacts {
                 local_enabled: true,
                 folder: Some("/srv/backups/repo".into()),
+                host: Some("host".into()),
                 remote_location: Some("example:backups/host/repo".into()),
                 local: Ok(vec![LocalRun {
                     name: "20261204T030000Z".into(),
@@ -1525,6 +1550,60 @@ mod tests {
         assert_eq!(app.palette().unwrap().selection.selected(), Some(1));
         send(&mut app, KeyCode::Backspace);
         assert_eq!(app.palette().unwrap().selection.selected(), Some(1));
+    }
+
+    #[test]
+    fn repository_change_invalidates_pending_backup_confirmation_and_menu() {
+        let mut app = backup_example();
+        select_run(&mut app, REMOTE);
+        send(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Some(Overlay::Confirm { .. })));
+
+        // Changing backup_remote invalidates the open removal confirmation so
+        // pressing `y` cannot delete a matching timestamp from the new remote.
+        let changed = Snapshot {
+            stacks: view(&["infra"]),
+            backups: Some(BackupFacts {
+                local_enabled: true,
+                folder: Some("/srv/backups/repo".into()),
+                host: Some("host".into()),
+                remote_location: Some("other:backups/host/repo".into()),
+                local: Ok(Vec::new()),
+                schedule: Ok(ScheduleStatus::Off),
+            }),
+        };
+        app.apply_refresh(Ok(changed));
+        assert!(app.overlay.is_none());
+        assert_eq!(
+            app.hint.as_deref(),
+            Some("Backup repository changed; action cancelled.")
+        );
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
+            ),
+            Effect::None
+        );
+
+        // Same protection for an open run menu when local retention disables.
+        let mut app2 = backup_example();
+        select_run(&mut app2, LOCAL);
+        send(&mut app2, KeyCode::Enter);
+        assert!(matches!(app2.overlay, Some(Overlay::Menu(_))));
+        let disabled_local = Snapshot {
+            stacks: view(&["infra"]),
+            backups: Some(BackupFacts {
+                local_enabled: false,
+                folder: Some("/srv/backups/repo".into()),
+                host: Some("host".into()),
+                remote_location: Some("example:backups/host/repo".into()),
+                local: Ok(Vec::new()),
+                schedule: Ok(ScheduleStatus::Off),
+            }),
+        };
+        app2.apply_refresh(Ok(disabled_local));
+        assert!(app2.overlay.is_none());
     }
 
     fn view(names: &[&str]) -> Overview {
