@@ -3962,21 +3962,20 @@ fn transient_local_manifest_dump_error_keeps_awaiting_upload_run() {
         .args(["backup", "show", FIRST_RUN, "--json"])
         .assert()
         .success();
+}
 
-    // Failing ONLY the 2nd local dump (during copy) against an empty remote must
-    // also exit 1 and keep FIRST_RUN locally instead of discarding the error.
-    let fx3 = Fixture::new();
-    fx3.app("alpha");
-    fx3.create_at(FIRST_RUN)
-        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+#[test]
+fn upload_reuses_verified_local_manifest_without_second_dump() {
+    // Two mirrored runs + newer local-only THIRD_RUN with both retention counts
+    // at 1 and a wrapper that fails a 2nd local dump of THIRD_RUN: reusing the
+    // verified manifest dumps THIRD_RUN only once so upload succeeds cleanly.
+    let fx3 = seed_two_mirrored_two_app_runs();
+    fx3.create_at(THIRD_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "3")
         .assert()
         .success();
-    fx3.create_at(SECOND_RUN)
-        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
-        .assert()
-        .success();
-    let cfg3 = find_run_config_snapshot_id(&fx3, &fx3.local_repo(), FIRST_RUN);
-    let hits3 = fx3.path("fail-second-dump-hits");
+    let cfg3 = find_run_config_snapshot_id(&fx3, &fx3.local_repo(), THIRD_RUN);
+    let hits3 = fx3.path("third-dump-hits");
     let wrapper3 = fx3.path("bin/restic");
     common::write_executable(
         &wrapper3,
@@ -3999,23 +3998,48 @@ fn transient_local_manifest_dump_error_keeps_awaiting_upload_run() {
     let up3 = fx3
         .remote()
         .env("HOLO_BACKUP_KEEP_LOCAL", "1")
-        .env("HOLO_BACKUP_KEEP_REMOTE", "7")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
         .args(["backup", "upload"])
         .output()
         .unwrap();
     let up3_err = String::from_utf8_lossy(&up3.stderr);
     fs::remove_file(&wrapper3).unwrap();
-    assert_eq!(up3.status.code(), Some(1), "{up3_err}");
+    assert_eq!(up3.status.code(), Some(0), "{up3_err}");
+    assert_eq!(fs::read_to_string(&hits3).unwrap().lines().count(), 1);
+    fx3.remote()
+        .args(["backup", "show", THIRD_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+
+    // Failing THIRD_RUN's first local manifest dump with keep_local=1 and
+    // keep_remote=1 must exit 1 and suppress BOTH local and remote expiry.
+    let fx4 = seed_two_mirrored_two_app_runs();
+    fx4.create_at(THIRD_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "3")
+        .assert()
+        .success();
+    let cfg4 = find_run_config_snapshot_id(&fx4, &fx4.local_repo(), THIRD_RUN);
+    let wrapper4 = write_fail_once_dump_wrapper(&fx4, &cfg4, "fail-third-local-once");
+    let up4 = fx4
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let up4_err = String::from_utf8_lossy(&up4.stderr);
+    fs::remove_file(&wrapper4).unwrap();
+    assert_eq!(up4.status.code(), Some(1), "{up4_err}");
     assert!(
-        up3_err.contains("simulated second dump failure"),
-        "{up3_err}"
+        up4_err.contains("simulated transient dump failure"),
+        "{up4_err}"
     );
-    assert!(
-        !up3_err.contains(&format!("removed run {FIRST_RUN}")),
-        "{up3_err}"
-    );
-    fx3.holo()
+    fx4.holo()
         .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+    fx4.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
         .assert()
         .success();
 }
@@ -4548,6 +4572,82 @@ fn conflicting_canonical_config_ids_fail_closed_and_keep_both_promoted_siblings(
         .assert()
         .code(1);
     assert_local_siblings_and_app_preserved(&fx2);
+    assert_ambiguous_run_incomplete_and_not_uploaded(&fx2, &fresh_remote);
+}
+
+fn assert_ambiguous_run_incomplete_and_not_uploaded(fx: &Fixture, fresh_remote: &Fixture) {
+    let ls_local: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "ls", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let first_ls = ls_local["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == FIRST_RUN)
+        .unwrap();
+    assert_eq!(first_ls["state"], "incomplete");
+    let fresh_snaps: serde_json::Value = serde_json::from_str(
+        &fresh_remote.restic_raw(&fresh_remote.remote_repo("host"), &["snapshots", "--json"]),
+    )
+    .unwrap();
+    let fresh_arr = fresh_snaps.as_array().unwrap();
+    let has_tag = |tag: &str| {
+        fresh_arr
+            .iter()
+            .any(|s| s["tags"].as_array().unwrap().iter().any(|t| t == tag))
+    };
+    assert!(
+        has_tag(&format!("run:{SECOND_RUN}")),
+        "expected SECOND_RUN on fresh remote: {fresh_snaps}"
+    );
+    assert!(
+        !has_tag(&format!("run:{FIRST_RUN}")),
+        "ambiguous FIRST_RUN was uploaded to fresh remote: {fresh_snaps}"
+    );
+}
+
+#[test]
+fn cross_repo_conflict_outside_upload_window_preserves_both_copies() {
+    let fx1 = Fixture::new();
+    fx1.remote_create_at(FIRST_RUN).assert().success();
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    fx2.create_at(FIRST_RUN).assert().success();
+    fx2.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = alias\nremote = {}/remote\n",
+            fx1.path("").display()
+        ),
+    );
+
+    // Create SECOND_RUN with keep_local=1, keep_remote=1 so conflicting FIRST_RUN
+    // falls outside the upload window: BOTH copies of FIRST_RUN must still survive.
+    let out = fx2
+        .remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("conflicting promoted config snapshots"),
+        "{stderr}"
+    );
+    fx1.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+    fx2.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
 }
 
 fn copy_snapshot_between_repos(src: &Path, dst: &Path, pass_file: &Path, snap_id: &str) {

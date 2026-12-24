@@ -278,8 +278,12 @@ pub(crate) struct GroupedRun {
 
 impl GroupedRun {
     /// Effective run state in this repository. A promoted `kind:config` counts
-    /// as incomplete if fewer `kind:app` snapshots exist than `complete_apps`.
+    /// as incomplete if conflicting promoted configs exist or fewer `kind:app`
+    /// snapshots exist than `complete_apps`.
     pub(crate) fn state(&self) -> RunState {
+        if !self.extra_configs.is_empty() {
+            return RunState::Incomplete;
+        }
         let Some(tags) = &self.config_tags else {
             return RunState::Incomplete;
         };
