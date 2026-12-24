@@ -1670,6 +1670,43 @@ mod notifications {
         assert!(!body.contains("• alpha"), "{body}");
         assert!(fx.path("config/backup-stopped").is_file());
     }
+
+    #[test]
+    fn scheduled_backup_with_conflicting_remote_config_reports_upload_failed() {
+        let fx1 = Fixture::new();
+        fx1.remote_create_at(FIRST_RUN).assert().success();
+        let fx2 = Fixture::new();
+        fx2.app("alpha");
+        fx2.write(
+            "config/env.toml",
+            &format!(
+                "PUSHOVER_APP_TOKEN = \"{APP}\"\n\
+                 PUSHOVER_USER_KEY = \"{USER}\"\n\
+                 RESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"
+            ),
+        );
+        fx2.write(
+            "rclone.conf",
+            &format!(
+                "[copy]\ntype = alias\nremote = {}/remote\n",
+                fx1.path("").display()
+            ),
+        );
+        let server = Server::accepting();
+        let out = fx2
+            .remote_create_at(FIRST_RUN)
+            .arg("--scheduled")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let msgs = server.received(2);
+        assert_eq!(msgs[1].form["title"], "Backup failed on host");
+        let body = &msgs[1].form["message"];
+        assert!(body.contains("<b>Remote</b> upload failed"), "{body}");
+        assert!(!body.contains("<b>Remote</b> uploaded"), "{body}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4445,9 +4482,10 @@ fn conflicting_canonical_config_ids_fail_closed_and_keep_both_promoted_siblings(
     let fx1 = Fixture::new();
     fx1.remote_create_at(FIRST_RUN).assert().success();
     let fx2 = Fixture::new();
+    fx2.app("alpha");
     fx2.create_at(FIRST_RUN).assert().success();
 
-    // Point fx2 at fx1's remote (two distinct config-only runs sharing host + timestamp).
+    // Point fx2 (app-bearing) at fx1's config-only remote sharing host + timestamp.
     fx2.write(
         "rclone.conf",
         &format!(
@@ -4459,6 +4497,20 @@ fn conflicting_canonical_config_ids_fail_closed_and_keep_both_promoted_siblings(
     let up_err = String::from_utf8_lossy(&up.stderr);
     assert_eq!(up.status.code(), Some(1), "{up_err}");
     assert!(up_err.contains("conflicting with local"), "{up_err}");
+    // Conflict must be rejected BEFORE copying `alpha` to remote (zero orphan app).
+    let remote_after: serde_json::Value =
+        serde_json::from_str(&fx1.restic_raw(&fx1.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    assert!(
+        !remote_after.as_array().unwrap().iter().any(|s| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "app:alpha")
+        }),
+        "orphan alpha snapshot copied despite remote config conflict"
+    );
     fx1.remote()
         .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
         .assert()
@@ -4468,49 +4520,110 @@ fn conflicting_canonical_config_ids_fail_closed_and_keep_both_promoted_siblings(
         .assert()
         .success();
 
-    // Combine both distinct promoted configs into fx2's local repo, then create
-    // a newer run with keep_local=5: routine maintenance must keep both siblings.
-    let cfg1 = find_run_config_snapshot_id(&fx1, &fx1.local_repo(), FIRST_RUN);
-    let pass_file = fx2.path("copy-pass");
-    fs::write(&pass_file, format!("{RESTIC_PASS}\n")).unwrap();
-    let copy_out = Command::new(restic_bin())
-        .args([
-            "-r",
-            &fx2.local_repo().display().to_string(),
-            "--password-file",
-            &pass_file.display().to_string(),
-            "copy",
-            "--from-repo",
-            &fx1.local_repo().display().to_string(),
-            "--from-password-file",
-            &pass_file.display().to_string(),
-            &cfg1,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        copy_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&copy_out.stderr)
+    // Combine both distinct promoted configs into fx2's local repo, create SECOND_RUN,
+    // and run upload with keep_local=1, keep_remote=5: ambiguous FIRST_RUN must be
+    // rejected from upload and protected from expiry (both configs + alpha survive).
+    copy_snapshot_between_repos(
+        &fx1.local_repo(),
+        &fx2.local_repo(),
+        &fx2.path("copy-pass"),
+        &find_run_config_snapshot_id(&fx1, &fx1.local_repo(), FIRST_RUN),
     );
     fx2.create_at(SECOND_RUN)
         .env("HOLO_BACKUP_KEEP_LOCAL", "5")
         .assert()
-        .success();
+        .code(1);
+    let fresh_remote = Fixture::new();
+    fx2.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = alias\nremote = {}/remote\n",
+            fresh_remote.path("").display()
+        ),
+    );
+    fx2.remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "5")
+        .args(["backup", "upload"])
+        .assert()
+        .code(1);
+    assert_local_siblings_and_app_preserved(&fx2);
+}
+
+fn copy_snapshot_between_repos(src: &Path, dst: &Path, pass_file: &Path, snap_id: &str) {
+    fs::write(pass_file, format!("{RESTIC_PASS}\n")).unwrap();
+    let out = Command::new(restic_bin())
+        .args([
+            "-r",
+            &dst.display().to_string(),
+            "--password-file",
+            &pass_file.display().to_string(),
+            "copy",
+            "--from-repo",
+            &src.display().to_string(),
+            "--from-password-file",
+            &pass_file.display().to_string(),
+            snap_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_local_siblings_and_app_preserved(fx: &Fixture) {
     let snaps: serde_json::Value =
-        serde_json::from_str(&fx2.restic_raw(&fx2.local_repo(), &["snapshots", "--json"])).unwrap();
-    let promoted_first_configs = snaps
-        .as_array()
-        .unwrap()
+        serde_json::from_str(&fx.restic_raw(&fx.local_repo(), &["snapshots", "--json"])).unwrap();
+    let arr = snaps.as_array().unwrap();
+    let run_tag = format!("run:{FIRST_RUN}");
+    let promoted = arr
         .iter()
         .filter(|s| {
             let tags = s["tags"].as_array().unwrap();
-            tags.iter().any(|t| t == &format!("run:{FIRST_RUN}"))
+            tags.iter().any(|t| t == &run_tag)
                 && tags.iter().any(|t| t == "kind:config")
                 && !tags.iter().any(|t| t == "state:pending")
         })
         .count();
-    assert_eq!(promoted_first_configs, 2);
+    let has_app = arr.iter().any(|s| {
+        let tags = s["tags"].as_array().unwrap();
+        tags.iter().any(|t| t == &run_tag) && tags.iter().any(|t| t == "app:alpha")
+    });
+    assert_eq!(promoted, 2);
+    assert!(has_app, "app snapshot for ambiguous FIRST_RUN was deleted");
+}
+
+#[test]
+fn transient_local_dump_error_suppresses_remote_expiry_too() {
+    let fx = seed_two_mirrored_two_app_runs();
+    let first_local_cfg = find_run_config_snapshot_id(&fx, &fx.local_repo(), FIRST_RUN);
+    let wrapper = write_fail_once_dump_wrapper(&fx, &first_local_cfg, "fail-local-sync-once");
+
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(up.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("simulated transient dump failure"),
+        "{stderr}"
+    );
+    fx.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
 }
 
 #[test]
@@ -4555,13 +4668,23 @@ fn remote_tag_repair_runs_prune_before_clearing_prune_pending() {
     );
 
     let log = fx.path("restic-cmds.log");
+    let state_file = fx.path("config/backup-state.toml");
     let wrapper = fx.path("bin/restic");
     common::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             printf 'CMD %s\\n' \"$*\" >> \"{}\"\n\
+             case \" $* \" in\n\
+               *\" prune \"*)\n\
+                 printf 'PRUNE_STATE ' >> \"{}\"\n\
+                 grep -E '^remote_prune_pending' \"{}\" >> \"{}\" || echo missing >> \"{}\" ;;\n\
+             esac\n\
              exec \"{}\" \"$@\"\n",
+            log.display(),
+            log.display(),
+            state_file.display(),
+            log.display(),
             log.display(),
             restic_bin().display()
         ),
@@ -4573,15 +4696,40 @@ fn remote_tag_repair_runs_prune_before_clearing_prune_pending() {
         .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
     fs::remove_file(&wrapper).unwrap();
 
-    let trace = fs::read_to_string(&log).unwrap();
+    let lines: Vec<String> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let remote_repo_arg = "rclone:copy:servers/host/repo";
+    let forget_idx = lines
+        .iter()
+        .position(|l| {
+            l.starts_with("CMD ") && l.contains(remote_repo_arg) && l.contains(" forget ")
+        })
+        .expect("missing remote repair forget");
+    let copy_idx = lines
+        .iter()
+        .position(|l| l.starts_with("CMD ") && l.contains(remote_repo_arg) && l.contains(" copy "))
+        .expect("missing remote repair copy");
+    let prune_idx = lines
+        .iter()
+        .position(|l| l.starts_with("CMD ") && l.contains(remote_repo_arg) && l.contains(" prune "))
+        .expect("missing remote repair prune");
     assert!(
-        trace.contains(" forget "),
-        "expected repair forget: {trace}"
+        forget_idx < copy_idx && copy_idx < prune_idx,
+        "wrong repair order ({forget_idx}, {copy_idx}, {prune_idx}): {lines:?}"
     );
-    assert!(trace.contains(" copy "), "expected repair copy: {trace}");
     assert!(
-        trace.contains(" prune "),
-        "expected prune after repair forget: {trace}"
+        lines
+            .iter()
+            .any(|l| l == "PRUNE_STATE remote_prune_pending = true"),
+        "remote_prune_pending was not true during prune: {lines:?}"
+    );
+    let final_state = fs::read_to_string(&state_file).unwrap();
+    assert!(
+        final_state.contains("remote_prune_pending = false"),
+        "remote_prune_pending was not cleared after prune: {final_state}"
     );
 }
 

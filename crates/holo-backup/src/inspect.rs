@@ -179,6 +179,9 @@ pub(crate) fn verify_group_manifest(
     group: &GroupedRun,
     interrupt: Option<&Interrupt>,
 ) -> Result<Option<Manifest>> {
+    if !group.extra_configs.is_empty() {
+        return Ok(None);
+    }
     let Some(cfg_snap) = group.config.as_ref() else {
         return Ok(None);
     };

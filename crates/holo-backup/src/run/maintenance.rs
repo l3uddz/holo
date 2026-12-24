@@ -248,7 +248,7 @@ pub(crate) fn sync_local_to_remote(
     host: &str,
     local_target: &RepoTarget,
     interrupt: &Interrupt,
-    summary: Option<&mut Summary>,
+    mut summary: Option<&mut Summary>,
 ) -> Result<SyncOutcome> {
     let policy = RemotePolicy::from_config(config)?;
     let tz = retention::load_timezone(config.get(Key::Timezone))?;
@@ -324,18 +324,23 @@ pub(crate) fn sync_local_to_remote(
         &sync_plan,
         interrupt,
     )?;
+    record_sync_summary(
+        summary.as_deref_mut(),
+        &confirmed_remote.runs,
+        &copy_outcome.uploaded_times,
+        &sync_plan.uploads,
+    );
     let remote_expiry = finalize_remote_expiry(
         restic,
         config,
         host,
         &remote_arg,
         &remote_groups,
-        &sync_plan.uploads,
         policy,
         &tz,
         was_remote_pending,
         &copy_outcome,
-        confirmed_remote.had_verification_error,
+        confirmed_remote.had_verification_error || verified_local.had_verification_error,
         interrupt,
         summary,
     )?;
@@ -363,7 +368,7 @@ impl SyncOutcome {
                 || remote_expiry.failed
                 || verified_local.had_verification_error
                 || remote_expiry.verification_error,
-            uploaded_any: copy_outcome.uploaded_any,
+            uploaded_any: !copy_outcome.uploaded_times.is_empty(),
             protected_local: Some(protected_local),
             unconfirmed_remote: remote_expiry.unconfirmed,
             damaged_local,
@@ -376,7 +381,7 @@ impl SyncOutcome {
 
 struct CopyBatchOutcome {
     failed: bool,
-    uploaded_any: bool,
+    uploaded_times: Vec<String>,
     forgot_remote: bool,
     protected_local: BTreeSet<String>,
 }
@@ -395,14 +400,13 @@ fn finalize_remote_expiry(
     host: &str,
     remote_arg: &str,
     remote_groups: &[GroupedRun],
-    planned_uploads: &[String],
     policy: RemotePolicy,
     tz: &jiff::tz::TimeZone,
     was_remote_pending: bool,
     copy_outcome: &CopyBatchOutcome,
-    prior_remote_verify_error: bool,
+    prior_verify_error: bool,
     interrupt: &Interrupt,
-    mut summary: Option<&mut Summary>,
+    summary: Option<&mut Summary>,
 ) -> Result<RemoteExpiryOutcome> {
     let verified_remote = verify_repo_runs(
         restic,
@@ -412,21 +416,15 @@ fn finalize_remote_expiry(
         host,
         Some(interrupt),
     )?;
-    record_sync_summary(
-        summary.as_deref_mut(),
-        &verified_remote.runs,
-        host,
-        planned_uploads,
-    );
     let protect_local: Vec<String> = verified_remote
         .runs
         .iter()
         .filter(|run| run.host == host && !run.health.is_finished())
         .map(|run| run.time.clone())
         .collect();
-    let verification_error = verified_remote.had_verification_error || prior_remote_verify_error;
+    let verification_error = verified_remote.had_verification_error || prior_verify_error;
     if verification_error {
-        warn!("skipping remote expiry because one or more remote runs could not be verified");
+        warn!("skipping remote expiry because one or more runs could not be verified");
         return Ok(RemoteExpiryOutcome {
             failed: true,
             verification_error: true,
@@ -526,7 +524,7 @@ fn copy_pending_runs(
     interrupt: &Interrupt,
 ) -> Result<CopyBatchOutcome> {
     let mut failed = false;
-    let mut uploaded_any = false;
+    let mut uploaded_times = Vec::new();
     let mut forgot_remote = false;
     let mut protected_local = sync_plan.protected_local.clone();
     for run_time in &sync_plan.uploads {
@@ -547,7 +545,7 @@ fn copy_pending_runs(
             Ok((updated_groups, did_forget)) => {
                 *remote_groups = updated_groups;
                 protected_local.remove(run_time);
-                uploaded_any = true;
+                uploaded_times.push(run_time.clone());
                 forgot_remote |= did_forget;
                 done!("uploaded {run_time}");
             }
@@ -568,7 +566,7 @@ fn copy_pending_runs(
     }
     Ok(CopyBatchOutcome {
         failed,
-        uploaded_any,
+        uploaded_times,
         forgot_remote,
         protected_local,
     })
@@ -576,18 +574,41 @@ fn copy_pending_runs(
 
 fn record_sync_summary(
     summary: Option<&mut Summary>,
-    remote_runs: &[RepoRun],
-    host: &str,
-    uploads: &[String],
+    confirmed_before: &[RepoRun],
+    uploaded_now: &[String],
+    planned_uploads: &[String],
 ) {
     if let Some(summary) = summary {
-        let uploaded_times: BTreeSet<String> = remote_runs
+        let mut uploaded_times: BTreeSet<String> = confirmed_before
             .iter()
-            .filter(|run| run.host == host && run.health.is_finished())
             .map(|run| run.time.clone())
             .collect();
-        summary.record_remote_sync(&uploaded_times, uploads);
+        uploaded_times.extend(uploaded_now.iter().cloned());
+        summary.record_remote_sync(&uploaded_times, planned_uploads);
     }
+}
+
+fn ensure_remote_config_compatible(
+    run_time: &str,
+    local_cfg: &crate::restic::Snapshot,
+    remote_run: Option<&GroupedRun>,
+) -> Result<()> {
+    let Some(rem) = remote_run else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        rem.extra_configs.is_empty(),
+        "remote run {run_time} has conflicting promoted config snapshots"
+    );
+    if let Some(rem_cfg) = rem.config.as_ref() {
+        anyhow::ensure!(
+            rem_cfg.canonical_id() == local_cfg.canonical_id(),
+            "remote run {run_time} already has a distinct config snapshot ({}) conflicting with local ({})",
+            rem_cfg.canonical_id(),
+            local_cfg.canonical_id()
+        );
+    }
+    Ok(())
 }
 
 /// Copies missing manifest-authorized `kind:app` snapshots first (never
@@ -603,12 +624,18 @@ fn copy_one_run(
     remote_run: Option<&GroupedRun>,
     interrupt: &Interrupt,
 ) -> Result<(Vec<GroupedRun>, bool)> {
+    anyhow::ensure!(
+        local_run.extra_configs.is_empty(),
+        "local run {} has conflicting promoted config snapshots",
+        local_run.time
+    );
     let cfg = local_run.config.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "local run {} has no promoted config snapshot",
             local_run.time
         )
     })?;
+    ensure_remote_config_compatible(&local_run.time, cfg, remote_run)?;
     let authorized_apps = authorized_app_snapshots(
         restic,
         config,
@@ -648,29 +675,16 @@ fn copy_one_run(
     });
     let mut forgot_remote = false;
     if !cfg_already {
-        if let Some(rem) = verified_remote {
-            anyhow::ensure!(
-                rem.extra_configs.is_empty(),
-                "remote run {} has conflicting promoted config snapshots",
-                local_run.time
-            );
-            if let Some(rem_cfg) = rem.config.as_ref() {
-                anyhow::ensure!(
-                    rem_cfg.canonical_id() == cfg.canonical_id(),
-                    "remote run {} already has a distinct config snapshot ({}) conflicting with local ({})",
-                    local_run.time,
-                    rem_cfg.canonical_id(),
-                    cfg.canonical_id()
-                );
-                restic.forget(
-                    config,
-                    remote_arg,
-                    std::slice::from_ref(&rem_cfg.id),
-                    None,
-                    interrupt,
-                )?;
-                forgot_remote = true;
-            }
+        ensure_remote_config_compatible(&local_run.time, cfg, verified_remote)?;
+        if let Some(rem_cfg) = verified_remote.and_then(|rem| rem.config.as_ref()) {
+            restic.forget(
+                config,
+                remote_arg,
+                std::slice::from_ref(&rem_cfg.id),
+                None,
+                interrupt,
+            )?;
+            forgot_remote = true;
         }
         restic.copy(
             config,
@@ -771,6 +785,17 @@ fn inspect_with_local_config(
     remote: Option<&GroupedRun>,
     interrupt: Option<&Interrupt>,
 ) -> Result<RunUploadCheck> {
+    if !local_run.extra_configs.is_empty() {
+        return Ok(RunUploadCheck {
+            place: if remote.is_some() {
+                UploadPlace::RemoteIncomplete
+            } else {
+                UploadPlace::LocalOnly
+            },
+            local_complete: false,
+            had_error: true,
+        });
+    }
     let Some(tags) = local_run.config_tags.as_ref() else {
         return Ok(RunUploadCheck {
             place: if remote.is_some() {
@@ -910,6 +935,7 @@ fn read_manifest_from_repo(
 enum ManifestAppsCheck {
     Complete,
     MissingApp(String),
+    SummaryTagMismatch,
     MalformedOrCountMismatch,
 }
 
@@ -919,7 +945,7 @@ fn check_manifest_apps(
     tags: &repo::ConfigSummaryTags,
 ) -> ManifestAppsCheck {
     if *tags != crate::config_snapshot::expected_summary_tags(manifest) {
-        return ManifestAppsCheck::MalformedOrCountMismatch;
+        return ManifestAppsCheck::SummaryTagMismatch;
     }
     let mut matched = 0usize;
     for archive in manifest
@@ -989,6 +1015,16 @@ pub(crate) fn verify_repo_runs(
             runs.push(run);
             continue;
         };
+        if !group.extra_configs.is_empty() {
+            warn!(
+                "run {} has multiple conflicting promoted config snapshots; skipping expiry until resolved with `holo backup rm`",
+                group.time
+            );
+            run.health = RunHealth::Unverified;
+            had_verification_error = true;
+            runs.push(run);
+            continue;
+        }
         let Some(tags) = group.config_tags.as_ref() else {
             run.health = RunHealth::Incomplete;
             mismatches.push((
@@ -1004,6 +1040,13 @@ pub(crate) fn verify_repo_runs(
                 ManifestAppsCheck::MissingApp(app) => {
                     run.health = RunHealth::Incomplete;
                     mismatches.push((group.time.clone(), format!("missing manifest app `{app}`")));
+                }
+                ManifestAppsCheck::SummaryTagMismatch => {
+                    run.health = RunHealth::Incomplete;
+                    mismatches.push((
+                        group.time.clone(),
+                        "config summary tags do not match manifest".to_owned(),
+                    ));
                 }
                 ManifestAppsCheck::MalformedOrCountMismatch => {
                     run.health = RunHealth::Incomplete;
