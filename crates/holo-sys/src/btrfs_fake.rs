@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{IFlags, fstat};
-use rustix::io::Errno;
+use rustix::fs::{IFlags, fstat, ftruncate};
+use rustix::io::{Errno, pread, pwrite};
 
-use crate::btrfs::FS_NOCOMP_FL;
+use crate::btrfs::{FS_NOCOMP_FL, same_mount_fd};
 use crate::fs::{AtomicWrite, replace};
 
 /// Environment variable pointing to the debug-only simulated btrfs state file.
@@ -34,6 +34,7 @@ struct State {
     subvol: BTreeSet<(u64, u64)>,
     fail_set: BTreeMap<(u64, u64), i32>,
     fail_nocow: BTreeMap<(u64, u64), i32>,
+    fail_reflink: BTreeMap<(u64, u64), i32>,
 }
 
 #[cfg(test)]
@@ -100,6 +101,7 @@ fn parse_line(line: &str, state: &mut State) {
         "subvol" => insert_inode(&mut state.subvol, rest),
         "fail_set" => parse_fail_set(&mut state.fail_set, rest),
         "fail_nocow" => parse_fail_set(&mut state.fail_nocow, rest),
+        "fail_reflink" => parse_fail_set(&mut state.fail_reflink, rest),
         _ => {}
     }
 }
@@ -130,6 +132,13 @@ fn parse_errno(code: &str) -> Option<i32> {
         "EACCES" => Some(Errno::ACCESS.raw_os_error()),
         "EINVAL" => Some(Errno::INVAL.raw_os_error()),
         "EROFS" => Some(Errno::ROFS.raw_os_error()),
+        "ENOSPC" => Some(Errno::NOSPC.raw_os_error()),
+        "EDQUOT" => Some(Errno::DQUOT.raw_os_error()),
+        "EIO" => Some(Errno::IO.raw_os_error()),
+        "EUCLEAN" => Some(117),
+        "EXDEV" => Some(Errno::XDEV.raw_os_error()),
+        "ENXIO" => Some(Errno::NXIO.raw_os_error()),
+        "EWOULDBLOCK" | "EAGAIN" => Some(Errno::AGAIN.raw_os_error()),
         "ENOTSUP" | "EOPNOTSUPP" => Some(Errno::NOTSUP.raw_os_error()),
         other => other.parse().ok(),
     }
@@ -155,6 +164,9 @@ fn write_state(path: &Path, state: &State) -> io::Result<()> {
     for ((dev, ino), errno) in &state.fail_nocow {
         let _ = writeln!(out, "fail_nocow {dev}:{ino} {errno}");
     }
+    for ((dev, ino), errno) in &state.fail_reflink {
+        let _ = writeln!(out, "fail_reflink {dev}:{ino} {errno}");
+    }
     replace(path, out.as_bytes(), AtomicWrite::ephemeral()).map_err(io::Error::other)
 }
 
@@ -169,12 +181,7 @@ fn fd_inode(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
     Ok((stat.st_dev, stat.st_ino))
 }
 
-pub(super) fn is_btrfs(path: &Path) -> Option<io::Result<bool>> {
-    let file = state_path()?;
-    let state = match read_state(&file) {
-        Ok(state) => state,
-        Err(err) => return Some(Err(err)),
-    };
+fn path_is_btrfs(state: &State, path: &Path) -> bool {
     let check = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let non_depth = deepest_match(&state.non_btrfs, &check);
     let root_depth = if state.roots.is_empty() {
@@ -182,11 +189,83 @@ pub(super) fn is_btrfs(path: &Path) -> Option<io::Result<bool>> {
     } else {
         deepest_match(&state.roots, &check)
     };
-    Some(Ok(match (root_depth, non_depth) {
+    match (root_depth, non_depth) {
         (Some(root), Some(non)) => root > non,
         (Some(_), None) => true,
         (None, _) => false,
-    }))
+    }
+}
+
+pub(super) fn is_btrfs(path: &Path) -> Option<io::Result<bool>> {
+    let file = state_path()?;
+    let state = match read_state(&file) {
+        Ok(state) => state,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(path_is_btrfs(&state, path)))
+}
+
+fn fd_is_btrfs(state: &State, fd: BorrowedFd<'_>) -> bool {
+    let link = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    fs::read_link(link).is_ok_and(|path| path_is_btrfs(state, &path))
+}
+
+/// Simulates btrfs `FICLONE` in debug tests on non-btrfs filesystems by
+/// verifying simulated btrfs roots and copying bytes via `pread`/`pwrite`
+/// without advancing either descriptor's file offset.
+pub(super) fn reflink_file(src: BorrowedFd<'_>, dst: BorrowedFd<'_>) -> Option<io::Result<()>> {
+    let file = state_path()?;
+    Some(reflink_file_inner(&file, src, dst))
+}
+
+fn reflink_file_inner(file: &Path, src: BorrowedFd<'_>, dst: BorrowedFd<'_>) -> io::Result<()> {
+    let state = read_state(file)?;
+    if !fd_is_btrfs(&state, src) || !fd_is_btrfs(&state, dst) {
+        return Err(io::Error::from(Errno::NOTSUP));
+    }
+    if !same_mount_fd(src, dst)? {
+        return Err(io::Error::from(Errno::XDEV));
+    }
+    let src_ino = fd_inode(src)?;
+    let dst_ino = fd_inode(dst)?;
+    if let Some(&errno) = state
+        .fail_reflink
+        .get(&src_ino)
+        .or_else(|| state.fail_reflink.get(&dst_ino))
+    {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    copy_fd_contents(src, dst)
+}
+
+fn copy_fd_contents(src: BorrowedFd<'_>, dst: BorrowedFd<'_>) -> io::Result<()> {
+    let stat = fstat(src).map_err(io::Error::from)?;
+    let len = u64::try_from(stat.st_size).unwrap_or(0);
+    ftruncate(dst, 0).map_err(io::Error::from)?;
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut offset = 0_u64;
+    while offset < len {
+        let n = pread(src, &mut buf, offset).map_err(io::Error::from)?;
+        if n == 0 {
+            break;
+        }
+        write_all_at(dst, &buf[..n], offset)?;
+        offset = offset.saturating_add(n as u64);
+    }
+    ftruncate(dst, offset).map_err(io::Error::from)?;
+    Ok(())
+}
+
+fn write_all_at(dst: BorrowedFd<'_>, mut data: &[u8], mut offset: u64) -> io::Result<()> {
+    while !data.is_empty() {
+        let written = pwrite(dst, data, offset).map_err(io::Error::from)?;
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        data = &data[written..];
+        offset = offset.saturating_add(written as u64);
+    }
+    Ok(())
 }
 
 fn deepest_match(prefixes: &[PathBuf], path: &Path) -> Option<usize> {
@@ -347,5 +426,14 @@ pub(super) fn mark_test_flag(state_file: &Path, kind: &str, path: &Path) {
         }
         other => panic!("unknown flag {other}"),
     }
+    write_state(state_file, &state).unwrap();
+}
+
+#[cfg(test)]
+pub(super) fn mark_reflink_error(state_file: &Path, path: &Path, errno_name: &str) {
+    let meta = fs::File::open(path).unwrap().metadata().unwrap();
+    let mut state = read_state(state_file).unwrap();
+    let errno = parse_errno(errno_name).unwrap();
+    state.fail_reflink.insert((meta.dev(), meta.ino()), errno);
     write_state(state_file, &state).unwrap();
 }

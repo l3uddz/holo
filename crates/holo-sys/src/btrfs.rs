@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, Result};
 use rustix::fs::{
     self as sys, AtFlags, CWD, FileType, FsWord, IFlags, Mode, OFlags, RawDir, StatxFlags, fstat,
-    fstatfs, ioctl_getflags, ioctl_setflags,
+    fstatfs, ioctl_ficlone, ioctl_getflags, ioctl_setflags,
 };
 use rustix::io::Errno;
 
@@ -183,6 +183,23 @@ pub fn set_nocow(fd: BorrowedFd<'_>) -> io::Result<bool> {
         return Err(err);
     }
     Ok(true)
+}
+
+/// Reflink-clones the full contents of `src` into `dst` using Linux `FICLONE`.
+///
+/// Both descriptors must refer to regular files on the same reflink-capable
+/// filesystem mount (`src` opened for reading, `dst` opened for writing).
+///
+/// # Errors
+///
+/// Fails when the `FICLONE` ioctl fails (for example `EOPNOTSUPP`, `EXDEV`,
+/// `EINVAL`, or `ENOSPC`).
+pub fn reflink_file(src: BorrowedFd<'_>, dst: BorrowedFd<'_>) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(result) = fake::reflink_file(src, dst) {
+        return result;
+    }
+    ioctl_ficlone(dst, src).map_err(io::Error::from)
 }
 
 /// Records `+C` inheritance from `parent` onto `child` when the debug-only
@@ -1110,5 +1127,50 @@ mod tests {
             .unwrap_err();
             assert_eq!(scan_err.kind(), io::ErrorKind::Interrupted);
         });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn reflink_file_simulates_clone_rejects_nonbtrfs_and_injects_errnos() {
+        use std::io::Seek as _;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let non_btrfs = root.join("ext4");
+        fs::create_dir(&non_btrfs).unwrap();
+        let state = root.join("state");
+        fs::write(
+            &state,
+            format!("root {}\nnonbtrfs {}\n", root.display(), non_btrfs.display()),
+        )
+        .unwrap();
+
+        let src_path = root.join("src.bin");
+        let dst_path = root.join("dst.bin");
+        fs::write(&src_path, b"reflink-payload-data").unwrap();
+        let non_btrfs_dst = non_btrfs.join("dst.bin");
+
+        fake::with_state(&state, || {
+            let mut src = fs::File::open(&src_path).unwrap();
+            let mut dst = fs::File::create(&dst_path).unwrap();
+            reflink_file(src.as_fd(), dst.as_fd()).unwrap();
+            assert_eq!(src.stream_position().unwrap(), 0);
+            assert_eq!(dst.stream_position().unwrap(), 0);
+            assert_eq!(fs::read(&dst_path).unwrap(), b"reflink-payload-data");
+
+            let ext4_dst = fs::File::create(&non_btrfs_dst).unwrap();
+            let err = reflink_file(src.as_fd(), ext4_dst.as_fd()).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(Errno::NOTSUP.raw_os_error()));
+        });
+
+        for (code, expected) in [("ENOSPC", Errno::NOSPC), ("EIO", Errno::IO)] {
+            fake::mark_reflink_error(&state, &src_path, code);
+            fake::with_state(&state, || {
+                let src = fs::File::open(&src_path).unwrap();
+                let dst = fs::File::create(&dst_path).unwrap();
+                let err = reflink_file(src.as_fd(), dst.as_fd()).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(expected.raw_os_error()));
+            });
+        }
     }
 }
