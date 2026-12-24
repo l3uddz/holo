@@ -1,17 +1,40 @@
 # Backup and restore
 
-This page helps you back up a host and check that a backup is intact.
-It also helps you restore a backup on the same host or on a new host. For
-other terms, see [Words holo uses](README.md#words-holo-uses).
+This page helps you back up a host into an encrypted, deduplicated Restic
+repository, check repository integrity, reclaim expired space, and restore on
+the same host or on a new host. For other terms, see
+[Words holo uses](README.md#words-holo-uses).
 
-A backup run is one folder that `holo backup create` writes. It holds the
-configuration, the stacks, and the app data of the apps that it covers. An
-app is one service with its data in `<data_dir>/<name>`.
+A backup run is a set of Restic snapshots written under one UTC timestamp by
+`holo backup create`. It holds one `kind:config` snapshot (configuration,
+stacks, and `manifest.toml`) and one `kind:app` snapshot for each app it
+covers. An app is one service with its data in `<data_dir>/<name>`.
 
-Run these commands with the [static release binary][install]
-and a local Docker daemon (background service). holo reads and writes app
-files in a helper container. That container runs the same binary as root,
-so that it can read and write files that belong to other users.
+## Requirements
+
+- Install the [static release binary][install] of holo and run a local Docker
+  daemon (background service). holo reads and writes app files in a
+  `--network none` helper container that mounts holo and `restic`.
+- Install a **static** Linux build of `restic` 0.18.0 or newer on `PATH`, for
+  example with [mise](host-setup.md#install-the-tools-with-mise):
+
+  ```sh
+  mise use -g restic
+  restic version
+  ```
+
+  holo resolves `mise` shims automatically and refuses dynamic `restic` builds
+  before stopping any container.
+- Store an encryption password with `holo env`:
+
+  ```sh
+  holo env set RESTIC_PASSWORD
+  ```
+
+  Keep an offline copy of `RESTIC_PASSWORD` in a password manager or printed
+  backup. Every local and remote repository is encrypted with it; without the
+  password, nobody can read or restore your backups.
+- Install `rclone` on `PATH` if you use `backup_remote`.
 
 [install]: getting-started.md#install-holo
 
@@ -23,93 +46,85 @@ holo backup create
 holo backup create media/plex --exclude '/cache/'
 holo backup ls
 holo backup show latest
-holo backup verify latest
+holo backup verify
+holo backup prune --dry-run
 holo backup rm 20261201T030000Z
 holo restore latest media/plex --dry-run
 holo restore latest media/plex
 ```
 
 The example address assumes a registered stack named `media` with a service
-named `plex`. You can use the service name alone when it identifies the
-app.
+named `plex`. You can use the service name alone when it identifies the app.
 
 - Use a real folder at `<data_dir>/<name>` for each app.
-- Keep each app data folder separate from all registered stack folders.
-  Backup and restore refuse a folder that matches, is inside, or contains a stack folder.
-- Without an address, a backup covers the apps in every registered stack.
-  It includes disabled services when they have a data folder.
-- Use a service folder name of up to 228 bytes, with no colon and no
-  control characters. The byte limit leaves room for the suffix of a
-  restore folder. Docker uses a colon to separate the parts of a bind
-  mount (a host folder that a container can see).
+- Keep each app data folder separate from all registered stack folders. Backup
+  and restore refuse a folder that matches, is inside, or contains a stack
+  folder.
+- Without an address, a backup covers the apps in every registered stack. It
+  includes disabled services when they have a data folder.
+- Use a service folder name of up to 228 bytes, with no colon and no control
+  characters. The byte limit leaves room for the suffix of a restore folder.
+  Docker uses a colon to separate the parts of a bind mount (a host folder
+  that a container can see).
 - If a name breaks this rule, a backup without addresses warns and skips its
-  app data. It still saves the service files with the stack. If you name
-  that app in a backup or restore, holo reports the error.
-- holo warns about named volumes, and about bind sources under `data_dir`
-  that lie outside the app folders. They are not in the backup.
-- holo notes the folders in `data_dir` that belong to no registered
-  service, and a service that has no data folder. They are not in the
-  backup.
-- `--dry-run` shows the backup plan without writing a backup run.
+  app data. It still saves the service files with the stack. If you name that
+  app in a backup or restore, holo reports the error.
+- holo warns about named volumes, and about bind sources under `data_dir` that
+  lie outside the app folders. They are not in the backup.
+- holo notes the folders in `data_dir` that belong to no registered service,
+  and a service that has no data folder. They are not in the backup.
+- `--dry-run` shows the backup plan without initializing a repository, writing
+  snapshots, or stopping containers.
 - holo reads the backup labels of each stack without changing the stack's
   generated Compose files.
 
-At the default log level, holo shows progress during a long step. The
-line shows the bytes handled, the speed, and the total and time left
-when holo can work them out. On a terminal, holo updates one line for the
-oldest step still running and shows its name when steps overlap.
-The name drops as soon as only one step is running. holo shows the time
-left once its speed covers at least three seconds and at least one whole
-second remains.
+At the default log level, holo shows progress during each app backup and
+restore from Restic's JSON status stream. On a terminal, holo updates one line
+showing bytes processed, scanned total when known, speed, and estimated time
+left.
 
-While holo archives an app, it counts the compressed bytes it writes.
-The size of that app's archive in the newest healthy run for this host gives
-an estimate. When `backup_dir` holds no healthy local run for this host,
-holo reads the cached estimate from `backup-last-run.toml` if present.
-A `~` marks this estimate, as in `12.4 GiB of ~38.2 GiB`. Once the bytes
-written pass the estimate, holo shows the bytes written and the speed.
-
-While holo extracts an app during a restore, it counts the bytes it reads
-from the archive. The total comes from the manifest, which lists the
-archives in the run.
-
-holo reports each finished app archive as `✓ archived <app> (<size>)`.
-A backup ends with `✓ backup run <time>`. If an app failed, holo warns
-`app <name> failed`, backs up the other apps, ends with
+holo reports each finished app as
+`✓ backed up <app> (added <packed>, <total> total)`, the config snapshot as
+`✓ backed up the config and stacks`, and the finished run as
+`✓ backup run <time>`. If an app failed, holo warns `app <name> failed`,
+continues with the other apps, ends with
 `backup run <time> finished with failures`, and exits with 1.
 
-## Backup runs
+## Repositories and runs
 
-The default folder for runs is `$HOME/holo-backups`. Set `backup_dir` to use
-another folder. Keep it outside `data_dir`, the registered stacks and the
-folder of the configuration file.
+holo stores backups in Restic v2 repositories using client-side encryption
+(`RESTIC_PASSWORD`), zstd `auto` compression, 64 MiB pack files, and
+chunk-level deduplication. Each app backup passes the newest matching snapshot
+of that app as `--parent` so unchanged files are not re-read or re-uploaded.
 
-```text
-<backup_dir>/<YYYYMMDDTHHMMSSZ>/
-  manifest.toml
-  holo.tar.zst
-  apps/
-    plex.tar.zst
-```
+- **Local repository:** `<backup_dir>/repo` (mode `0700`) when
+  `backup_keep_local` is at least `1`. The default `backup_dir` is
+  `$HOME/holo-backups`. Keep `backup_dir` outside `data_dir`, registered
+  stacks, and the configuration folder. Earlier tar run folders in
+  `backup_dir` are left untouched.
+- **Remote repository:** `<backup_remote>/<host>/repo` via `rclone`.
+- **Cache and temporary packs:** stored under `$XDG_CACHE_HOME/holo/restic`
+  (or `RESTIC_CACHE_DIR`) and `$XDG_CACHE_HOME/holo/restic-tmp`, outside
+  `backup_dir` and outside RAM-backed `/tmp`.
+- **State file:** `<config_dir>/backup-state.toml` (mode `0600`) stores
+  non-secret last-run metadata and deferred `prune_pending` flags.
 
-- The name of a run is its start time in UTC.
-- `manifest.toml` lists the files, modes, hashes and failures.
-- `holo.tar.zst` holds the configuration, any key settings from `env.toml`,
-  and every registered stack. It includes the local Compose overrides, and
-  leaves out the generated `.compose.auto*.yml` files and their former names
-  in the stack root.
-  holo reports stack files that it cannot read in the manifest. A name
-  that is not UTF-8 shows `�` there in place of each invalid byte.
-- Each run holds a full copy of the apps that it covers.
+Inside each repository, a backup run consists of:
 
-Run folders use mode 0700, and their files use mode 0600. Keep copies
-private, because they contain secrets.
+- One `kind:app` snapshot per completed app (storing `/apps/<app>`).
+- One `kind:config` snapshot holding `manifest.toml`, `config/config.toml`,
+  `config/env.toml` (when present), and every registered stack (including
+  `compose.local.yml`, excluding `.compose.auto*.yml` and their former names).
+  holo tags `kind:config` as `state:pending` during write and promotes it only
+  after exit 0 so an interrupted write never appears as a published run.
 
-`holo backup ls` shows the runs, newest first, in aligned columns. Each
-line starts with the run name, which is the time the run started in UTC,
-and how long ago that was. Then come the state, the number of apps, the size
-and the modes. The last line shows how many runs there are and the space
-they use:
+Inside the backup helper container, holo immediately drops from root to your
+host user ID and group ID while keeping only `CAP_DAC_READ_SEARCH`, so it can
+read root-owned app files while writing all local repository and cache files
+owned by your host user.
+
+`holo backup ls` reads snapshot summary tags with `--no-lock` (never blocking
+on or creating locks) and lists runs newest first in aligned columns:
 
 ```text
 20261202T030000Z (5h ago)  complete  3 apps  1.7 GiB  snapshot
@@ -117,79 +132,85 @@ they use:
 total  2 runs  3.3 GiB
 ```
 
-If holo cannot read a run, it warns and leaves that run out of the list and
-the total.
+- When `backup_keep_local` is `0`, `holo backup ls` queries the remote
+  repository automatically.
+- `latest` selects the newest published run (which may contain failed apps).
+- An `incomplete` run has app snapshots without a promoted `kind:config`
+  snapshot.
 
-An interrupted run has a `.partial` suffix. `latest` selects the newest finished run, which can contain failed
-apps.
+`holo backup show [run] [--remote] [--host <host>] [--json]` dumps
+`manifest.toml` from the run's `kind:config` snapshot using `--no-lock` and
+prints its metadata, apps (added packed bytes, total bytes, file count, mode,
+snapshot ID), exclusion rules, skipped stack files, and errors. Stored secret
+values from both the active `env.toml` and the snapshot's `env.toml` are
+masked. It defaults to `latest` and refuses incomplete runs.
 
-`holo backup show` prints the manifest details of a finished run: its time,
-state, host, holo version, paths, stacks, total size, every archive's
-status, mode, size and file count, plus any errors, warnings, exclusion
-rules, and skipped files. It defaults to `latest`, takes no backup lock,
-and refuses `.partial` runs.
+`holo backup verify [--remote] [--host <host>] [--read-data | --read-data-subset <spec>]`
+takes the backup lock and runs `restic check` on the active repository:
 
-`holo backup verify` compares the hash of each archive with the manifest,
-and reads every archive to its end.
+```sh
+holo backup verify
+holo backup verify --remote --read-data-subset 5%
+holo backup verify --host old-host
+holo backup verify --read-data
+```
 
-`holo backup rm <run>` removes one local run folder (`YYYYMMDDTHHMMSSZ` or
-`YYYYMMDDTHHMMSSZ.partial`) from `backup_dir` while holding the backup
-lock. It refuses `latest`, paths outside `backup_dir`, and symbolic links,
-and leaves any remote copy on `backup_remote` untouched.
+- Passing `--host` implies `--remote`.
+- Without `--read-data` or `--read-data-subset`, Restic verifies repository
+  structure, indexes, and trees without downloading pack data.
+- `--read-data-subset 5%` (or `1/10`) samples pack files; `--read-data` reads
+  and verifies every pack file.
+
+`holo backup prune [--remote] [--max-unused <spec>] [--dry-run]` takes the
+backup lock and runs `restic prune` to reclaim unreferenced pack data (default
+`--max-unused 5%`):
+
+```sh
+holo backup prune --dry-run
+holo backup prune --remote --max-unused 0
+```
+
+holo also runs `restic prune --max-unused 5%` automatically during maintenance
+when retention forgets runs, when an app fails or a mutable-source rewrite
+occurs, or on the next locked backup or upload after an interrupted run. If a
+healthy run finishes with no expired runs and no deferred prune pending, holo
+skips pruning.
+
+`holo backup rm <run> [--remote]` takes the backup lock, refuses `latest`,
+unpublishes `<run>` by forgetting its `kind:config` snapshot first, forgets
+the remaining `kind:app` snapshots for that run and host, and runs
+`restic prune --max-unused 5%`. Without `--remote` under
+`backup_keep_local >= 1`, it leaves the remote repository untouched.
 
 ## Keep the newest runs
 
-After it writes a run, holo keeps the newest healthy run by default. A
-healthy run has every archive marked complete in its manifest. A run of
-one app counts the same as a full run.
+holo applies retention at the whole-run level, never deleting a single app
+snapshot out of a retained run. A healthy run has every app marked complete.
 
-holo removes the old run only after the new run is complete. With the
-default `backup_keep_local` of `1`, `backup_dir` needs room for two runs
-while a backup runs. If you copy runs to a remote, you can set
-`backup_keep_local` to `0` so `backup_dir` needs room for only one run at a
-time.
+### Local retention
 
-Before holo writes a run or stops any containers, it checks the free space
-in `backup_dir`. It uses this host's newest healthy run in `backup_dir` to
-estimate the space for `holo.tar.zst` and any selected app archives in that
-run. If `backup_dir` has no healthy local run for this host, holo falls back
-to `backup-last-run.toml` next to `config.toml` without calling `rclone`.
-If holo has no earlier archive to estimate from, it uses zero for the check
-below. A dry run shows the estimate next to the free space when holo has
-one.
-If the estimate exceeds the free space, the dry run warns that the real
-run will fail. The warning includes both sizes, and the preview ends there,
-before it lists container stops or the runs it would remove.
+`backup_keep_local` (default `1`, range `0` to `1000`) uses keep-last only:
+holo keeps the newest `backup_keep_local` healthy local runs and protects any
+finished local run that still belongs in the remote retention window until it
+is confirmed on the remote.
 
-To leave free space for apps, set a minimum before you run a backup.
+Before writing a local backup (`backup_keep_local >= 1`), holo checks free
+space in `backup_dir` against the newest healthy run's packed added size (or
+`backup-state.toml` when no local run exists). Set `backup_min_free` to leave
+a minimum free margin:
 
 ```sh
 holo config set backup_min_free 100G
 ```
 
-holo subtracts the estimated run size from the free space. If the space left
-would be less than the minimum, holo skips the backup. If it would equal the
-minimum, the backup runs. The estimate comes from an earlier run, so a new
-run can use more than the estimate. A dry run shows the space left after the
-run when the minimum is above zero and there is an estimate that fits.
-If the backup would skip, the dry run warns and lists no stops, uploads or
-removals.
-Use `0` or unset `backup_min_free` to turn off the minimum.
+If free space minus the estimate would fall below `backup_min_free`, holo
+skips the backup and exits with 1 before stopping containers. Use `0` or unset
+`backup_min_free` to turn off the minimum.
 
-To keep more healthy runs on this host, set `backup_keep_local`:
+### Direct-to-remote mode (`backup_keep_local = 0`)
 
-```sh
-holo config set backup_keep_local 5
-```
-
-holo keeps all runs and `.partial` folders newer than the oldest healthy
-run it keeps. It removes older run folders and reports each removal. If
-there are fewer healthy runs than the count you set, holo keeps all of them.
-If a removal fails, holo warns and exits with 1 after trying the other
-removals.
-
-If you use `backup_remote` and want `backup_dir` to hold only one run while
-a backup stages, set `backup_keep_local` to `0`:
+If you want backups to use zero local storage in `backup_dir`, set
+`backup_keep_local` to `0`:
 
 ```sh
 holo config set backup_remote holo_backup:
@@ -197,196 +218,173 @@ holo config set backup_keep_local 0
 ```
 
 - `holo backup create` (including `--dry-run`) requires `backup_remote` when
-  `backup_keep_local` is `0`. If `backup_remote` is unset, holo stops before
-  it stops containers, writes a run, or removes any run.
-- holo writes the local run first, uploads it, and verifies the remote copy
-  (the contents of every archive and the remote `manifest.toml`). Only after verification succeeds does holo remove the local run
-  (and any older uploaded local runs or older `.partial` folders).
-- If the upload or post-upload check fails (such as a Google Drive daily
-  upload limit), holo keeps the local run in `backup_dir` and warns you to
-  run `holo backup upload` when the remote works. `holo backup upload`
-  removes the local copy once upload and verification succeed.
-- If an archive fails its check during the upload, holo keeps every un-uploaded local
-  run, including older healthy runs, and deletes only runs already confirmed
-  on the remote.
-- While `backup_keep_local` is `0`, holo saves non-secret size and app/stack
-  metadata from the newest healthy run in `backup-last-run.toml` next to
-  `config.toml` (mode 0600). When `backup_dir` is empty, holo uses that file
-  for free-space checks, `backup_min_free`, `--dry-run` estimates, archive
-  progress totals, and the missing-app-data check. A healthy local run in
-  `backup_dir` always takes precedence over the cache. Remove
-  `backup-last-run.toml` to clear a stale cache (for example, if you wipe
-  all app data on purpose or switch back to `backup_keep_local` of `1` or
-  more).
+  `backup_keep_local` is `0`.
+- holo streams app data directly from the `--network none` helper container
+  over a private Unix socket to `rclone serve restic --stdio` on the host,
+  writing directly to `<backup_remote>/<host>/repo`.
+- holo never creates `<backup_dir>/repo` and skips `backup_min_free`.
+- In stop-per-app mode, containers remain stopped while their app streams to
+  the remote. Use btrfs snapshot mode to keep containers running during
+  uploads.
 
-Use `holo backup create --dry-run` to see which folders a healthy new run
-can remove. If `backup_remote` is set, the preview lists the local folders
-that holo can remove after it lists the remote and completes the uploads.
-When `backup_keep_local` is `0`, a healthy preview also reports that the new
-run will be removed locally after the remote listing and verified upload
-succeed. The preview uses only the local runs to make this list and runs no
-rclone command.
+### Remote retention (keep-last and GFS)
 
-If you no longer need a run whose manifest names another host,
-remove its folder by hand. holo keeps it and reports its host.
+On the remote repository, holo keeps the union of all configured healthy-run
+windows:
+
+- `backup_keep_remote` (default `14`, range `0` to `1000`): newest healthy
+  runs.
+- `backup_keep_daily` (unset by default, range `0` to `1000`): newest healthy
+  run per calendar day.
+- `backup_keep_weekly` (unset by default, range `0` to `1000`): newest healthy
+  run per ISO week (Monday through Sunday).
+- `backup_keep_monthly` (unset by default, range `0` to `1000`): newest
+  healthy run per calendar month.
+
+Example GFS schedule keeping 7 daily, 4 weekly, and 6 monthly remote runs:
+
+```sh
+holo config set backup_keep_remote 0
+holo config set backup_keep_daily 7
+holo config set backup_keep_weekly 4
+holo config set backup_keep_monthly 6
+```
+
+- Day, week, and month buckets use the `timezone` preference (or UTC when
+  `timezone` is unset). If a configured `timezone` cannot be loaded, holo
+  fails before expiring any run.
+- At least one of the four remote retention keys must be `1` or greater; if
+  all four evaluate to `0`, `holo config set` warns and backup/upload refuses
+  to run so retention can never delete every run.
+- Failed and incomplete runs for this host are capped at the newest `2` per
+  repository and never displace healthy recovery points.
+- Snapshots belonging to other hosts in the same repository are never expired
+  by this host.
 
 ## Copy runs to another place
 
-A remote is a storage location that rclone can reach, such as Google
-Drive. Install rclone and run `rclone config` as the user who runs holo.
-Follow the Google Drive setup and name the remote `holo_backup`. See
-[Google Drive configuration](https://rclone.org/drive/#configuration).
+A remote is any storage backend that `rclone` supports, such as Cloudflare R2,
+Google Drive, S3, Backblaze B2, SFTP, SMB, or a mounted local folder (via an
+rclone `alias` remote). See [rclone storage systems](https://rclone.org/overview/).
+
+Because Restic encrypts all repository data client-side with
+`RESTIC_PASSWORD`, you do not need an `rclone crypt` remote.
+
+### Google Drive
+
+Install `rclone` and run `rclone config` as the user who runs holo. Follow the
+[Google Drive configuration](https://rclone.org/drive/#configuration) and name
+the remote `holo_backup`.
 
 ```sh
 holo config set backup_remote holo_backup:
 holo backup create
 ```
 
-Any rclone remote works, such as S3 or another object store, SFTP, an SMB
-network share, or a folder that is mounted on the host. For a mounted
-folder, create an rclone `alias` remote that points at it. See
-[rclone storage systems](https://rclone.org/overview/).
+Google Drive limits uploads to about 750 GB per day. holo sets
+`RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` so uploads stop immediately on that
+limit instead of retrying for hours. Set
+`RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in the environment to override it.
 
-Google Drive lets each account upload about 750 GB a day. When a Drive
-remote reaches that limit, holo stops the upload at once and keeps the
-run on this host. The next backup, or `holo backup upload`, uploads it
-later. holo sets `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` for this, and
-other remote types ignore it. To let rclone keep retrying instead, set
-`RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in the environment of holo.
-When holo runs rclone, it clears `RCLONE_*` variables that filter, skip,
-redirect, or reroute files or logs (such as `RCLONE_EXCLUDE`,
-`RCLONE_MAX_SIZE`, `RCLONE_LOG_FILE`, `RCLONE_SYSLOG`,
-`RCLONE_IGNORE_ERRORS`, `RCLONE_BACKUP_DIR`, `RCLONE_SUFFIX*`,
-`RCLONE_IMMUTABLE`, `RCLONE_MAX_DELETE*`, and `RCLONE_NO_CHECK_DEST`), and
-keeps backend settings such as `RCLONE_CONFIG`.
+holo also sets `RCLONE_DRIVE_CHUNK_SIZE=128M` when no Drive remote in
+`rclone config file` configures `chunk_size` and `RCLONE_DRIVE_CHUNK_SIZE` is
+unset. On a host with little memory, add a smaller power of two (such as
+`chunk_size = 32M`) under your Drive remote in `rclone config file`.
 
-rclone sends each file to Google Drive one chunk at a time and waits for a
-reply after each chunk. Its default chunk of 8 MiB makes large archives
-slow, so holo uploads with chunks of 128 MiB. rclone keeps one chunk in
-memory for each file it uploads, and uploads up to four files at once by
-default, so an upload can use 512 MiB. On a host with little memory, set a
-smaller power of two. Open the file that `rclone config file` names, and add
-`chunk_size` to the Drive remote:
+### Cloudflare R2 (or S3-compatible object storage)
+
+Cloudflare R2 is S3-compatible with zero egress fees and supports fast
+concurrent reads and writes for Restic repositories. Run `rclone config` or
+configure an R2 remote in `rclone config file` (see
+[rclone Cloudflare R2](https://rclone.org/s3/#cloudflare-r2)):
 
 ```ini
-[holo_backup]
-type = drive
-chunk_size = 32M
+[r2]
+type = s3
+provider = Cloudflare
+access_key_id = YOUR_ACCESS_KEY_ID
+secret_access_key = YOUR_SECRET_ACCESS_KEY
+endpoint = https://00000000000000000000000000000000.r2.cloudflarestorage.com
+acl = private
+no_check_bucket = true
 ```
 
-Keep the other lines of the remote. If you use a `crypt` remote, change the
-Drive remote under it. When any Drive remote in that file has a
-`chunk_size`, or `RCLONE_DRIVE_CHUNK_SIZE` is set in the environment of
-holo, holo does not set its own.
+Then point holo at the bucket (and optional prefix):
 
-holo copies runs into the host's folder on the remote. If you want to use
-a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
-If several hosts share a remote, set a different `hostname` on each host.
+```sh
+holo config set backup_remote r2:example-backups
+holo backup create
+```
 
-If you want to encrypt the copies, set `backup_remote` to an rclone
-`crypt` remote. rclone encrypts files before it sends them. See
-[rclone crypt](https://rclone.org/crypt/).
+### How holo syncs and lists remote runs
 
-After each upload, holo compares the remote copy with the local run. If the
-remote has an MD5 for each file, as Google Drive does, holo compares it with
-the MD5 of the local archive. holo computes that during the upload, so it
-does not read the archives again. On a remote with other hashes, it uses
-`rclone check`, which reads the local archives again. On a `crypt` remote it
-uses `rclone cryptcheck`, which needs a remote with hashes under the `crypt`
-remote. If rclone can compare only sizes, holo
-warns once. This also happens on a remote that lists a hash but has none
-for some files, such as a Swift object above its 5 GiB chunk size.
+When holo runs `rclone`, it clears `RCLONE_*` variables that filter, skip, or
+redirect files or logs (`RCLONE_EXCLUDE`, `RCLONE_MAX_SIZE`,
+`RCLONE_LOG_FILE`, `RCLONE_SYSLOG`, `RCLONE_IGNORE_ERRORS`,
+`RCLONE_BACKUP_DIR`, `RCLONE_SUFFIX*`, `RCLONE_IMMUTABLE`,
+`RCLONE_MAX_DELETE*`, `RCLONE_NO_CHECK_DEST`), while preserving backend
+settings such as `RCLONE_CONFIG`.
 
-holo keeps the newest 14 healthy runs and all newer runs on the remote by
-default. Use `holo config set backup_keep_remote <count>` to change the
-count. When an upload fails, holo keeps the local runs that still belong
-on the remote and tries again after the next backup. If an upload or
-removal fails, the command exits with 1 after it tries the other runs.
-
-During each upload, holo checks every archive of the run against the
-SHA-256 in its manifest. If an archive changed since the backup, holo stops
-the upload and removes what it copied. The run does not count as uploaded,
-so it never replaces an older good run on the remote. If an earlier upload
-of the run stopped part way, holo checks the archives before it copies
-more, so a damaged archive never replaces a good one on the remote.
-
-To retry uploads without writing a new run, use `holo backup upload`.
-It also removes old runs under the same rules as `holo backup create`.
+- With `backup_keep_local >= 1`, holo writes to `<backup_dir>/repo` first,
+  initializes `<backup_remote>/<host>/repo` copying chunker parameters so
+  deduplication works across copies, and copies missing finished runs with
+  `restic copy` (confirming upload via canonical snapshot IDs).
+- To retry copying local runs or run remote maintenance without creating a new
+  backup, run `holo backup upload`. When `backup_keep_local` is `0`,
+  `holo backup upload` applies remote retention and any deferred prune.
+- If several hosts share one `backup_remote`, set a distinct `hostname`
+  preference on each host. Each host gets `<backup_remote>/<host>/repo`.
 
 ```sh
 holo backup upload
 holo backup ls --remote
 holo backup ls --remote --host old-host
-```
-
-The remote list shows each run's name, age and size, and marks it
-`uploaded` or `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
-to list runs in another host's folder on the same remote.
-
-To see the local runs and the remote runs in one list, use `--all`:
-
-```sh
 holo backup ls --all
 ```
+
+`holo backup ls --all` joins local and remote runs for this host:
 
 ```text
 20261202T030000Z (5h ago)  local         complete  3 apps  1.7 GiB  snapshot
 20261201T030000Z (1d ago)  local+remote  complete  3 apps  1.6 GiB  snapshot
-20261130T030000Z (2d ago)  remote        uploaded  -       1.6 GiB  -
+20261130T030000Z (2d ago)  remote        complete  3 apps  1.6 GiB  snapshot
 total  3 runs  4.9 GiB
 ```
 
-Each run gets one line. The word after the age says where the run is:
-`local`, `remote`, or `local+remote` for a run in both places. A run with a
-local copy shows the fields of `holo backup ls`. If the remote copy of such a
-run has no manifest, the place is `local+remote(incomplete)`. When
-`backup_dir` holds both `<run>` and `<run>.partial` with the same time,
-holo lists both as separate lines. The remote half
-lists only this host's folder, so you can't combine `--all` with `--remote`
-or `--host`. The local half lists every run in `backup_dir`, as
-`holo backup ls` does, including a run that you downloaded from another
-host.
+If the remote copy of a local run has no promoted `kind:config` snapshot yet,
+the place shows `local+remote(incomplete)`.
 
-During a long upload or download, rclone reports byte counts once a second.
-holo uses them to show progress.
+## Restore from a remote or another host
 
-If rclone fails, holo reports the first error message. That message usually
-names the cause. At the default log level, if rclone logs more errors, holo
-suggests `-v`. With `-v`, holo shows the diagnostic messages as they arrive.
-
-## Restore a run from the remote
-
-Choose an uploaded run from the remote list. To copy the newest uploaded
-run, use `latest`. If `backup_keep_local` is `0` and `backup_dir` is empty,
-run `holo backup download latest` before `holo restore latest`. If the run
-belongs to another host, pass `--host`.
-holo reads the run's manifest first. With `latest`, holo skips a run whose
-manifest it cannot read, warns, and takes the next older one.
+Remote runs restore directly from `<backup_remote>/<host>/repo` with no
+separate download step.
 
 ```sh
 holo backup ls --remote --host old-host
-holo backup download 20261201T030000Z --host old-host
-holo restore 20261201T030000Z --dry-run
-holo restore 20261201T030000Z
+holo restore 20261201T030000Z --remote --host old-host --dry-run
+holo restore 20261201T030000Z --remote --host old-host
 ```
 
-holo downloads the run to `backup_dir`, checks that the downloaded manifest
-belongs to the requested host, and checks each archive that the
-manifest marks complete. The checks show paths inside the run, such as
-`apps/plex.tar.zst`. If you interrupt holo during the checks, it stops
-promptly, leaves `<run>.partial` unpublished, and exits with 130. holo reports the download when the checks pass.
-If the download fails, holo leaves a `.partial` folder. Remove that folder
-before you download the same run again.
+To restore one app directly from the remote repository:
 
-If you download an old run of this host outside the local limit, restore
-it before the next `holo backup create`. Retention removes that run. holo
-keeps runs whose manifests name another host.
+```sh
+holo restore latest media/plex --remote --dry-run
+holo restore latest media/plex --remote
+```
+
+To restore from an explicit local repository directory (such as a mounted USB
+drive), pass `--repo` (and optional `--host` when the repository contains
+multiple hosts):
+
+```sh
+holo restore latest --repo /mnt/usb/repo --dry-run
+holo restore latest --repo /mnt/usb/repo --host old-host
+```
 
 ## Back up on a schedule
 
 Use a systemd user session to run backups daily or weekly. A systemd user
-timer starts a command at a set time. Use one of these commands to set
-the timer.
+timer starts a command at a set time:
 
 ```sh
 holo backup schedule daily
@@ -395,35 +393,29 @@ holo backup schedule show
 holo backup schedule off
 ```
 
-The default time is 03:00. For a weekly schedule, the default day is
-`sun`. If the `timezone` preference is set, the timer uses that time zone.
-Otherwise, it uses the host's local time. If you set a schedule again,
-it replaces the previous schedule.
+The default time is `03:00`. For a weekly schedule, the default day is `sun`.
+If `timezone` is set, the timer uses that time zone; otherwise it uses the
+host's local time. Setting a schedule again replaces the previous schedule.
 
-The timer starts a backup of all apps. The run uses the usual
-upload and retention rules. If another command holds the backup lock,
-the run fails. The timer tries again at the next scheduled time.
+The timer runs a backup of all apps using the usual upload, retention, and
+prune rules. If another command holds the backup lock, the run fails and tries
+again at the next scheduled time.
 
-holo tries to enable lingering so the timer runs after you log out. If
-that fails, follow the command in the warning. Use `holo backup schedule show`
-to see the next run time, the result of the last run, and the notification
-preference. To read a scheduled run's log, use
-`journalctl --user -u holo-backup`. The journal
-shows one progress line for each long step every 30 seconds and includes
-the name of each step when steps overlap.
+holo tries to enable lingering so the timer runs after you log out. Use
+`holo backup schedule show` to see the next run time, the result of the last
+run, and the notification preference. Read logs with
+`journalctl --user -u holo-backup`.
 
 If you move the holo binary, set the schedule again from the new location.
-The timer's service stores the path to the binary.
-
-The service gets only `PATH` and `HOLO_CONFIG` from the shell where you set
-the schedule. If rclone or Docker needs another variable, such as
-`RCLONE_CONFIG` or `DOCKER_HOST`, keep it in that tool's own configuration
-file instead. A scheduled run does not see variables of your shell.
+The service inherits only `PATH` and `HOLO_CONFIG` from the shell where you
+set the schedule; keep `RESTIC_PASSWORD` in `holo env` (not only in your
+shell) and keep `rclone` settings in `rclone`'s own config file.
 
 ### Get backup notifications
 
-Pushover sends messages to your devices. On the host that runs backups,
-enter your Pushover application token and user key when holo asks for them.
+Pushover sends messages to your devices. Store your Pushover application token
+and user key with `holo env`, turn on notifications, and install or refresh
+the schedule:
 
 ```sh
 holo env set PUSHOVER_APP_TOKEN
@@ -432,46 +424,33 @@ holo config set backup_notify pushover
 holo backup schedule daily
 ```
 
-If you use a weekly schedule, run `holo backup schedule weekly` with your
-usual day and time. When holo installs the timer, it sends a test message
-and says `sent a Pushover test notification`.
-Use `holo backup schedule show` to see `notify: pushover`.
+When holo installs the timer, it sends a test message and reports
+`sent a Pushover test notification`. Manual backups send no messages.
 
-Like other `holo env` variables, the credentials sit in `env.toml`, go into
-the configuration archive, and reach stacks and plugins. Manual backups
-send no messages.
-
-The start message names the host, the run time, and the apps. The end
-message gives one fact per line, each with a bold label:
+The start message names the host, the run time, and the apps. The finish
+message gives one fact per line with packed added bytes and total logical
+bytes per app:
 
 ```text
 Run 2026-12-03 06:00 UTC, took 21s
-Apps 2, 77.0 MiB
-• app1 77.0 MiB
-• app2 3.0 KiB
+Apps 2, added 4.2 MiB, 77.0 MiB total
+• app1 (added 4.2 MiB, 77.0 MiB total)
+• app2 (added 0 B, 3.0 KiB total)
 Remote uploaded
 Cleanup removed 1 local run
 Free in backup_dir 59.2 GiB
 ```
 
-The title shows the result, such as `Backup finished on <host>`. The apps
-come largest first. If the message would grow past Pushover's limit of
-1,024 characters, it shows the largest apps that fit and then `• … <N>
-more apps`, and keeps every labelled line. A `Failed` line lists any app
-failures. `(restart)` after an app means that holo could not start its
-containers again: they stay stopped until you fix the Docker error and run
-a backup or restore, as in [If something goes
-wrong](#if-something-goes-wrong). The `Remote` line also counts older runs
-still waiting for upload. The `Cleanup` line appears only when holo
-removed runs. When `backup_keep_local` is `0` and holo removes the local
-copy of the new run after upload, the `Cleanup` line says
-`removed local copy after upload` (or
-`removed local copy and <N> older local run(s)` when older local runs were
-also removed). An interrupted run reports whether holo saved it. If
-`backup_min_free` skips a scheduled run, Pushover shows `skipped` and
-lists the free space and the minimum. When holo has an estimate, it also
-lists the estimated run size and the space left after the run. `holo
-backup schedule show` reports the run as `failed`.
+- The apps are ordered largest total size first. If a message would exceed
+  Pushover's 1,024-character limit, holo keeps every labelled line and ends
+  the list with `• … <N> more apps`.
+- A `Failed` line lists any app failures; `(restart)` means holo could not
+  start that app's containers again.
+- When `backup_keep_local` is `0`, the `Remote` line shows `direct` and holo
+  omits `Free in backup_dir`.
+- When `backup_min_free` skips a scheduled run, Pushover reports `skipped`
+  with the free space and minimum, and `holo backup schedule show` reports
+  `failed`.
 
 To turn off notifications, run `holo config unset backup_notify`.
 
@@ -481,92 +460,74 @@ holo backs up each app in one of three modes:
 
 - Snapshot: holo makes one read-only btrfs snapshot of `data_dir`, and reads
   the apps from it. The containers keep running.
-- Stop per app: holo stops the containers of one app, reads its folder, and
+- Stop per app: holo stops the containers of one app, backs up its folder, and
   starts them again.
 - Live: holo reads the folders while the containers run.
 
 ### Snapshot mode
 
 A snapshot records a filesystem at one moment. A btrfs snapshot captures the
-disk state as if power cut out at that moment. A database can use its
-journal to recover when it starts from that state.
+disk state as if power cut out at that moment, so databases recover cleanly
+from their journals.
 
 On a new server, [Set up a host](host-setup.md#make-opt-a-btrfs-filesystem)
-makes `/opt` a btrfs filesystem with the right mount options, and you can
-skip these steps. To use snapshots on a host that you already have, do
-these steps:
+sets up `/opt` as a btrfs filesystem with the right mount options. To use
+snapshots on an existing host:
 
 1. Install `btrfs-progs` on the host.
-2. Make `data_dir` a btrfs subvolume (a folder that btrfs can snapshot on
-   its own) that your user owns. For example, if `/srv/storage` is a btrfs
-   mount and `/srv/storage/apps` is a new path:
+2. Make `data_dir` a btrfs subvolume owned by your user:
 
    ```sh
    sudo btrfs subvolume create /srv/storage/apps
    sudo chown "$(id -u):$(id -g)" /srv/storage/apps
    ```
 
-3. If you already have app data, stop those apps. Then move their data into
-   the subvolume.
-4. Set the path in holo:
+3. Stop any running apps and move their data into the subvolume.
+4. Set `data_dir`:
 
    ```sh
    holo config set data_dir /srv/storage/apps
    ```
 
-5. Edit the entry for the btrfs filesystem in `/etc/fstab`. Add
-   `user_subvol_rm_allowed` to its options, and keep your other mount
-   options. This example uses a filesystem labeled `example-data`:
+5. Add `user_subvol_rm_allowed` to the `/etc/fstab` entry for that btrfs
+   filesystem:
 
    ```fstab
    LABEL=example-data /srv/storage btrfs defaults,user_subvol_rm_allowed 0 0
    ```
 
-6. Reboot to apply the mount options.
-7. Run `holo backup create --dry-run` to see whether holo can use a
-   snapshot.
+6. Reboot and run `holo backup create --dry-run` to confirm snapshot mode.
 
-See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-options.html).
+See [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-options.html).
 
-When the host supports snapshots, holo makes one read-only snapshot, and
-uses it for the apps that it contains. For folders marked `nodatacow` (`+C`)
-via `holo.btrfs.nocow`, blocks written while the temporary snapshot exists do
-a one-time copy-on-write; once holo deletes the snapshot, unshared extents
-return to in-place `nodatacow` writes. Apps on separate mounts or
-subvolumes and apps that contain a mount use stop-per-app mode. holo saves
-each mount point inside an app as an empty folder. To back up an app with a subvolume
-deeper inside its folder, exclude the subvolume with a [backup rule](#backup-rules).
-holo saves the excluded folder empty. If the snapshot shows an empty
-subvolume folder that you have not excluded, holo fails that app. The
-error names the folder, such as `/srv/storage/apps/plex/cache is a nested subvolume`, and
-says to exclude it with a backup rule or `--exclude`. If holo cannot use a snapshot, it reports the reason and stops
-containers for each app.
+For folders marked `nodatacow` (`+C`) via `holo.btrfs.nocow`, blocks written
+while the temporary snapshot exists do a one-time copy-on-write; once holo
+deletes the snapshot, unshared extents return to in-place `nodatacow` writes.
+Apps on separate mounts or containing a mount use stop-per-app mode. Each
+directory mount point inside an app stays as an empty folder, while a nested
+file bind mount is excluded. To back up an app with a nested btrfs subvolume,
+exclude that subvolume with a [backup rule](#backup-rules); an unexcluded
+nested subvolume inside a snapshot fails that app.
 
-Before backup and restore, holo removes stale snapshots in `data_dir`. It
-stops if that cleanup fails. A dry run reports stale snapshots and leaves
-them in place.
+Before backup and restore, holo removes stale snapshots in `data_dir` and
+stops if cleanup fails. A dry run reports stale snapshots and leaves them in
+place.
 
 ### Stop-per-app mode
 
-holo stops the containers that have a writable bind mount into the app
-folder.
+holo stops containers with a writable bind mount into the app folder.
+Containers sharing another container's network namespace stop first and start
+after their provider. If a container that must stop runs with `--rm` or is
+paused, holo fails that app before stopping any container.
 
-Some containers share the network of another container, the provider.
-holo stops those containers first. It starts them again after the provider.
-If a container that holo must stop runs with `--rm` or is paused, holo
-fails the app before it stops any of its containers. Docker resumes a
-paused container to stop it, and holo could not pause it again.
-
-If a container has a writable bind of all of `data_dir` or a parent
-folder, holo warns once and keeps it running for apps where it has no
-writable bind inside the app folder. A read-only broad bind gives no
-warning. If the container has a writable bind into the app folder, holo
-follows the usual stop rules for that app.
+If a container has a writable bind of all of `data_dir` or a parent folder,
+holo warns once and keeps it running for apps where it has no writable bind
+inside the app folder.
 
 ### Live mode
 
-Use `--live` to read the app folders while the containers run. A live backup
-can contain files from different moments.
+Use `--live` to read app folders while containers run. A live backup can
+contain files from different moments.
 
 ## Backup rules
 
@@ -577,8 +538,8 @@ skip = false
 exclude = ["/cache/", "*.tmp", "logs/**/debug.log"]
 ```
 
-You can also set these labels on a Compose service that binds an app folder
-with a supported name:
+You can also set labels on a Compose service that binds an app folder with a
+supported name:
 
 ```yaml
 labels:
@@ -589,231 +550,167 @@ labels:
   holo.backup.stop: "false"
 ```
 
-Write `$$` for a literal `$` in a label, as in every Compose value. holo
-reads the label as the container gets it, so `/$$RECYCLE.BIN/` excludes
-`/$RECYCLE.BIN/`.
+Write `$$` for a literal `$` in a Compose label. holo reads the label as the
+container gets it, so `/$$RECYCLE.BIN/` excludes `/$RECYCLE.BIN/`.
 
-holo reads labels from every Compose profile and retries with only the
-active profiles if Compose cannot read them all.
+holo reads labels from every Compose profile and retries with only the active
+profiles if Compose cannot read them all.
 
-- If a service binds the folders of more than one app, its labels
-  `holo.backup.skip` and `holo.backup.exclude` count for the app of the same
-  stack that has the name of the service. If there is none, holo warns and
-  ignores both labels. Use `backup.toml` for that app.
-- The file and the labels can set `skip` to true. An app address on the
-  command line overrides that choice.
-- Use `holo.backup.stop: "false"` to keep a container running during a
-  backup. A restore stops containers that bind the app data, even when they
-  have that label.
-- Disabled services use their `backup.toml`, not the Compose labels.
+- If a service binds more than one app folder, `holo.backup.skip` and
+  `holo.backup.exclude` apply to the app of the same stack with the service's
+  name (otherwise holo warns and ignores both labels; use `backup.toml`).
+- An app address on the command line overrides `skip = true`.
+- `holo.backup.stop: "false"` keeps a container running during backup. A
+  restore always stops containers that bind the app data.
+- Disabled services use their `backup.toml`, not Compose labels.
 
 Use `--exclude` more than once to add patterns for one run. Patterns use
-`.gitignore` syntax, relative to the app folder:
+`.gitignore` syntax relative to the app folder:
 
 - A name without a slash matches at any depth.
-- A leading slash starts at the app folder.
-- A trailing slash matches a folder.
-- `**` matches across folders.
-- `!` keeps a path that an earlier pattern excludes.
+- A leading slash anchors at the app folder.
+- A trailing slash matches only directories.
+- `**` matches across directories.
+- `!` keeps a path that an earlier pattern excludes (cannot re-include files
+  inside an excluded directory, which stays empty).
+- Escape a trailing literal space with a backslash (`\ `).
 
-An excluded folder stays in the archive as an empty folder. So `!` cannot
-keep a file inside it.
+holo evaluates `.gitignore` rules itself before running Restic so excluded
+directories (even from slashless rules) stay empty, device nodes and FIFOs are
+skipped with a warning (allowing restores without `CAP_MKNOD`), and sockets
+are skipped silently. In `live` and `stopped` modes, if a running writer
+creates an excluded entry after the pre-walk, holo rewrites the snapshot to
+remove it. If Restic reports exit code 3, holo treats vanished files strictly
+below the app root as warnings and fails the app (forgetting the partial
+snapshot) on any other read error so a broken backup never displaces your last
+healthy recovery point.
 
-holo masks stored `holo env` values in the preview and debug log. The
-manifest keeps the full patterns. If holo cannot parse a pattern, the
-error names the source and the pattern number so you can find it.
+holo masks stored `holo env` values in previews, logs, and `holo backup show`
+output, and never passes exclusion patterns or passwords on `docker` or
+`restic` command lines.
 
 ## Restore on a new host
 
-1. Copy a finished run to the new host.
-2. Install holo and Docker.
-3. Restore the run. If the run folder is outside the `backup_dir` of the new
-   host, give its path:
+1. Install Docker, holo, static `restic` 0.18.0 or newer, and (for remote
+   restores) `rclone` with the backup remote configured.
+2. Provide `RESTIC_PASSWORD` in `holo env` or the environment:
 
    ```sh
-   holo restore /srv/backups/20261130T010000Z --dry-run
-   holo restore /srv/backups/20261130T010000Z
+   holo env set RESTIC_PASSWORD
+   ```
+
+3. Preview and restore from the remote or from a mounted repository folder:
+
+   ```sh
+   holo config set backup_remote r2:example-backups
+   holo restore latest --remote --host old-host --dry-run
+   holo restore latest --remote --host old-host
    holo config
    ```
 
-4. Review the restored host preferences. holo notes this too. When they
-   match the new host, run `holo docker up` to deploy the stacks. holo
-   starts no stack by itself after it restores the configuration.
+   For an explicit local repository path instead of a remote:
 
-With no app addresses, restore writes the configuration and stacks first,
-then restores the app data.
+   ```sh
+   holo restore latest --repo /mnt/usb/repo --dry-run
+   holo restore latest --repo /mnt/usb/repo
+   ```
 
-- Use `--config` for the configuration and stacks alone, or `--apps` for the
-  app data alone. An address also restores only app data, so
-  `holo restore latest media/plex` and `holo restore latest media/plex --apps`
-  do the same.
-- When the original stack was under the default `stacks_dir`, holo can map
-  it to the new home folder.
-- A full restore uses `data_dir` from the restored configuration. If you
-  need another path on the new host, set `HOLO_DATA_DIR` for the command.
-- If the containers use other IDs than your user, set the target `uid` and
-  `gid` before you restore. Restore maps the recorded IDs to the target IDs,
-  and keeps root and other owners.
-- Extended attributes store extra information about a file. Backup warns
-  and skips an attribute if its name contains `=` or a line feed. Restore skips
-  those with names that start with `security.`, except `security.capability`.
-  The target host can apply its own SELinux labels.
-- When restoring an app onto btrfs, holo reads `holo.btrfs.nocow` from the
-  active (or freshly restored) configuration and marks declared directories
-  `+C` as they are unpacked (skipping `btrfs.*` extended attributes under
-  marked paths), so restored database files keep `nodatacow` without creating
-  absent folders or altering archived links.
+4. Review the restored host preferences. When they match the new host, run
+   `holo docker up` to deploy the stacks. holo does not start stacks
+   automatically after restoring configuration.
+
+With no app addresses, restore writes configuration and stacks first, then
+restores app data.
+
+- Use `--config` for configuration and stacks alone, or `--apps` for app data
+  alone. Naming an app address restores only app data.
+- When the original stack was under the default `stacks_dir`, holo maps it to
+  the new home folder.
+- A full restore uses `data_dir` from the restored configuration. Set
+  `HOLO_DATA_DIR` to override it on the new host.
+- Set target `uid` and `gid` before restoring if containers use different IDs
+  on the new host. Restore remaps recorded IDs to target IDs while keeping
+  root and other owners unchanged, and preserves `security.capability`,
+  setuid/setgid bits, POSIX ACLs, app-root permissions, and timestamps.
+- Restore skips `security.*` extended attributes except `security.capability`
+  so the target host applies its own SELinux labels.
+- When restoring an app onto btrfs with `holo.btrfs.nocow` directories, holo
+  verifies those paths against the snapshot, pre-creates and marks them `+C`
+  before extraction, and passes `--exclude-xattr btrfs.*` for that app so
+  restored database files inherit `nodatacow` without `EINVAL` (non-nocow
+  `btrfs.*` attributes on that app are not restored).
 
 ## Replace files that exist
 
 If a configuration file or stack folder differs, restore stops during its
-checks. To keep the existing copy under a `.replaced-<time>` name and
-install the archived copy, pass `--overwrite-config`.
+checks. Pass `--overwrite-config` to move existing copies aside under a
+`.replaced-<time>` name and install the backup copy.
 
-An app restore keeps the previous app folder as `.<name>.replaced-<time>`,
-and notes `old data is in <path>`. To delete it after the containers
-restart, pass `--discard-old`.
+An app restore keeps the previous app folder as `.<name>.replaced-<time>` and
+notes `old data is in <path>`. Pass `--discard-old` to remove it after the
+containers restart.
 
-A restore stops the containers of the app, and starts them again after it.
-If no container of an app ran, holo starts nothing. Then it says which
-stacks to start, as in ``run `holo docker up media` to start plex``.
+A restore stops the app's containers and restarts them afterward. If no
+container of an app was running, holo starts nothing and tells you which stack
+to start with `holo docker up <stack>`.
 
-Each restore lists the folders that earlier restores left in `data_dir`:
+Each restore lists leftover folders in `data_dir`:
 
-- `.<name>.replaced-<time>` holds the old data of an earlier restore.
-  Remove it when you no longer need it.
-- `.<name>.nocow-old-<time>` holds old copy-on-write data from an earlier
-  `holo system btrfs nocow --keep-old` or failed migration. Remove it (with
-  `sudo` if created by the helper) when you no longer need it.
-- A folder with `.restore-` in its name is left from an interrupted restore.
-  It holds an unfinished copy, or your old data if the restore stopped at
-  its last step. Check it before you remove it.
+- `.<name>.replaced-<time>`: previous data from an earlier restore.
+- `.<name>.nocow-old-<time>`: previous copy-on-write data from
+  `holo system btrfs nocow --keep-old` or a failed migration.
+- `.<name>.restore-*`: left by an interrupted restore. Check it before
+  removing it; if a restore stopped during exchange, it may hold your old live
+  data.
 
 ## If something goes wrong
 
-- If holo reports `backup_dir has <free> free, and the new run needs about <estimate>`,
-  free space or set `backup_dir` to a larger disk. holo stops before it writes
-  the run or stops any containers.
-- If holo reports `skipped the backup`, free space or lower `backup_min_free`.
-  holo reports the free space and the minimum. When it has an estimate,
-  it also reports the estimated run size and the space left after the run.
-  It exits with 1 before stopping containers, writing, uploading or removing
-  a run.
-- If holo reports that a folder is inside a run folder of `backup_dir`,
-  move that folder or change `backup_dir`. holo removes old run folders.
-- If holo reports that an app data folder overlaps a stack, set `data_dir`
-  to a folder outside the stacks. Move the app data there.
-- If restoring an app would replace the active configuration, keep the
-  configuration file, `env.toml`, `backup-last-run.toml`, locks and
-  recovery journal outside that app folder. Check both the links and their
-  targets, then preview again.
-- If holo reports that a registered folder is not a stack, mount its
-  filesystem if it is missing. If you no longer use the stack, remove it
-  from the registry with `holo stack rm <name>`.
-- If holo reports `cannot check the services of stack folder`, give the user
-  that runs holo access to each folder in the stack, or move the unreadable
-  folder out of the stack.
-- If holo reports a link to a missing target in a stack folder, mount the
-  filesystem that holds the target. If you no longer need the link, remove it.
-  The failed backup keeps earlier runs.
-- If holo reports that one registered stack is inside another, move the
-  inner stack outside the outer stack. If you no longer use the inner stack,
-  run `holo stack rm <name>` with its name. The failed backup keeps earlier runs.
-- If holo reports `no app has a data folder in data_dir`, mount the
-  filesystem that holds the data. If the data is gone for good, create the
-  app folders again. `holo docker up` creates them for enabled services. If
-  `backup_keep_local` is `0` and `backup_dir` is empty, holo reads the
-  earlier run from `backup-last-run.toml` next to `config.toml`; remove that
-  file to clear the cached check. The failed backup keeps the earlier run.
-- If the configuration file is missing and the newest healthy local run for
-  this host recorded registered stacks, holo stops the backup. It keeps the
-  earlier run. If the folder is on another filesystem, mount that filesystem.
-  To restore the file, run `holo restore <time> --config` with the time that
-  holo reports. If you removed it on purpose, use `holo config set` or
-  `holo stack add` to write a new file. Then run the backup again.
-  holo looks for that earlier run only in `backup_dir` (not in
-  `backup-last-run.toml`) and under the host name that apply without the
-  file. If `backup_keep_local` is `0` and `backup_dir` is empty, or if you
-  set `backup_dir` or `hostname` only in the file, holo finds no local run
-  there. It then writes a new run in the default folder. To get the file
-  back from a remote in that case, download a run with `holo backup download`
-  first, or run `holo restore <run folder> --config` with the path of an
-  earlier local run.
-- If a run has failed apps, a whole restore or `--apps` skips their
-  archives. It warns about each one, restores the rest, and exits with 1. If
-  you name a failed app, the restore stops during its checks.
-- If restore stops because a configuration file or stack folder differs,
-  see [Replace files that exist](#replace-files-that-exist).
-- If holo reports `is removed when it stops (--rm)`, wait until the named
-  container ends or stop it yourself. Then run the backup or restore again.
-- If holo reports `is paused`, unpause the named container or stop it
-  yourself. Then run the backup or restore again.
-- If holo stops because of an interrupt, it starts the containers that it
-  stopped. It reports any other error before it exits. After one signal,
-  a manual command or a scheduled backup exits with 130. Signals that the
-  parent already ignores, such as `SIGHUP` under `nohup`, stay ignored. If a
-  second signal arrives while cleanup or `rclone` is still running, holo
-  force-stops active helpers and `rclone`, keeps `backup-stopped`, prints a
-  hint to rerun `holo backup create` or `holo restore` if stopped containers
-  remain, and exits at once with 130.
-  If something kills holo while it has containers stopped, the next backup
-  or restore starts them first. A backup does this before it reads
-  `backup_dir`. holo notes `recovering containers for <app>`. If Docker
-  cannot start one, holo stops and names the file `backup-stopped` next to
-  the configuration file. Fix the Docker error. Then run the command again.
-- If a backup or restore fails because another command holds the backup lock,
-  wait until that command finishes. Then try again.
-- If holo cannot use a snapshot, the dry run says why. Compare the host with
-  the steps in [Snapshot mode](#snapshot-mode).
-- If holo stops because it cannot remove a stale snapshot, remove it with
-  the `btrfs` commands that holo prints. Then run the command again.
-- If holo warns `<n> local runs are not on the remote yet`, uploads
-  failed. It also says how many of them local retention kept from
-  deletion. Read the warnings above it. When the remote works, run
-  `holo backup upload`.
-- If holo warns `upload interrupted; run holo backup upload to finish it`,
-  the new backup is already on disk. Run `holo backup upload` to finish the
-  upload and apply retention.
-- If holo warns that a local archive failed its check, the archive changed
-  after the backup, for example through a disk error. holo does not upload
-  that run. Until a newer run uploads, local retention counts only runs
-  that are on the remote, so it keeps the older runs that it would
-  otherwise remove. Run `holo backup verify <run>` to see which archives
-  are damaged, and check the disk.
-- If holo warns `cannot list backup remote`, check the remote with
-  `rclone lsjson --stat <backup_remote>`. holo skips uploads and deletions
-  until the listing works.
-- If holo says that rclone is missing, install rclone, or run
-  `holo config unset backup_remote` to stop the uploads.
-- If holo warns `cannot read remote run <name>`, that remote folder has a
-  damaged `manifest.toml`. holo never deletes it. Remove the folder with
-  `rclone purge` if you do not need it.
-- If `holo backup ls --remote` shows a run as `incomplete`, an upload or a
-  removal stopped half way. holo finishes a removal on the next upload or
-  backup: before it deletes a run, it renames the run's `manifest.toml` to
-  `holo-expiring`, deletes the other files, and deletes that file last.
-  Later runs finish every folder that still has it. holo removes an
-  incomplete upload only right after it stops that upload because an archive
-  failed its check. If that removal fails, holo warns and the folder stays.
-  Otherwise a later upload of the same local run completes the folder. If you
-  do not need the folder, remove it with `rclone purge`.
-- If an upload fails on every try with `md5 differ` or `hashes differ`,
-  the remote run folder holds an archive with the right size and time but
-  other bytes, and rclone does not copy it again. Remove that folder with
-  `rclone purge <backup_remote>/<host>/<run>`, then run
-  `holo backup upload`.
-- If `holo backup schedule` says that holo did not write a unit file,
-  another tool owns `holo-backup.service` or `holo-backup.timer`. Move that
-  file away. Then set the schedule again.
-- If `holo backup schedule` says that scheduled backups need a systemd user
-  session, log in to the host as that user, or run the command in a session
-  that has `XDG_RUNTIME_DIR` set. On a host without systemd, run
-  `holo backup create` from another scheduler.
-- If `holo backup schedule show` says an older schedule sends no
-  notifications, run the command it shows to keep the same day and time.
-- If the test message fails or a scheduled run sends no messages, read the
-  warning in the command output or the journal. If a credential is missing,
-  store it with `holo env set`. Set the schedule again to send another test.
-  A notification failure does not change the result of a backup.
+- If holo reports that `RESTIC_PASSWORD` is not set, run
+  `holo env set RESTIC_PASSWORD` and save an offline copy.
+- If holo reports `RESTIC_PASSWORD does not unlock the repository`, check the
+  stored password with `holo env get RESTIC_PASSWORD`.
+- If holo reports that `restic` is missing, older than `0.18.0`, or
+  dynamically linked, install a static `restic` 0.18.0 or newer release binary
+  (for example `mise use -g restic`).
+- If holo reports an active repository lock before stopping containers,
+  another machine or process holds a non-stale lock on the repository. Wait
+  for it to finish; stale locks from crashed processes expire after 30 minutes
+  and are cleared automatically by `restic unlock` on the next backup or
+  upload.
+- If holo reports that `<backup_dir>/repo` is non-empty and not a Restic
+  repository, move those files aside or choose a different `backup_dir`.
+- If you switched `backup_keep_local` from `1` or more to `0` and holo warns
+  about an existing `<backup_dir>/repo`, verify your runs are on the remote
+  with `holo backup ls --remote` and remove `<backup_dir>/repo` when you no
+  longer need it.
+- If holo reports that all remote retention counts are `0`, set at least one
+  of `backup_keep_remote`, `backup_keep_daily`, `backup_keep_weekly`, or
+  `backup_keep_monthly` to `1` or greater.
+- If holo reports that `timezone` cannot be loaded, fix the IANA zone name
+  with `holo config set timezone <zone>` (or unset it for UTC).
+- If holo reports `backup_dir has <free> free` or `skipped the backup`, free
+  space, lower `backup_min_free`, or switch to direct-to-remote mode
+  (`backup_keep_local = 0`).
+- If holo reports that an app data folder overlaps a stack or contains the
+  active configuration, keep `config.toml`, `env.toml`, `backup-state.toml`,
+  `locks/`, and `backup-stopped` outside app folders and stacks.
+- If holo reports `no app has a data folder in data_dir` or that `config.toml`
+  is missing while an earlier healthy run recorded apps or stacks, mount the
+  missing filesystem or restore configuration with
+  `holo restore <run> --config` (adding `--remote` if needed).
+- If a run has failed apps, a full restore or `--apps` warns, skips the failed
+  apps, restores the rest, and exits with 1. Naming a failed app stops during
+  checks.
+- If holo stops on Ctrl-C or `SIGTERM`, it signals `restic` first so the
+  repository lock releases cleanly before stopping the `rclone` bridge,
+  restarts any containers it stopped, records a deferred prune for the next
+  locked backup or upload, and exits with 130. A second signal force-stops
+  active helpers and `rclone`, preserves `backup-stopped`, and exits at once
+  with 130. On the next backup or restore, holo recovers containers listed in
+  `backup-stopped` before touching any repository.
+- If a backup or restore fails because another command holds `backup.lock`,
+  wait until that command finishes and try again.
+- If `holo backup verify` reports repository damage, check disk health or
+  remote storage before expiring older runs.
 - If `holo backup schedule show` shows `failed`, read the log with
   `journalctl --user -u holo-backup`.

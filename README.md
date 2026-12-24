@@ -11,7 +11,7 @@ holo docker up media                        # deploy one stack
 holo docker up                              # deploy every registered stack
 holo tui                                    # view stacks in a terminal
 holo backup create                          # save the configuration, stacks and app data
-holo backup verify latest                   # check the newest finished run
+holo backup verify                          # check the backup repository
 holo system btrfs status                    # see how the btrfs filesystem of data_dir uses its space
 holo update                                 # update holo, its plugins and templates
 holo plugin add health example/holo-health  # install a plugin from its releases
@@ -65,8 +65,6 @@ in plain English and lists the words holo uses.
 
 - `holo server up`: host maintenance such as package updates.
 
-For encrypted backup copies, use an [rclone `crypt` remote](docs/backup.md#copy-runs-to-another-place).
-
 ## Development
 
 [mise.toml](mise.toml) defines the development tasks, and CI runs the same ones:
@@ -83,7 +81,7 @@ mise run dist    # release archive and SHA256SUMS in dist/
 
 `mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon (background service). It creates and removes containers, images, and networks on that host. For that reason, only the [docker.yml](.github/workflows/docker.yml) workflow runs it on throwaway CI runners.
 
-`build-musl` and `dist` need a C compiler for musl, because `ring` and `zstd` compile C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
+`build-musl` and `dist` need a C compiler for musl, because `ring` compiles C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 
 To release a new version, set the new `version` under `[workspace.package]` in `Cargo.toml` in a pull request. After the pull request merges, tag that commit on `main` as `v<version>`. Then push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, and runs `mise run ci` and `mise run dist`. It then publishes the archive and `SHA256SUMS` as a GitHub Release.
 

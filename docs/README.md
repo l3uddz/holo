@@ -80,7 +80,8 @@ These words have one meaning on every page.
 - Disabled: a service or a stack with an empty `.disabled` file in its
   folder. `holo docker up` leaves out a disabled service, and skips a
   disabled stack when you name no stack.
-- Backup run: one folder that `holo backup create` writes. It holds the
-  configuration, the stacks and the app data of one backup.
+- Backup run: one set of encrypted Restic snapshots that `holo backup create`
+  writes under one UTC timestamp: the configuration, the stacks, and the app
+  data of one backup.
 - Plugin: a separate program named `holo-<name>`. `holo <name>` runs
   it.

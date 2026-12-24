@@ -7,8 +7,9 @@ uses, see [Words holo uses](README.md#words-holo-uses).
 ## Before you start
 
 You need a Linux host with Docker and Docker Compose v2.20.3 or later. Your
-user must be able to run `docker`. To prepare a new server, see
-[Set up a host](host-setup.md).
+user must be able to run `docker`. For backups, you also need a static
+`restic` 0.18.0 or newer binary (and `rclone` for remote backups). To prepare
+a new server, see [Set up a host](host-setup.md).
 
 ## Install holo
 
