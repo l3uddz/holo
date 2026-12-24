@@ -9358,3 +9358,24 @@ fn docker_up_prepares_dotted_bind_nocow_dir_and_masks_stored_env_values() {
     assert!(db_dir.is_dir());
     assert!(has_nocow_in_state(&state, &db_dir));
 }
+
+#[test]
+fn restore_help_keeps_existing_cli_flags_without_adding_options() {
+    let fx = Fixture::new();
+    let out = fx.holo().args(["restore", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for flag in [
+        "--remote",
+        "--host",
+        "--repo",
+        "--apps",
+        "--config",
+        "--overwrite-config",
+        "--discard-old",
+        "--dry-run",
+    ] {
+        assert!(help.contains(flag), "missing `{flag}` in:\n{help}");
+    }
+    assert!(!help.contains("--in-place"), "unexpected --in-place:\n{help}");
+}
