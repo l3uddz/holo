@@ -307,7 +307,22 @@ impl BackupRun<'_> {
                 self.forget_stray_app_snapshots(host_name, run_time, app)?;
                 return Ok(res);
             }
-            (Ok(_), Err(start_err)) => {
+            (Ok(out), Err(start_err)) => {
+                if let Err(forget_err) = self
+                    .forget_partial_app(out.result.snapshot_id.as_deref())
+                    .and_then(|()| self.forget_stray_app_snapshots(host_name, run_time, app))
+                {
+                    warn!(
+                        "could not forget uncommitted snapshot for {} after restart failure: {}",
+                        restic::sanitize(self.config, None, self.restic.password(), &app.name),
+                        restic::sanitize(
+                            self.config,
+                            None,
+                            self.restic.password(),
+                            &format!("{forget_err:#}")
+                        )
+                    );
+                }
                 record_app_failure(
                     self.config,
                     self.restic.password(),
@@ -328,6 +343,7 @@ impl BackupRun<'_> {
                         &format!("{err:#}")
                     )
                 );
+                let _ = self.forget_stray_app_snapshots(host_name, run_time, app);
                 record_app_failure(
                     self.config,
                     self.restic.password(),

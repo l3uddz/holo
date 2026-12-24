@@ -178,7 +178,6 @@ fn classify_entries(
             &child,
             rel,
             snapshot,
-            mounts,
             mounted,
             ignored,
             preserved_names,
@@ -216,7 +215,6 @@ fn handle_special_or_excluded(
     child: &DirChild,
     rel: &Path,
     snapshot: bool,
-    mounts: &HashSet<PathBuf>,
     mounted: bool,
     ignored: bool,
     preserved_names: &mut Vec<String>,
@@ -226,13 +224,20 @@ fn handle_special_or_excluded(
 ) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt as _;
     let ty = child.meta.file_type();
-    let mutable_newline = !snapshot && rel.as_os_str().as_bytes().contains(&b'\n');
-    if mounted {
-        ensure!(
-            !mutable_newline,
-            "cannot safely exclude mount point {} containing a newline during live or stopped backup",
+    let is_special = !ty.is_file() && !ty.is_dir() && !ty.is_symlink();
+    let needs_exclude = mounted || ignored || is_special;
+    if !snapshot && needs_exclude && rel.as_os_str().as_bytes().contains(&b'\n') {
+        // Restic's `--exclude-file` is newline-delimited, so a pre-walk wildcard
+        // (`?`/`[^...]`) on a mutable source could swallow a sibling created
+        // before Restic scans, while deferring would read and upload excluded
+        // bytes. Fail closed before Restic runs.
+        anyhow::bail!(
+            "cannot safely exclude path {} containing a newline during live or stopped backup; \
+             use a btrfs snapshot or rename the entry",
             child.path.display()
         );
+    }
+    if mounted {
         warn!("skip mount point {}", child.path.display());
         walk.warnings += 1;
         if ty.is_dir() {
@@ -246,19 +251,6 @@ fn handle_special_or_excluded(
         return Ok(true);
     }
     if ignored {
-        if mutable_newline {
-            // Defer newline-containing exclusions on mutable sources to the
-            // post-backup immutable snapshot rewrite (`find_raced_excludes`),
-            // so a pre-walk `?`/`[^...]` wildcard cannot swallow a sibling
-            // created between pre-walk and Restic's scan.
-            ensure!(
-                !ty.is_dir() || !mounts.iter().any(|m| m.starts_with(&child.path)),
-                "cannot safely exclude directory {} containing a newline and a mount point \
-                 during live or stopped backup",
-                child.path.display()
-            );
-            return Ok(true);
-        }
         if ty.is_dir() {
             record_preserved_name(&child.name, preserved_names, non_utf8_preserved);
         }
@@ -269,12 +261,7 @@ fn handle_special_or_excluded(
         });
         return Ok(true);
     }
-    if !ty.is_file() && !ty.is_dir() && !ty.is_symlink() {
-        if mutable_newline {
-            // Defer to post-backup immutable snapshot rewrite so warnings and
-            // sibling-disjoint exclusions are computed once on frozen nodes.
-            return Ok(true);
-        }
+    if is_special {
         if !ty.is_socket() {
             warn!("skip special file {}", child.path.display());
             walk.warnings += 1;
@@ -853,31 +840,35 @@ mod tests {
     }
 
     #[test]
-    fn mutable_walk_defers_newline_exclusions_to_immutable_rewrite() {
+    fn mutable_walk_fails_closed_on_newline_exclusions_and_mounts() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("a\nb"), b"drop").unwrap();
         let rules = matcher(["a[[:space:]]b"]).unwrap();
 
-        // Mutable pre-walk must NOT emit `a?b`, which would swallow a sibling
-        // `aXb` created between pre-walk and Restic's scan.
-        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
-        assert!(walk.patterns.is_empty(), "{:?}", walk.patterns);
+        let err = walk_excludes(root, false, &rules, &HashSet::new(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("containing a newline"), "{err}");
 
-        // Once frozen in the snapshot alongside newly raced `aXb`, the rewrite
-        // computes a sibling-disjoint negated class excluding only `a\nb`.
-        let nodes = vec![
-            RawLsNode {
-                raw_rel: b"a\nb".to_vec(),
-                kind: "file".into(),
-            },
-            RawLsNode {
-                raw_rel: b"aXb".to_vec(),
-                kind: "file".into(),
-            },
-        ];
-        let raced = find_raced_excludes("/apps/alpha", &nodes, &rules).unwrap();
-        assert_eq!(raced.patterns, vec!["/apps/alpha/a[^X]b"]);
+        // Mount points with a newline also fail closed on mutable sources.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path();
+        fs::create_dir(root2.join("mnt\npoint")).unwrap();
+        let mounts = HashSet::from([root2.join("mnt\npoint")]);
+        let empty = matcher(std::iter::empty::<&str>()).unwrap();
+        let err2 = walk_excludes(root2, false, &empty, &mounts, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("containing a newline"), "{err2}");
+
+        // A kept directory with a newline and no excluded children still succeeds.
+        let dir3 = tempfile::tempdir().unwrap();
+        let root3 = dir3.path();
+        fs::create_dir(root3.join("kept\ndir")).unwrap();
+        fs::write(root3.join("kept\ndir/ok.txt"), b"keep").unwrap();
+        let ok = walk_excludes(root3, false, &empty, &HashSet::new(), None).unwrap();
+        assert!(ok.patterns.is_empty(), "{:?}", ok.patterns);
     }
 
     #[test]

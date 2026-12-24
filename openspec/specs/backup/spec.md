@@ -466,7 +466,7 @@ holo SHALL journal planned stops in `backup-stopped` beside config and restart t
 
 ### Requirement: Exclusions
 
-holo SHALL enforce `backup.toml`, `holo.backup.exclude`, and `--exclude` via `rules::matcher` in a pre-walk across all modes, writing escaped patterns only to `/var/tmp/holo/excludes` (never CLI args). Excluded dirs/dir-mounts stay empty; file-mounts, FIFOs, and devices warn and skip; sockets skip silently. For mutable sources (`live` and `stopped`), holo SHALL strip raced entries via `restic ls` + `restic rewrite --forget`. Rules redact in `manifest.toml`.
+holo SHALL enforce `backup.toml`, `holo.backup.exclude`, and `--exclude` in a pre-walk via `/var/tmp/holo/excludes` (never CLI args). Excluded dirs/dir-mounts stay empty; file-mounts, FIFOs, and devices warn and skip; sockets skip silently. On `live`/`stopped` sources, holo SHALL fail closed on newline-containing excluded, mounted, or special paths before reading data, and strip raced entries via `restic ls` + `restic rewrite --forget`. Rules redact in `manifest.toml`.
 
 #### Scenario: Patterns from three places
 
@@ -497,6 +497,12 @@ holo SHALL enforce `backup.toml`, `holo.backup.exclude`, and `--exclude` via `ru
 - **GIVEN** `holo backup create --live` (or stopped mode with a `holo.backup.stop: "false"` container) runs with exclude pattern `*.tmp`, `Cache`, `*` + `!/keep`, or `NewCache/`, and a running process creates a matching file after pre-walk and before Restic scans its folder
 - **WHEN** the backup finishes
 - **THEN** the committed snapshot excludes the newly created matching entry while keeping excluded directories empty and leaking no paths into process arguments
+
+#### Scenario: Mutable backup fails closed on newline-containing excluded or mounted path
+
+- **GIVEN** a live or stopped backup encounters an excluded entry, special file, or mount point whose path contains a literal newline
+- **WHEN** holo runs the pre-walk
+- **THEN** holo fails that app before Restic reads data, telling the user to use a btrfs snapshot or rename the entry
 
 ### Requirement: Skip an app
 

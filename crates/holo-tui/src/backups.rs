@@ -94,8 +94,21 @@ impl Backups {
     }
 
     pub(crate) fn refresh(&mut self, facts: BackupFacts, filter: Option<&str>) {
+        let remote_changed = self
+            .facts
+            .as_ref()
+            .is_some_and(|prev| prev.remote_key != facts.remote_key);
         self.facts = Some(facts);
-        self.rebuild_rows(filter);
+        if remote_changed {
+            // Discard cached and in-flight remote runs from the previous host
+            // or backup_remote so they can never merge with the new host's runs.
+            self.stop();
+            self.last_remote = None;
+            self.rebuild_rows(filter);
+            self.request_remote();
+        } else {
+            self.rebuild_rows(filter);
+        }
     }
 
     pub(crate) fn visible_rows<'a>(&'a self, filter: Option<&str>) -> Vec<&'a RunRow> {
@@ -464,6 +477,64 @@ mod tests {
                 vec!["backup", "rm", "20261205T030000Z"],
             ]
         );
+    }
+
+    #[test]
+    fn hostname_or_remote_change_discards_old_remote_rows_and_relists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use holo_backup::overview::ScheduleStatus;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut backups = Backups::new(move || {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            let runs = if n == 0 {
+                vec![RemoteRun {
+                    name: "20261205T030000Z".into(),
+                    state: LocalRunState::Complete,
+                    apps: 2,
+                    bytes: 4096,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(Some(RemoteList {
+                location: format!("example:backups/host-{n}"),
+                runs,
+            }))
+        });
+
+        let make_facts = |host: &str, local_state: LocalRunState| BackupFacts {
+            local_enabled: true,
+            folder: Some("/srv/backups/repo".into()),
+            remote_key: (Some(host.into()), Some("example:backups".into())),
+            local: Ok(vec![LocalRun {
+                name: "20261205T030000Z".into(),
+                state: local_state,
+                apps: 1,
+                bytes: 512,
+                modes: "snapshot".into(),
+            }]),
+            schedule: Ok(ScheduleStatus::Off),
+        };
+
+        backups.refresh(make_facts("host-a", LocalRunState::Incomplete), None);
+        backups.open(Instant::now());
+        backups.wait_for_remote();
+        assert_eq!(backups.rows[0].place.label(), "both");
+        assert!(backups.rows[0].read.is_ok());
+
+        // Switching hostname must drop host-a's remote cache immediately so
+        // host-b's incomplete local run is never paired with host-a's remote run.
+        backups.refresh(make_facts("host-b", LocalRunState::Incomplete), None);
+        assert!(backups.last_remote.is_none());
+        assert_eq!(backups.rows[0].place.label(), "local");
+        assert!(backups.rows[0].read.is_err());
+        assert!(backups.listing());
+        backups.wait_for_remote();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(backups.rows[0].place.label(), "local");
     }
 
     #[test]

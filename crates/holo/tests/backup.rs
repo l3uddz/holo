@@ -5664,40 +5664,48 @@ fn upload_with_missing_local_repo_still_applies_remote_retention() {
 }
 
 #[test]
-fn live_backup_newline_exclusion_never_swallows_raced_sibling() {
+fn mutable_backup_fails_closed_on_newline_exclusion_and_restart_failure_forgets_snapshot() {
+    // 1. Live/stopped mode must fail closed BEFORE Restic runs when an excluded
+    // path contains a literal newline so excluded bytes are never written and
+    // kept siblings cannot be swallowed by a pre-walk wildcard.
     let fx = Fixture::new();
     fx.app("alpha");
-    fs::write(fx.path("apps/alpha/a\nb"), "excluded-newline").unwrap();
+    fs::write(fx.path("apps/alpha/a\nb"), "SECRET-EXCLUDED-NEWLINE").unwrap();
     fx.write("stack/alpha/backup.toml", "exclude = [\"a[[:space:]]b\"]\n");
-
-    // Inject kept sibling `aXb` strictly between pre-walk and Restic's scan.
-    // A pre-walk `a?b` wildcard would silently swallow `aXb`; deferring the
-    // newline exclusion to the post-backup immutable snapshot rewrite must keep
-    // `aXb` and remove `a\nb`.
     fx.create_at(FIRST_RUN)
         .arg("--live")
         .env("HOLO_TEST_RACE_FILE", "aXb:precious-sibling")
         .assert()
-        .success();
-
-    let show = show_run_json(&fx, FIRST_RUN);
-    let snap_id = archive_by_name(&show, "alpha")["snapshot_id"]
-        .as_str()
-        .unwrap();
-    let ls = fx.restic_raw(&fx.local_repo(), &["ls", "--json", snap_id]);
-    let paths: Vec<String> = ls
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|v| v["struct_type"] == "node")
-        .filter_map(|v| v["path"].as_str().map(str::to_owned))
-        .collect();
+        .code(1)
+        .stderr(predicate::str::contains("containing a newline"));
+    let snaps: Vec<serde_json::Value> = serde_json::from_str(&fx.restic_raw(
+        &fx.local_repo(),
+        &["snapshots", "--json", "--tag", "kind:app"],
+    ))
+    .unwrap();
     assert!(
-        paths.iter().any(|p| p == "/apps/alpha/aXb"),
-        "raced kept sibling aXb was swallowed: {paths:?}"
+        snaps.is_empty(),
+        "newline exclusion failure must write zero app snapshots: {snaps:?}"
     );
+
+    // 2. When container restart fails after Restic wrote an app snapshot, holo
+    // must forget that uncommitted app snapshot from the repository so neither
+    // the app snapshot nor any raced excluded entry stays recoverable.
+    let fx2 = stop_fixture();
+    fx2.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    fx2.create_at(FIRST_RUN)
+        .env("HOLO_TEST_RACE_FILE", "omit.tmp:raced-secret")
+        .env("FAKE_START_FAIL", "aa")
+        .assert()
+        .code(1);
+    let snaps2: Vec<serde_json::Value> = serde_json::from_str(&fx2.restic_raw(
+        &fx2.local_repo(),
+        &["snapshots", "--json", "--tag", "kind:app"],
+    ))
+    .unwrap();
     assert!(
-        !paths.iter().any(|p| p == "/apps/alpha/a\nb"),
-        "excluded a\\nb remained in snapshot: {paths:?}"
+        snaps2.is_empty(),
+        "restart failure must forget uncommitted app snapshot: {snaps2:?}"
     );
 }
 

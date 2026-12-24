@@ -105,20 +105,22 @@ logical size, and where the run is (`local`, `remote`, or `both`).
 | `c` | Create a backup with `holo backup create` |
 | `u` | Copy missing runs and apply retention with `holo backup upload` |
 | `p` | Reclaim unreferenced data in the active repository with `holo backup prune` |
-| `i` | Show manifest details of the selected finished run in the Output pane (`--remote` for remote-only runs) |
-| `v` | Verify the repository in the Output pane (`--remote` for remote-only runs) |
+| `i` | Show manifest details of the selected finished run in the Output pane (`--remote` for remote-only runs or when only the remote copy is finished) |
+| `v` | Verify the repository in the Output pane (`--remote` for remote-only runs or when only the remote copy is finished) |
 | `x` | Remove the selected run with `holo backup rm` (`--remote` for remote-only runs) |
 | `/` | Filter backup runs by name, state, or location |
 | Enter | Open the action menu for the selected run |
 | `r` | Read the local repository, the remote list, and the schedule again |
 
 `c`, `u`, and `p` work from either pane. To use `i`, `v`, `x`, `/`, or Enter,
-focus the Backups pane. For a finished local or remote-only run, the menu
+focus the Backups pane. For a finished local or remote run, the menu
 offers Details, Verify, Restore dry run, Restore, and Remove local (or Remove
-remote), passing `--remote` automatically for remote-only runs. For an
-incomplete or unreadable run, it offers only Remove. More commands… opens the
-command list. Create, Upload, Prune, Restore, and Remove ask for confirmation.
-See [Backup and restore](backup.md).
+remote), passing `--remote` automatically for remote-only runs and for read
+actions when an incomplete local run shares a timestamp with a finished remote
+copy. For an incomplete or unreadable run with no finished remote copy, it
+offers only Remove. More commands… opens the command list. Create, Upload,
+Prune, Restore, and Remove ask for confirmation. See
+[Backup and restore](backup.md).
 
 While the view is open, holo refreshes `<backup_dir>/repo` (when
 `backup_keep_local >= 1`) with a cancellable `restic snapshots --no-lock`

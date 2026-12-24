@@ -267,6 +267,7 @@ mod tests {
         BackupFacts {
             local_enabled: true,
             folder: Some("/srv/backups/repo".into()),
+            remote_key: (None, None),
             local: Ok(runs),
             schedule: Ok(ScheduleStatus::Off),
         }
@@ -358,6 +359,7 @@ mod tests {
             BackupFacts {
                 local_enabled: false,
                 folder: Some("/srv/backups/repo".into()),
+                remote_key: (None, None),
                 local: Ok(Vec::new()),
                 schedule: Ok(ScheduleStatus::Off),
             },
@@ -1443,6 +1445,7 @@ mod tests {
         app.backups.facts = Some(BackupFacts {
             local_enabled: true,
             folder: None,
+            remote_key: (None, None),
             local: Err("local failed\nline two".into()),
             schedule: Err("systemd failed\r\nsecond\x1b[31m line".into()),
         });

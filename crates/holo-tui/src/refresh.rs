@@ -124,6 +124,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct BackupFacts {
     pub(crate) local_enabled: bool,
     pub(crate) folder: Option<PathBuf>,
+    pub(crate) remote_key: (Option<String>, Option<String>),
     pub(crate) local: Result<Vec<LocalRun>, String>,
     pub(crate) schedule: Result<ScheduleStatus, String>,
 }
@@ -288,9 +289,11 @@ fn snapshot(
     let backups = if show_backups.load(Ordering::Acquire) && !cancel.is_cancelled() {
         let enabled = local_enabled(&config);
         let folder = local_repo_dir(&config);
+        let host = config.get(Key::Hostname).map(str::to_owned);
+        let remote = config.get(Key::BackupRemote).map(str::to_owned);
         let key = LocalCacheKey {
             folder: folder.clone(),
-            host: config.get(Key::Hostname).map(str::to_owned),
+            host: host.clone(),
             mtime: repo_snapshots_mtime(&config),
         };
         let local = LocalCache::read(local_cache, key, enabled, force_local, || {
@@ -302,6 +305,7 @@ fn snapshot(
         Some(BackupFacts {
             local_enabled: enabled,
             folder,
+            remote_key: (host, remote),
             local,
             schedule: schedule_cancellable(cancel).map_err(|err| format!("{err:#}")),
         })

@@ -506,7 +506,10 @@ while the temporary snapshot exists do a one-time copy-on-write; once holo
 deletes the snapshot, unshared extents return to in-place `nodatacow` writes.
 Apps on separate mounts or containing a mount use stop-per-app mode. Each
 directory mount point inside an app stays as an empty folder, while a nested
-file bind mount is excluded. To back up an app with a nested btrfs subvolume,
+file bind mount is excluded. During live or stopped backups, an excluded
+entry, special file, or mount point whose path contains a literal newline
+fails that app before Restic reads any data (use a btrfs snapshot or rename
+the entry). To back up an app with a nested btrfs subvolume,
 exclude that subvolume with a [backup rule](#backup-rules); an unexcluded
 nested subvolume inside a snapshot fails that app.
 
