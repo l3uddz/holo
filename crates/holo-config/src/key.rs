@@ -18,14 +18,20 @@ pub enum Key {
     DataDir,
     /// Directory in which `holo stack new` creates stacks.
     StacksDir,
-    /// Directory that holds backup runs.
+    /// Directory whose `repo` subdirectory holds the local Restic backup repository.
     BackupDir,
-    /// rclone remote where holo copies backup runs.
+    /// rclone remote where holo stores remote Restic backups.
     BackupRemote,
     /// Number of healthy backup runs to keep locally.
     BackupKeepLocal,
     /// Number of healthy backup runs to keep on the remote.
     BackupKeepRemote,
+    /// Number of daily healthy backup runs to keep on the remote.
+    BackupKeepDaily,
+    /// Number of weekly healthy backup runs to keep on the remote.
+    BackupKeepWeekly,
+    /// Number of monthly healthy backup runs to keep on the remote.
+    BackupKeepMonthly,
     /// Minimum free space to leave after a backup.
     BackupMinFree,
     /// Notification service for scheduled backups.
@@ -66,13 +72,16 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::DataDir,
         Self::StacksDir,
         Self::BackupDir,
         Self::BackupRemote,
         Self::BackupKeepLocal,
         Self::BackupKeepRemote,
+        Self::BackupKeepDaily,
+        Self::BackupKeepWeekly,
+        Self::BackupKeepMonthly,
         Self::BackupMinFree,
         Self::BackupNotify,
         Self::DockerNetwork,
@@ -103,6 +112,9 @@ impl Key {
             Self::BackupRemote => "backup_remote",
             Self::BackupKeepLocal => "backup_keep_local",
             Self::BackupKeepRemote => "backup_keep_remote",
+            Self::BackupKeepDaily => "backup_keep_daily",
+            Self::BackupKeepWeekly => "backup_keep_weekly",
+            Self::BackupKeepMonthly => "backup_keep_monthly",
             Self::BackupMinFree => "backup_min_free",
             Self::BackupNotify => "backup_notify",
             Self::DockerNetwork => "docker_network",
@@ -128,10 +140,15 @@ impl Key {
         match self {
             Self::DataDir => "Host directory for persistent app data",
             Self::StacksDir => "Directory in which holo stack new creates stacks",
-            Self::BackupDir => "Directory that holds backup runs",
-            Self::BackupRemote => "rclone remote where holo copies backup runs",
+            Self::BackupDir => "Directory whose repo subdirectory holds local backups",
+            Self::BackupRemote => "rclone remote where holo stores remote backups",
             Self::BackupKeepLocal => "Number of healthy backup runs to keep locally",
             Self::BackupKeepRemote => "Number of healthy backup runs to keep on the remote",
+            Self::BackupKeepDaily => "Number of daily healthy backup runs to keep on the remote",
+            Self::BackupKeepWeekly => "Number of weekly healthy backup runs to keep on the remote",
+            Self::BackupKeepMonthly => {
+                "Number of monthly healthy backup runs to keep on the remote"
+            }
             Self::BackupMinFree => "Minimum free space to leave after a backup",
             Self::BackupNotify => "Notification service for scheduled backups",
             Self::DockerNetwork => "Prefix for each stack's default Docker network",
@@ -198,6 +215,9 @@ impl Key {
             self,
             Self::BackupKeepLocal
                 | Self::BackupKeepRemote
+                | Self::BackupKeepDaily
+                | Self::BackupKeepWeekly
+                | Self::BackupKeepMonthly
                 | Self::BackupMinFree
                 | Self::BackupNotify
         ) {
@@ -210,8 +230,11 @@ impl Key {
         match self {
             Self::DataDir | Self::StacksDir | Self::BackupDir => check_host_dir(name, value)?,
             Self::BackupRemote => check_backup_remote(value)?,
-            Self::BackupKeepLocal => check_backup_keep(name, value, 0)?,
-            Self::BackupKeepRemote => check_backup_keep(name, value, 1)?,
+            Self::BackupKeepLocal
+            | Self::BackupKeepRemote
+            | Self::BackupKeepDaily
+            | Self::BackupKeepWeekly
+            | Self::BackupKeepMonthly => check_backup_keep(name, value, 0)?,
             Self::BackupMinFree => ensure!(
                 parse_size(value).is_some(),
                 "{name} must be a whole number of bytes or a whole number with K, M, G or T \
@@ -439,35 +462,34 @@ mod tests {
 
     #[test]
     fn backup_retention_counts_accept_only_whole_numbers_in_range() {
-        for value in ["0", "1", "1000"] {
-            assert!(
-                Key::BackupKeepLocal.validate(value).is_ok(),
-                "local={value}"
-            );
+        for key in [
+            Key::BackupKeepLocal,
+            Key::BackupKeepRemote,
+            Key::BackupKeepDaily,
+            Key::BackupKeepWeekly,
+            Key::BackupKeepMonthly,
+        ] {
+            for value in ["0", "1", "1000"] {
+                assert!(key.validate(value).is_ok(), "{}={value}", key.name());
+            }
+            for value in ["1001", "-1", "1.5", "many", " 2", ""] {
+                assert_eq!(
+                    key.validate(value).unwrap_err().to_string(),
+                    format!("{} must be a number from 0 to 1000", key.name())
+                );
+            }
         }
-        for value in ["1001", "-1", "1.5", "many", " 2", ""] {
-            assert_eq!(
-                Key::BackupKeepLocal
-                    .validate(value)
-                    .unwrap_err()
-                    .to_string(),
-                "backup_keep_local must be a number from 0 to 1000"
-            );
-        }
-        for value in ["1", "1000"] {
-            assert!(
-                Key::BackupKeepRemote.validate(value).is_ok(),
-                "remote={value}"
-            );
-        }
-        for value in ["0", "1001", "-1", "1.5", "many", " 2", ""] {
-            assert_eq!(
-                Key::BackupKeepRemote
-                    .validate(value)
-                    .unwrap_err()
-                    .to_string(),
-                "backup_keep_remote must be a number from 1 to 1000"
-            );
+    }
+
+    #[test]
+    fn gfs_retention_keys_have_no_defaults_and_expected_env_vars() {
+        for (key, env_var) in [
+            (Key::BackupKeepDaily, "HOLO_BACKUP_KEEP_DAILY"),
+            (Key::BackupKeepWeekly, "HOLO_BACKUP_KEEP_WEEKLY"),
+            (Key::BackupKeepMonthly, "HOLO_BACKUP_KEEP_MONTHLY"),
+        ] {
+            assert_eq!(key.default_value(), None);
+            assert_eq!(key.env_var(), env_var);
         }
     }
 

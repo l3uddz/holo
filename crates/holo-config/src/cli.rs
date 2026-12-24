@@ -55,6 +55,7 @@ fn set(config: &mut Config, key: Key, value: &str) -> Result<()> {
     );
     warn_if_overridden(config, key);
     warn_if_zero_local_without_remote(config, key);
+    warn_if_all_remote_retention_zero(config, key);
     Ok(())
 }
 
@@ -66,6 +67,7 @@ fn unset(config: &mut Config, key: Key) -> Result<()> {
     }
     warn_if_overridden(config, key);
     warn_if_zero_local_without_remote(config, key);
+    warn_if_all_remote_retention_zero(config, key);
     Ok(())
 }
 
@@ -248,5 +250,30 @@ fn warn_if_zero_local_without_remote(config: &Config, key: Key) {
         .is_some_and(|value| value.parse::<u16>() == Ok(0));
     if zero_local && config.get(Key::BackupRemote).is_none() {
         warn!("backup_remote is required for `holo backup create` while backup_keep_local is 0");
+    }
+}
+
+fn warn_if_all_remote_retention_zero(config: &Config, key: Key) {
+    const REMOTE_KEYS: [Key; 4] = [
+        Key::BackupKeepRemote,
+        Key::BackupKeepDaily,
+        Key::BackupKeepWeekly,
+        Key::BackupKeepMonthly,
+    ];
+    if !REMOTE_KEYS.contains(&key) {
+        return;
+    }
+    let all_zero = REMOTE_KEYS.into_iter().all(|remote_key| {
+        config
+            .get(remote_key)
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(0)
+            == 0
+    });
+    if all_zero {
+        warn!(
+            "at least one of backup_keep_remote, backup_keep_daily, backup_keep_weekly, \
+             or backup_keep_monthly must be at least 1 for remote backups"
+        );
     }
 }
