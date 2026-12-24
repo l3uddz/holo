@@ -12,6 +12,7 @@ use tar::{Builder, EntryType, Header};
 use tracing::warn;
 
 use crate::walk::{self, Entry, Padded};
+use crate::xattr::{list_xattr_names, read_xattr_value};
 
 pub(crate) const HEX_XATTR_PREFIX: &str = "HOLO.xattr.hex.";
 
@@ -420,8 +421,6 @@ impl io::Read for SparseReader<'_> {
     }
 }
 
-const XATTR_ATTEMPTS: usize = 8;
-
 fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
     let mtime = precise_time(meta.mtime(), meta.mtime_nsec());
     let names = list_xattr_names(path)?;
@@ -454,74 +453,6 @@ fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
         skipped,
         vanished,
     })
-}
-
-pub(crate) fn list_xattr_names(path: &Path) -> Result<Vec<u8>> {
-    for _ in 0..XATTR_ATTEMPTS {
-        let size = match rustix::fs::llistxattr_query(path) {
-            Ok(size) => size,
-            Err(Errno::NOTSUP) => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err).with_context(|| format!("list attributes of {}", path.display()));
-            }
-        };
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut names = vec![0; size];
-        match rustix::fs::llistxattr(path, names.as_mut_slice()) {
-            Ok(count) => {
-                names.truncate(count);
-                return Ok(names);
-            }
-            Err(Errno::RANGE) => {}
-            Err(Errno::NOTSUP) => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err).with_context(|| format!("list attributes of {}", path.display()));
-            }
-        }
-    }
-    anyhow::bail!(
-        "extended attributes of {} kept changing while read",
-        path.display()
-    )
-}
-
-pub(crate) fn read_xattr_value(
-    path: &Path,
-    name: impl AsRef<std::ffi::OsStr>,
-) -> Result<Option<Vec<u8>>> {
-    let name = name.as_ref();
-    read_xattr_with(
-        || rustix::fs::lgetxattr_query(path, name),
-        |buf| rustix::fs::lgetxattr(path, name, buf),
-        || format!("attribute {} of {}", name.to_string_lossy(), path.display()),
-    )
-}
-
-fn read_xattr_with(
-    mut query: impl FnMut() -> std::result::Result<usize, Errno>,
-    mut read: impl FnMut(&mut [u8]) -> std::result::Result<usize, Errno>,
-    label: impl Fn() -> String,
-) -> Result<Option<Vec<u8>>> {
-    for _ in 0..XATTR_ATTEMPTS {
-        let size = match query() {
-            Ok(size) => size,
-            Err(Errno::NODATA) => return Ok(None),
-            Err(err) => return Err(err).with_context(&label),
-        };
-        let mut value = vec![0; size];
-        match read(value.as_mut_slice()) {
-            Ok(count) => {
-                value.truncate(count);
-                return Ok(Some(value));
-            }
-            Err(Errno::RANGE) => {}
-            Err(Errno::NODATA) => return Ok(None),
-            Err(err) => return Err(err).with_context(&label),
-        }
-    }
-    anyhow::bail!("{} kept growing while read", label())
 }
 
 fn hex_bytes(value: &[u8]) -> Vec<u8> {
@@ -1011,52 +942,5 @@ mod tests {
         let dest = dir.path().join("restored");
         crate::extract::unpack(compressed.as_slice(), &dest, remap).unwrap();
         assert_eq!(fs::read(dest.join("unaligned.bin")).unwrap(), expected);
-    }
-
-    #[test]
-    fn xattr_read_retries_erange_and_skips_enodata() {
-        let mut attempts = 0;
-        let value = read_xattr_with(
-            || {
-                attempts += 1;
-                Ok(if attempts == 1 { 2 } else { 5 })
-            },
-            |buf| {
-                if buf.len() < 5 {
-                    Err(Errno::RANGE)
-                } else {
-                    buf[..5].copy_from_slice(b"hello");
-                    Ok(5)
-                }
-            },
-            || "attribute user.test of /app/file".to_owned(),
-        )
-        .unwrap();
-        assert_eq!(attempts, 2);
-        assert_eq!(value.as_deref(), Some(b"hello".as_slice()));
-
-        // Vanished attribute during query or read returns Ok(None).
-        assert_eq!(
-            read_xattr_with(|| Err(Errno::NODATA), |_| Ok(0), || "x".to_owned()).unwrap(),
-            None
-        );
-        assert_eq!(
-            read_xattr_with(|| Ok(4), |_| Err(Errno::NODATA), || "x".to_owned()).unwrap(),
-            None
-        );
-
-        // Unbounded ERANGE fails after XATTR_ATTEMPTS.
-        let mut tries = 0;
-        let err = read_xattr_with(
-            || {
-                tries += 1;
-                Ok(4)
-            },
-            |_| Err(Errno::RANGE),
-            || "attribute user.grow of /app/file".to_owned(),
-        )
-        .unwrap_err();
-        assert_eq!(tries, XATTR_ATTEMPTS);
-        assert!(err.to_string().contains("kept growing"), "{err}");
     }
 }

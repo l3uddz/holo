@@ -25,6 +25,7 @@ mod stops;
 mod table;
 mod verify;
 mod walk;
+mod xattr;
 
 use std::io::Write as _;
 use std::path::PathBuf;

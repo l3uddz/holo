@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::scan::{detect_nested_boundaries, find_leftover_stages, read_entry_names};
-use crate::archive::{list_xattr_names, read_xattr_value};
 use crate::extract::{clear_inherited_acl, directory, remove};
 use crate::helper::{copy_blocks, hex};
 use crate::manifest::private_dir;
+use crate::xattr::{list_xattr_names, read_xattr_value};
 
 const SUBDIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
