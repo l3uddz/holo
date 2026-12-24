@@ -1606,6 +1606,60 @@ mod tests {
         assert!(app2.overlay.is_none());
     }
 
+    #[test]
+    fn remote_change_before_first_local_facts_invalidates_pending_confirmation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let backups = Backups::new(move || {
+            let loc = if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                "remote-a:backups/host/repo"
+            } else {
+                "remote-b:backups/host/repo"
+            };
+            Ok(Some(RemoteList {
+                location: loc.into(),
+                runs: vec![RemoteRun {
+                    name: REMOTE.into(),
+                    state: LocalRunState::Complete,
+                    apps: 1,
+                    bytes: 1024,
+                }],
+            }))
+        });
+        let mut app = App {
+            show_backups: true,
+            focus: Pane::Backups,
+            backups,
+            ..example()
+        };
+        assert!(app.backups.facts.is_none());
+        app.backups.request_remote();
+        app.backups.wait_for_remote();
+
+        // Start a refresh that will return remote-b, then open `x` confirmation
+        // against remote-a before remote-b finishes arriving.
+        app.backups.request_remote();
+        select_run(&mut app, REMOTE);
+        send(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Some(Overlay::Confirm { .. })));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.backups.listing() {
+            assert!(Instant::now() < deadline, "remote listing timed out");
+            app.poll_remote();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.overlay.is_none(),
+            "stale confirmation for remote-a must close once remote-b listing completes"
+        );
+        assert_eq!(app.hint.as_deref(), Some(crate::app::REPO_CHANGED));
+    }
+
     fn view(names: &[&str]) -> Overview {
         Overview {
             docker_available: true,

@@ -15,6 +15,7 @@ use crate::palette::Catalog;
 use crate::refresh::Snapshot;
 
 pub(crate) const SELECT_RUN: &str = "Select a backup run first.";
+pub(crate) const REPO_CHANGED: &str = "Backup repository changed; action cancelled.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pane {
@@ -167,9 +168,7 @@ impl App {
         let mismatched = self
             .backups
             .poll_remote_with(filter.as_deref(), self.show_backups);
-        if mismatched {
-            self.invalidate_stale_backup_overlay(true);
-        }
+        self.invalidate_stale_backup_overlay(mismatched);
         mismatched
     }
 
@@ -187,7 +186,7 @@ impl App {
         };
         if stale {
             self.overlay = None;
-            self.hint = Some("Backup repository changed; action cancelled.".into());
+            self.hint = Some(REPO_CHANGED.into());
         }
     }
 

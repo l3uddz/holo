@@ -29,7 +29,7 @@ use holo_config::Config;
 use tracing::subscriber::{NoSubscriber, set_default};
 
 use crate::action::{Action, BackupTarget};
-use crate::app::{App, Effect};
+use crate::app::{App, Effect, REPO_CHANGED};
 use crate::output::Status;
 use crate::refresh::Refresh;
 use crate::runner::Runner;
@@ -183,10 +183,12 @@ fn verify_live_backup_target(action: &Action, app: &mut App, refresh: &Refresh) 
     let Some(expected) = &action.backup_target else {
         return true;
     };
-    if Config::load().is_ok_and(|config| backup_target_matches_config(expected, &config)) {
-        return true;
-    }
-    app.hint = Some("Backup repository changed; action cancelled.".into());
+    let hint = match Config::load() {
+        Ok(config) if backup_target_matches_config(expected, &config) => return true,
+        Ok(_) => REPO_CHANGED,
+        Err(_) => "Could not read configuration; action cancelled.",
+    };
+    app.hint = Some(hint.into());
     refresh.request();
     if app.show_backups {
         app.backups.request_remote();

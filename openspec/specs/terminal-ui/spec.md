@@ -625,6 +625,12 @@ In the backups view, `c` SHALL run `holo backup create`, `u` SHALL run `holo bac
 - **THEN** the footer says that the run is incomplete and runs no command
 - **AND** pressing `x` asks for confirmation to remove the incomplete run
 
+#### Scenario: Repository change cancels pending run menus and confirmations
+
+- **GIVEN** a run action menu or confirmation is open in the backups view
+- **WHEN** `backup_remote`, `backup_dir`, `hostname`, or `backup_keep_local` changes the target repository before the action runs
+- **THEN** the screen cancels the stale menu or confirmation and runs no command against the new repository
+
 ### Requirement: Template questions from the screen
 
 The screen SHALL run `docker new` with `--template`, and `docker configure`, with direct terminal access, so holo can ask the questions of a template.

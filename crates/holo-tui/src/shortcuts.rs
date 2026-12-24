@@ -3,7 +3,7 @@
 use ratatui::widgets::ListState;
 
 use crate::action::{Action, CHECK_ID, Destination};
-use crate::app::{App, Effect, Overlay, Palette, Pane, SELECT_RUN};
+use crate::app::{App, Effect, Overlay, Palette, Pane, REPO_CHANGED, SELECT_RUN};
 use crate::form::FieldValue;
 use crate::menu::RunAction;
 
@@ -66,7 +66,7 @@ pub(crate) fn dispatch(app: &mut App, action: Action) -> Effect {
         .as_ref()
         .is_some_and(|target| !app.backups.target_matches(target))
     {
-        app.hint = Some("Backup repository changed; action cancelled.".into());
+        app.hint = Some(REPO_CHANGED.into());
         return Effect::Refresh;
     }
     match action.destination {
