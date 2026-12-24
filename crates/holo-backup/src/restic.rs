@@ -214,11 +214,19 @@ fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
     if !looks_like_shim {
         return Ok(canonical);
     }
-    let output = Command::new("mise")
-        .args(["which", "restic"])
+    let mut cmd = Command::new("mise");
+    cmd.args(["which", "restic"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if env::var_os("MISE_DATA_DIR").is_none()
+        && let Some(shims_dir) = candidate.parent()
+        && shims_dir.file_name() == Some(OsStr::new("shims"))
+        && let Some(mise_data) = shims_dir.parent()
+    {
+        cmd.env("MISE_DATA_DIR", mise_data);
+    }
+    let output = cmd
         .output()
         .context("resolve restic through `mise which restic`")?;
     ensure!(
