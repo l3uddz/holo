@@ -570,18 +570,26 @@ pub(crate) fn latest_app_parent(
 /// Refuses a non-empty local directory at `<backup_dir>/repo` that does not
 /// contain a Restic `config` file.
 pub(crate) fn check_local_repo_dir(repo_dir: &Path) -> Result<bool> {
-    if !repo_dir.exists() {
-        return Ok(false);
-    }
-    let meta = fs::symlink_metadata(repo_dir)
-        .with_context(|| format!("inspect {}", repo_dir.display()))?;
+    let meta = match fs::symlink_metadata(repo_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspect {}", repo_dir.display()));
+        }
+    };
     ensure!(
         meta.is_dir(),
         "{} exists and is not a directory",
         repo_dir.display()
     );
-    if repo_dir.join("config").is_file() {
-        return Ok(true);
+    let config_path = repo_dir.join("config");
+    match fs::metadata(&config_path) {
+        Ok(cfg_meta) if cfg_meta.is_file() => return Ok(true),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspect {}", config_path.display()));
+        }
     }
     let mut entries =
         fs::read_dir(repo_dir).with_context(|| format!("read {}", repo_dir.display()))?;
@@ -658,7 +666,7 @@ fn resolve_chunker_source(
     };
     let source_arg = source.restic_arg();
     if let Some(path) = source.local_path()
-        && !path.join("config").is_file()
+        && !check_local_repo_dir(path)?
     {
         return Ok(None);
     }

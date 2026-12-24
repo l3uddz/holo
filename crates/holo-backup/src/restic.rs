@@ -442,14 +442,16 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
 /// Masks all stored/overridden `holo env` secrets (from `config` and optional
 /// `extra_mask`), `password`, and any `RESTIC_PASSWORD` in one union-interval
 /// pass so overlapping secrets never leave exposed fragments, and scrubs raw
-/// `rclone.conf` line contents from rclone config parse diagnostics.
+/// `rclone.conf` parse lines, SAS URL parse diagnostics, and credential-bearing
+/// URLs (userinfo, query strings, fragments).
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
     password: &str,
     text: &str,
 ) -> String {
-    let scrubbed = redact_rclone_config_error(text);
+    let scrubbed_cfg = redact_rclone_config_error(text);
+    let scrubbed = redact_urls(&scrubbed_cfg);
     let env_pass = env::var("RESTIC_PASSWORD").unwrap_or_default();
     let mut secrets = config.secret_values();
     if let Some(extra) = extra_mask {
@@ -466,7 +468,11 @@ pub(crate) fn sanitize(
 
 fn redact_rclone_config_error(text: &str) -> std::borrow::Cow<'_, str> {
     let lower = text.to_ascii_lowercase();
-    if !lower.contains("could not parse line:") && !lower.contains("failed to load config file") {
+    if !lower.contains("could not parse line:")
+        && !lower.contains("failed to load config file")
+        && !lower.contains("failed to parse sas url:")
+        && !lower.contains("authorization:")
+    {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -480,10 +486,15 @@ fn redact_rclone_config_error(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn redact_rclone_config_line(line: &str) -> std::borrow::Cow<'_, str> {
     let lower = line.to_ascii_lowercase();
-    let parse_needle = "could not parse line:";
-    if let Some(idx) = lower.find(parse_needle) {
-        let end = idx + parse_needle.len();
-        return std::borrow::Cow::Owned(format!("{} <redacted>", &line[..end]));
+    for needle in [
+        "could not parse line:",
+        "failed to parse sas url:",
+        "authorization:",
+    ] {
+        if let Some(idx) = lower.find(needle) {
+            let end = idx + needle.len();
+            return std::borrow::Cow::Owned(format!("{} <redacted>", &line[..end]));
+        }
     }
     let load_needle = "failed to load config file";
     if let Some(start) = lower.find(load_needle)
@@ -499,6 +510,51 @@ fn redact_rclone_config_line(line: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Borrowed(line)
+}
+
+fn redact_urls(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("://") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let after_scheme = cursor + rel_sep + 3;
+        out.push_str(&text[cursor..after_scheme]);
+        let rest = &text[after_scheme..];
+        let body_len = rest
+            .bytes()
+            .position(|b| {
+                b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b'\\' | b'<' | b'>' | b')' | b']' | b'}')
+            })
+            .unwrap_or(rest.len());
+        redact_url_body(&rest[..body_len], &mut out);
+        cursor = after_scheme + body_len;
+    }
+    out.push_str(&text[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn redact_url_body(body: &str, out: &mut String) {
+    let q_pos = body.find(['?', '#']).unwrap_or(body.len());
+    let auth_and_path = &body[..q_pos];
+    let slash_pos = auth_and_path.find('/').unwrap_or(auth_and_path.len());
+    let authority = &auth_and_path[..slash_pos];
+    if let Some(at_pos) = authority.rfind('@') {
+        out.push_str("***@");
+        out.push_str(&authority[at_pos + 1..]);
+    } else {
+        out.push_str(authority);
+    }
+    out.push_str(&auth_and_path[slash_pos..]);
+    if let Some(rest) = body.get(q_pos..) {
+        if rest.starts_with('?') {
+            out.push_str("?<redacted>");
+        } else if rest.starts_with('#') {
+            out.push_str("#<redacted>");
+        }
+    }
 }
 
 fn is_safe_rclone_config_reason(lower_reason: &str) -> bool {
@@ -1893,5 +1949,26 @@ mod tests {
         // Payload commands passing empty stdout must never echo stdout secrets.
         let empty_err = format_primary_error(&config, "", b"", b"", false);
         assert_eq!(empty_err, "no diagnostic output");
+    }
+
+    #[test]
+    fn sanitize_redacts_sas_and_credential_bearing_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let sas_err = "CRITICAL: Failed to create file system for \"copy:foo\": failed to parse SAS URL: parse \"\\\"https://acct.blob.core.windows.net/c?sv=2022&sig=MYSECRET_SAS\\\"\": bad";
+        let scrubbed_sas = sanitize(&config, None, "", sas_err);
+        assert!(!scrubbed_sas.contains("MYSECRET_SAS"), "{scrubbed_sas}");
+        assert!(
+            scrubbed_sas.ends_with("failed to parse SAS URL: <redacted>"),
+            "{scrubbed_sas}"
+        );
+
+        let webdav_err = "Propfind \"https://user:p@ss@127.0.0.1:1/dav?token=MYSECRET_Q/foo\": dial tcp 127.0.0.1:1: connect: connection refused";
+        let scrubbed_wd = sanitize(&config, None, "", webdav_err);
+        assert_eq!(
+            scrubbed_wd,
+            "Propfind \"https://***@127.0.0.1:1/dav?<redacted>\": dial tcp 127.0.0.1:1: connect: connection refused"
+        );
     }
 }

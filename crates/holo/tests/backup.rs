@@ -4891,14 +4891,16 @@ fn retagged_run_timestamp_cannot_inspect_or_displace_healthy_backup() {
 fn failed_dump_without_stderr_never_leaks_archived_env_secret() {
     let fx = Fixture::new();
     let old_secret = "archived-dump-secret-918273";
+    // `ZZ_TOKEN` sorts last in `env.toml` (after fixture's `TOKEN`), so stdout
+    // fallback on an empty-stderr dump failure would have echoed this exact line.
     fx.holo()
-        .args(["env", "set", "API_TOKEN", old_secret])
+        .args(["env", "set", "ZZ_TOKEN", old_secret])
         .assert()
         .success();
     fx.create_at(FIRST_RUN).assert().success();
     // Rotate the secret so current config masking cannot catch the archived value.
     fx.holo()
-        .args(["env", "set", "API_TOKEN", "rotated-new-token"])
+        .args(["env", "set", "ZZ_TOKEN", "rotated-new-token"])
         .assert()
         .success();
 
@@ -4926,6 +4928,11 @@ fn failed_dump_without_stderr_never_leaks_archived_env_secret() {
     fs::remove_file(&wrapper).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("no diagnostic output"),
+        "expected empty-stderr dump failure diagnostic: {stderr}"
+    );
     assert!(
         !stderr.contains(old_secret) && !stdout.contains(old_secret),
         "archived secret leaked on dump failure:\nstderr={stderr}\nstdout={stdout}"
@@ -4965,12 +4972,49 @@ fn malformed_rclone_config_never_leaks_credentials_in_diagnostics() {
         !up_err.contains(rclone_cred),
         "rclone.conf secret leaked in `-v backup upload`: {up_err}"
     );
+
+    // Backend SAS URL parse errors must not expose signatures.
+    let sas_sig = "azure-sas-secret-sig-7741";
+    fx.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = azureblob\nsas_url = \"https://acct.blob.core.windows.net/c?sv=2022&sig={sas_sig}\"\n"
+        ),
+    );
+    let sas_out = fx
+        .remote()
+        .args(["-v", "backup", "ls", "--remote"])
+        .output()
+        .unwrap();
+    let sas_err = String::from_utf8_lossy(&sas_out.stderr);
+    assert_eq!(sas_out.status.code(), Some(1), "{sas_err}");
+    assert!(
+        !sas_err.contains(sas_sig),
+        "Azure SAS signature leaked in diagnostics: {sas_err}"
+    );
+
+    // Backend WebDAV URL errors must not expose query tokens or userinfo.
+    let wd_token = "webdav-query-secret-9921";
+    fx.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = webdav\nurl = https://user:wdpass@127.0.0.1:1/dav?token={wd_token}\n"
+        ),
+    );
+    let wd_out = fx
+        .remote()
+        .args(["-v", "backup", "ls", "--remote"])
+        .output()
+        .unwrap();
+    let wd_err = String::from_utf8_lossy(&wd_out.stderr);
+    assert_eq!(wd_out.status.code(), Some(1), "{wd_err}");
+    assert!(
+        !wd_err.contains(wd_token) && !wd_err.contains("wdpass"),
+        "WebDAV URL secret leaked in diagnostics: {wd_err}"
+    );
 }
 
-#[test]
-fn manifest_verification_error_refuses_destructive_remote_tag_repair() {
-    let fx = seed_two_mirrored_two_app_runs();
-    // Damage FIRST_RUN's remote `bytes:` tag (same canonical_id, mismatched summary tag).
+fn damage_remote_first_run_bytes_tag(fx: &Fixture) -> String {
     let snaps: serde_json::Value =
         serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
             .unwrap();
@@ -5002,30 +5046,106 @@ fn manifest_verification_error_refuses_destructive_remote_tag_repair() {
             "bytes:999999999",
         ],
     );
+    // Return the exact post-retag snapshot ID so assertions prove it was never forgotten.
+    find_run_config_snapshot_id(fx, &fx.remote_repo("host"), FIRST_RUN)
+}
 
-    // Fail SECOND_RUN's local manifest dump once so verification fails before copy.
-    let second_local_cfg = find_run_config_snapshot_id(&fx, &fx.local_repo(), SECOND_RUN);
-    let wrapper = write_fail_once_dump_wrapper(&fx, &second_local_cfg, "fail-second-for-repair");
-    let up = fx.remote().args(["backup", "upload"]).output().unwrap();
-    let up_err = String::from_utf8_lossy(&up.stderr);
-    fs::remove_file(&wrapper).unwrap();
-    assert_eq!(up.status.code(), Some(1), "{up_err}");
+#[test]
+fn manifest_verification_error_refuses_destructive_remote_tag_repair() {
+    // Variant 1: local manifest dump failure on SECOND_RUN refuses remote tag repair on FIRST_RUN.
+    let fx_local = seed_two_mirrored_two_app_runs();
+    let damaged_local_case_id = damage_remote_first_run_bytes_tag(&fx_local);
+    let second_local_cfg =
+        find_run_config_snapshot_id(&fx_local, &fx_local.local_repo(), SECOND_RUN);
+    let wrapper1 =
+        write_fail_once_dump_wrapper(&fx_local, &second_local_cfg, "fail-second-local-repair");
+    let up1 = fx_local
+        .remote()
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let up1_err = String::from_utf8_lossy(&up1.stderr);
+    fs::remove_file(&wrapper1).unwrap();
+    assert_eq!(up1.status.code(), Some(1), "{up1_err}");
     assert!(
-        up_err.contains("refusing to repair remote config snapshot"),
-        "{up_err}"
+        up1_err.contains("refusing to repair remote config snapshot"),
+        "{up1_err}"
     );
-    // FIRST_RUN's remote config snapshot must still exist (was never forgotten).
-    let remote_after: serde_json::Value =
-        serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
-            .unwrap();
+    assert_eq!(
+        find_run_config_snapshot_id(&fx_local, &fx_local.remote_repo("host"), FIRST_RUN),
+        damaged_local_case_id
+    );
+
+    // Variant 2 (Codex R14 B1): remote manifest dump failure on SECOND_RUN also
+    // refuses destructive remote tag repair on FIRST_RUN, keeping the exact snapshot ID.
+    let fx_remote = seed_two_mirrored_two_app_runs();
+    let damaged_remote_case_id = damage_remote_first_run_bytes_tag(&fx_remote);
+    let second_remote_cfg =
+        find_run_config_snapshot_id(&fx_remote, &fx_remote.remote_repo("host"), SECOND_RUN);
+    let wrapper2 =
+        write_fail_once_dump_wrapper(&fx_remote, &second_remote_cfg, "fail-second-remote-repair");
+    let up2 = fx_remote
+        .remote()
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let up2_err = String::from_utf8_lossy(&up2.stderr);
+    fs::remove_file(&wrapper2).unwrap();
+    assert_eq!(up2.status.code(), Some(1), "{up2_err}");
     assert!(
-        remote_after.as_array().unwrap().iter().any(|s| {
-            let tags = s["tags"].as_array().unwrap();
-            tags.iter().any(|t| t == "kind:config")
-                && tags.iter().any(|t| t == &format!("run:{FIRST_RUN}"))
-        }),
-        "FIRST_RUN remote config was deleted despite verification error: {remote_after}"
+        up2_err.contains("refusing to repair remote config snapshot"),
+        "{up2_err}"
     );
+    assert_eq!(
+        find_run_config_snapshot_id(&fx_remote, &fx_remote.remote_repo("host"), FIRST_RUN),
+        damaged_remote_case_id
+    );
+}
+
+#[test]
+fn inaccessible_local_repo_fails_upload_without_deleting_conflicting_remote() {
+    let fx1 = Fixture::new();
+    fx1.remote_create_at(FIRST_RUN).assert().success();
+    fx1.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_REMOTE", "5")
+        .assert()
+        .success();
+
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    fx2.create_at(FIRST_RUN).assert().success();
+    fx2.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = alias\nremote = {}/remote\n",
+            fx1.path("").display()
+        ),
+    );
+
+    // Remove traversal permission from fx2's backup_dir so `backup_dir/repo` is
+    // inaccessible (EACCES) rather than confirmed absent.
+    let backups_dir = fx2.path("backups");
+    fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = fx2
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        !stderr.contains("no local runs of host"),
+        "EACCES was misclassified as absent local repo: {stderr}"
+    );
+    // Remote FIRST_RUN must NOT have been expired.
+    fx1.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
 }
 
 #[test]

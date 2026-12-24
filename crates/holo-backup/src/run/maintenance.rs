@@ -296,14 +296,18 @@ pub(crate) fn sync_local_to_remote(
         state::mark_prune_pending(config, true)?
     };
 
-    let initial_verify_error = plan.confirmed_remote.had_verification_error
-        || verified_local.had_verification_error
-        || has_cross_repo_conflict;
-    let remote_repair = if initial_verify_error {
-        RemoteRepair::Refused
-    } else {
-        RemoteRepair::Allowed
-    };
+    let (remote_repair, initial_verify_error) = resolve_remote_repair(
+        restic,
+        config,
+        &remote_arg,
+        &local_groups,
+        &remote_groups,
+        &plan,
+        &verified_local,
+        has_cross_repo_conflict,
+        host,
+        interrupt,
+    )?;
     let copy_outcome = copy_pending_runs(
         restic,
         config,
@@ -604,6 +608,69 @@ fn prepare_remote_groups(
 enum RemoteRepair {
     Allowed,
     Refused,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_remote_repair(
+    restic: &Restic,
+    config: &Config,
+    remote_arg: &str,
+    local_groups: &[GroupedRun],
+    remote_groups: &[GroupedRun],
+    plan: &PlannedRemoteSync,
+    verified_local: &VerifiedRuns,
+    has_cross_repo_conflict: bool,
+    host: &str,
+    interrupt: &Interrupt,
+) -> Result<(RemoteRepair, bool)> {
+    let mut verify_error = plan.confirmed_remote.had_verification_error
+        || verified_local.had_verification_error
+        || has_cross_repo_conflict;
+    if !verify_error
+        && needs_remote_config_repair(local_groups, remote_groups, &plan.sync_plan.uploads, host)
+    {
+        let pre_remote = verify_repo_runs(
+            restic,
+            config,
+            remote_arg,
+            remote_groups,
+            host,
+            Some(interrupt),
+        )?;
+        verify_error |= pre_remote.had_verification_error;
+    }
+    let repair = if verify_error {
+        RemoteRepair::Refused
+    } else {
+        RemoteRepair::Allowed
+    };
+    Ok((repair, verify_error))
+}
+
+fn needs_remote_config_repair(
+    local_groups: &[GroupedRun],
+    remote_groups: &[GroupedRun],
+    uploads: &[String],
+    host: &str,
+) -> bool {
+    uploads.iter().any(|run_time| {
+        let Some(local_cfg) = local_groups
+            .iter()
+            .find(|g| g.host == host && g.time == *run_time)
+            .and_then(|g| g.config.as_ref())
+        else {
+            return false;
+        };
+        let Some(remote_cfg) = remote_groups
+            .iter()
+            .find(|g| g.host == host && g.time == *run_time)
+            .and_then(|g| g.config.as_ref())
+        else {
+            return false;
+        };
+        remote_cfg.canonical_id() == local_cfg.canonical_id()
+            && !repo::config_matches(local_cfg, remote_cfg)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
