@@ -170,7 +170,9 @@ Cargo workspace; run commands from the repository root.
   resolution for config, data and state homes).
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
-  macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
+  macros, plus `write_rows` to align the columns of command results and
+  `stdout` / `QuietPipe` so user-facing stdout writes stop quietly on broken
+  pipes. `progress.rs` draws the progress line for long steps and writes
   the periodic detail lines when stderr goes to a log.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
   `Secret` type that never prints, and `api_origin` for debug-only test origins.

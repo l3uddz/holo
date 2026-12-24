@@ -13,7 +13,6 @@ mod plugins;
 mod release;
 mod update;
 
-use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -24,7 +23,7 @@ pub use crate::plugins::{is_plugin_name, plugin_path};
 
 /// Prints aligned columns to stdout.
 pub(crate) fn print_table(rows: &[Vec<String>]) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     holo_log::write_rows(&mut out, rows).context("failed to write to stdout")
 }
 

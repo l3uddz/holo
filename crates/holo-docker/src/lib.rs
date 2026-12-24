@@ -35,7 +35,7 @@ use holo_docker_core::{
 };
 use holo_templates::{community, infra, repos, scaffold, template_folder};
 
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -725,7 +725,7 @@ fn list_json(selected: &[Selected]) -> Result<()> {
             });
         }
     }
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     serde_json::to_writer_pretty(&mut out, &entries).context("failed to write JSON to stdout")?;
     writeln!(out)?;
     Ok(())
@@ -736,7 +736,7 @@ fn list_json(selected: &[Selected]) -> Result<()> {
 /// disabled, since `up` starts none of them.
 fn list(selected: &[Selected]) -> Result<()> {
     let several = selected.len() > 1;
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     for stack in selected {
         let stack_enabled = stack.is_enabled();
         if !stack_enabled {

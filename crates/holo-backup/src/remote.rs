@@ -2,7 +2,7 @@
 //! `holo backup prune` over Restic repositories.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -502,7 +502,7 @@ fn write_ls_output(
         .iter()
         .map(|row| row.bytes)
         .fold(0, u64::saturating_add);
-    let mut stdout = io::stdout().lock();
+    let mut stdout = holo_log::stdout();
     if json {
         let payload = LsJson {
             runs: rows,

@@ -77,7 +77,7 @@ fn unset(config: &mut Config, key: Key) -> Result<()> {
 ///
 /// Returns an error when a value is invalid or unset, or the file cannot be saved.
 pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     match args
         .command
         .as_ref()

@@ -6,7 +6,7 @@
 
 pub mod guidance;
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -95,7 +95,7 @@ pub fn run(args: &AgentArgs, config: &Config, version: &str) -> Result<ExitCode>
             ExitCode::FAILURE
         });
     }
-    write(args, config, version, &mut io::stdout().lock())?;
+    write(args, config, version, &mut holo_log::stdout())?;
     Ok(ExitCode::SUCCESS)
 }
 

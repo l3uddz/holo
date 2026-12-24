@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{ErrorKind, Write as _};
 use std::path::{self, Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::str::FromStr;
@@ -264,7 +264,7 @@ impl UnitFiles {
     }
 
     fn show(&self, config: &Config) -> Result<()> {
-        let mut stdout = io::stdout().lock();
+        let mut stdout = holo_log::stdout();
         let schedule = self.installed()?;
         let notify = config.get(Key::BackupNotify).unwrap_or("off");
         if let Some(schedule) = schedule

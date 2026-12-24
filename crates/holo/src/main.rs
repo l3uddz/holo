@@ -7,7 +7,7 @@
 mod plugin;
 
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -210,8 +210,7 @@ fn write_completions(shell: Shell) -> Result<()> {
     let mut command = without_hidden(&Cli::command());
     command.build();
     clap_complete::generate(shell, &mut command, "holo", &mut buf);
-    io::stdout()
-        .lock()
+    holo_log::stdout()
         .write_all(&buf)
         .context("failed to write completions to stdout")
 }

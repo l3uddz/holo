@@ -130,7 +130,7 @@ struct PsEntry {
 pub(crate) fn ps(config: &Config, selected: &[Selected], json: bool) -> Result<()> {
     let containers = list_managed(config, &[], &Interrupt::noop())?;
     let entries = ps_entries(selected, &containers);
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     if json {
         serde_json::to_writer_pretty(&mut out, &entries)
             .context("failed to write JSON to stdout")?;

@@ -120,6 +120,16 @@ holo SHALL report a failed command as one error line on stderr, with its context
 - **WHEN** the user runs any holo command
 - **THEN** holo fails with an error that names the file and the variable, without its value
 
+### Requirement: Broken pipe on stdout
+
+When a downstream reader closes stdout before a built-in command finishes writing results, holo SHALL stop writing to stdout without printing a broken-pipe error on stderr and SHALL preserve the command's normal exit status.
+
+#### Scenario: Downstream pipe closes stdout early
+
+- **GIVEN** a built-in command that writes results to stdout, such as `holo backup show latest` or `holo completions bash`
+- **WHEN** the reader closes stdout before all output is read, such as piping into `head -n 1`
+- **THEN** holo writes no broken-pipe error to stderr and preserves its normal exit status
+
 ### Requirement: Message icons
 
 At the default level and with `-q`, each log line SHALL start with the icon of its kind, a space, and the message: `→` for a step that starts, `✓` for a step that finished, `·` for a note such as a skipped step, `!` for a warning and `✗` for an error. A detail of the line before it, such as one item of a numbered list, SHALL have no icon and SHALL be indented by four spaces.

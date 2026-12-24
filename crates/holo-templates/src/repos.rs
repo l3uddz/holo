@@ -830,7 +830,7 @@ fn add_rows(
 }
 
 fn write_rows(rows: Vec<Row>, json: bool) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     if json {
         serde_json::to_writer_pretty(&mut out, &rows).context("failed to write JSON to stdout")?;
         writeln!(out).context("failed to write to stdout")
