@@ -6,14 +6,14 @@ use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_sys::process::{CancelHandle, kill_group, wait_exited_nowait};
 use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, Signal};
+use rustix::process::{Pid, Signal, kill_process};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use signal_hook::low_level;
@@ -22,6 +22,8 @@ use tracing::warn;
 use crate::{proc, stops};
 
 const WATCHED: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
+const UNLOCK_GRACE: Duration = Duration::from_secs(15);
+const POLL_STEP: Duration = Duration::from_millis(50);
 
 /// A backup or restore command stopped by a signal.
 #[derive(Debug)]
@@ -101,6 +103,9 @@ struct State {
     cancelled: AtomicBool,
     aborted: AtomicBool,
     children: Mutex<BTreeMap<String, u32>>,
+    host_restic: Mutex<Option<Pid>>,
+    bridges: Mutex<BTreeMap<u64, Pid>>,
+    next_bridge_id: AtomicU64,
     rclone: Mutex<Option<Pid>>,
     next_probe_id: AtomicU64,
     probes: Mutex<Vec<(u64, CancelHandle)>>,
@@ -138,10 +143,10 @@ impl Interrupt {
                 thread_state.cancelled.store(true, Ordering::Release);
                 cancel_probes(&thread_state);
                 cancel_rclone(&thread_state, signal);
-                let helper_state = Arc::clone(&thread_state);
-                let helper_env = env.clone();
+                let worker_state = Arc::clone(&thread_state);
+                let worker_env = env.clone();
                 cancel_worker = Some(std::thread::spawn(move || {
-                    cancel_helpers(&helper_env, &helper_state);
+                    graceful_shutdown(&worker_env, &worker_state, UNLOCK_GRACE);
                 }));
             }
             if let Some(worker) = cancel_worker {
@@ -188,7 +193,7 @@ impl Interrupt {
 
     pub(crate) fn abort_helpers(&self, config: &Config) {
         self.state.aborted.store(true, Ordering::Release);
-        cancel_helpers(&config.preference_exports(), &self.state);
+        cancel_helpers(&config.preference_exports(), &self.state, false);
     }
 
     pub(crate) fn spawn<'a>(
@@ -213,11 +218,59 @@ impl Interrupt {
         ))
     }
 
+    /// Spawns a host-side `restic` process tracked separately so Ctrl-C
+    /// signals only the `restic` PID first, allowing Restic to release its
+    /// repository lock cleanly while its `rclone` child stays alive.
+    #[allow(dead_code)]
+    pub(crate) fn spawn_restic(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
+        let mut tracked = self
+            .state
+            .host_restic
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restic tracker failed"))?;
+        self.check()?;
+        let child = command.spawn().context("run restic")?;
+        *tracked = Some(Pid::from_child(&child));
+        Ok((
+            child,
+            Ticket {
+                interrupt: self,
+                child: TrackedChild::Restic,
+            },
+        ))
+    }
+
+    /// Spawns a bridge `rclone serve restic --stdio` process tracked in the
+    /// multi-child bridge table. Kept alive while Restic handles `SIGINT` so
+    /// remote locks are released cleanly.
+    #[allow(dead_code)]
+    pub(crate) fn spawn_bridge(&self, command: &mut Command) -> Result<(Child, BridgeTicket<'_>)> {
+        let mut bridges = self
+            .state
+            .bridges
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bridge tracker failed"))?;
+        let child = command.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("rclone is missing. Install rclone or unset backup_remote")
+            } else {
+                anyhow::Error::new(err).context("run rclone")
+            }
+        })?;
+        let id = self.state.next_bridge_id.fetch_add(1, Ordering::Relaxed);
+        bridges.insert(id, Pid::from_child(&child));
+        Ok((
+            child,
+            BridgeTicket {
+                interrupt: self,
+                id,
+            },
+        ))
+    }
+
     /// Prevents the rclone command that has `stop` from starting, or stops
     /// it when it runs.
     pub(crate) fn stop_rclone(&self, stop: &Stop) {
-        // A spawn reads `stop` while it holds the tracker lock that
-        // `cancel_rclone` takes, so it either sees `stop` or is tracked.
         stop.0.store(true, Ordering::Release);
         cancel_rclone(&self.state, SIGTERM);
     }
@@ -352,6 +405,58 @@ fn cancel_rclone(state: &State, signal: i32) {
     }
 }
 
+fn signal_host_restic(state: &State, signal: Signal) {
+    if let Ok(tracked) = state.host_restic.lock()
+        && let Some(pid) = *tracked
+    {
+        // Signal only the restic PID (not its process group) so any rclone
+        // subprocess spawned by restic stays alive while restic unlocks.
+        let _ = kill_process(pid, signal);
+    }
+}
+
+fn signal_bridges(state: &State, signal: Signal) {
+    if let Ok(bridges) = state.bridges.lock() {
+        for &pid in bridges.values() {
+            kill_group(pid, signal);
+        }
+    }
+}
+
+fn has_active_restic(state: &State) -> bool {
+    let helper_active = state
+        .children
+        .lock()
+        .is_ok_and(|children| !children.is_empty());
+    let host_active = state.host_restic.lock().is_ok_and(|pid| pid.is_some());
+    helper_active || host_active
+}
+
+/// Signals Restic (host PID and helper containers via `SIGINT`) first while
+/// keeping bridge `rclone` processes alive for up to `grace` so Restic can
+/// release its repository lock, then shuts down any remaining helpers/bridges.
+fn graceful_shutdown(env: &[(String, String)], state: &State, grace: Duration) {
+    signal_host_restic(state, Signal::INT);
+    cancel_helpers(env, state, true);
+    wait_for_restic_exit(state, grace);
+    if has_active_restic(state) {
+        if let Ok(tracked) = state.host_restic.lock()
+            && let Some(pid) = *tracked
+        {
+            kill_group(pid, Signal::KILL);
+        }
+        cancel_helpers(env, state, false);
+    }
+    signal_bridges(state, Signal::TERM);
+}
+
+fn wait_for_restic_exit(state: &State, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while has_active_restic(state) && Instant::now() < deadline {
+        std::thread::sleep(POLL_STEP);
+    }
+}
+
 /// Closing a terminal under an interactive shell such as bash can deliver two
 /// back-to-back SIGHUPs (kernel hangup followed by the shell signalling its
 /// jobs). Coalesce repeated SIGHUPs so graceful container restart still runs;
@@ -362,6 +467,12 @@ const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
 
 fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
     cancel_probes(state);
+    if let Ok(tracked) = state.host_restic.lock()
+        && let Some(pid) = *tracked
+    {
+        kill_group(pid, Signal::KILL);
+    }
+    signal_bridges(state, Signal::KILL);
     if let Ok(tracked) = state.rclone.lock()
         && let Some(pid) = *tracked
     {
@@ -407,9 +518,13 @@ fn stopped_at_once(signal: i32, journal: &Path) {
     }
 }
 
-fn cancel_helpers(env: &[(String, String)], state: &State) {
+fn cancel_helpers(env: &[(String, String)], state: &State, graceful: bool) {
     cancel_helpers_with(state, |name| {
-        proc::output(proc::docker_env(env).args(["kill", name])).is_ok()
+        if graceful {
+            proc::output(proc::docker_env(env).args(["kill", "--signal", "SIGINT", name])).is_ok()
+        } else {
+            proc::output(proc::docker_env(env).args(["kill", name])).is_ok()
+        }
     });
 }
 
@@ -425,10 +540,6 @@ fn cancel_helpers_with(state: &State, mut kill_container: impl FnMut(&str) -> bo
         if kill_container(&name) {
             continue;
         }
-        // The Docker client may still be starting the container. Kill its
-        // process group while holding `children` so the PID stays reserved,
-        // then retry `docker kill` once outside the lock in case the daemon
-        // created the container right before the client exited.
         if kill_tracked_group(state, &name, pid) {
             let _ = kill_container(&name);
         }
@@ -470,6 +581,7 @@ pub(crate) struct Ticket<'a> {
 
 enum TrackedChild<'a> {
     Helper(&'a str),
+    Restic,
     Rclone,
 }
 
@@ -495,10 +607,9 @@ impl Ticket<'_> {
     pub(crate) fn wait(self, mut child: Child) -> Result<ExitStatus> {
         let name = match self.child {
             TrackedChild::Helper(_) => "the backup helper",
+            TrackedChild::Restic => "restic",
             TrackedChild::Rclone => "rclone",
         };
-        // Keep the PID reserved until the signal handler releases the
-        // tracker lock and this ticket removes the child.
         let exited = wait_exited_nowait(&child);
         drop(self);
         let status = child.wait();
@@ -515,11 +626,41 @@ impl Drop for Ticket<'_> {
                     children.remove(name);
                 }
             }
+            TrackedChild::Restic => {
+                if let Ok(mut tracked) = self.interrupt.state.host_restic.lock() {
+                    *tracked = None;
+                }
+            }
             TrackedChild::Rclone => {
                 if let Ok(mut tracked) = self.interrupt.state.rclone.lock() {
                     *tracked = None;
                 }
             }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct BridgeTicket<'a> {
+    interrupt: &'a Interrupt,
+    id: u64,
+}
+
+#[allow(dead_code)]
+impl BridgeTicket<'_> {
+    pub(crate) fn wait(self, mut child: Child) -> Result<ExitStatus> {
+        let exited = wait_exited_nowait(&child);
+        drop(self);
+        let status = child.wait();
+        exited.context("wait for rclone bridge to exit")?;
+        status.context("reap rclone bridge")
+    }
+}
+
+impl Drop for BridgeTicket<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut bridges) = self.interrupt.state.bridges.lock() {
+            bridges.remove(&self.id);
         }
     }
 }
@@ -560,8 +701,6 @@ mod tests {
         let mut calls = 0;
         cancel_helpers_with(&state, |name| {
             calls += 1;
-            // Lock must be free during the blocking `docker kill` call so
-            // parallel worker threads can unregister finished helpers.
             let mut guard = state
                 .children
                 .try_lock()
@@ -569,8 +708,6 @@ mod tests {
             assert_eq!(guard.remove(name), Some(999_999));
             false
         });
-        // Because the helper finished and unregistered before re-check,
-        // neither `kill_group` nor a retry `docker kill` runs.
         assert_eq!(calls, 1);
     }
 
@@ -623,5 +760,41 @@ mod tests {
         assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(false));
         drop(interrupt);
         assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(true));
+    }
+
+    #[test]
+    fn graceful_shutdown_signals_restic_before_terminating_bridges() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let mut restic = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut bridge = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let state = Arc::new(State::default());
+        *state.host_restic.lock().unwrap() = Some(Pid::from_child(&restic));
+        state
+            .bridges
+            .lock()
+            .unwrap()
+            .insert(1, Pid::from_child(&bridge));
+
+        let wait_state = Arc::clone(&state);
+        let reaper = std::thread::spawn(move || {
+            let status = restic.wait().unwrap();
+            *wait_state.host_restic.lock().unwrap() = None;
+            status
+        });
+
+        graceful_shutdown(&[], &state, Duration::from_secs(2));
+        let restic_status = reaper.join().unwrap();
+        let bridge_status = bridge.wait().unwrap();
+        assert_eq!(restic_status.signal(), Some(Signal::INT.as_raw()));
+        assert_eq!(bridge_status.signal(), Some(Signal::TERM.as_raw()));
     }
 }

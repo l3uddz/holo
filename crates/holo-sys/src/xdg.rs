@@ -37,6 +37,12 @@ pub fn state_home(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     resolve(env, "XDG_STATE_HOME", ".local/state")
 }
 
+/// `$XDG_CACHE_HOME` when absolute, else `$HOME/.cache` when `HOME` is absolute.
+#[must_use]
+pub fn cache_home(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    resolve(env, "XDG_CACHE_HOME", ".cache")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

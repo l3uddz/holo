@@ -12,7 +12,7 @@ use tracing::debug;
 use crate::manifest::check_host_name;
 use crate::signals::{Interrupt, Stop, Ticket};
 
-const FILTERS: &[&str] = &[
+pub(crate) const FILTERS: &[&str] = &[
     "RCLONE_INCLUDE",
     "RCLONE_INCLUDE_FROM",
     "RCLONE_EXCLUDE",
@@ -67,6 +67,21 @@ pub(crate) fn host_path(remote: &str, host: &str) -> Result<String> {
     Ok(format!("{remote}{separator}{host}"))
 }
 
+/// Applies holo's sanitized `rclone` environment (removing disruptive
+/// filter/logging/backup-dir variables and adding Drive upload defaults) to
+/// `command` (either `rclone` itself or `restic`, which spawns `rclone`).
+pub(crate) fn apply_env(command: &mut Command, chunk_size: Option<&str>) {
+    for name in FILTERS {
+        command.env_remove(name);
+    }
+    if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
+        command.env(DRIVE_UPLOAD_LIMIT, value);
+    }
+    if let Some(size) = chunk_size {
+        command.env(DRIVE_CHUNK_SIZE, size);
+    }
+}
+
 fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -76,12 +91,7 @@ fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    for name in FILTERS {
-        command.env_remove(name);
-    }
-    if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
-        command.env(DRIVE_UPLOAD_LIMIT, value);
-    }
+    apply_env(&mut command, None);
     command
 }
 

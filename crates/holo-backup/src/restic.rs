@@ -1,0 +1,1301 @@
+//! Restic subprocess runner, binary validation, secret transport, and JSON models.
+
+use std::env;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt,
+};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use holo_config::Config;
+use holo_log::{Progress, Total, detail};
+use holo_sys::process::CancelHandle;
+use serde::Deserialize;
+use tempfile::TempDir;
+use tracing::debug;
+
+use crate::rclone;
+use crate::signals::{Interrupt, Ticket};
+
+/// Minimum supported `restic` release (`--exclude-xattr`, exit codes 10/11/12,
+/// and `RESTIC_FEATURES=device-id-for-hardlinks=true`).
+pub(crate) const MIN_VERSION: (u32, u32, u32) = (0, 18, 0);
+
+pub(crate) const EXIT_INCOMPLETE_BACKUP: i32 = 3;
+pub(crate) const EXIT_REPO_MISSING: i32 = 10;
+pub(crate) const EXIT_LOCKED: i32 = 11;
+pub(crate) const EXIT_WRONG_PASSWORD: i32 = 12;
+
+pub(crate) const PACK_SIZE_MIB: &str = "64";
+pub(crate) const COMPRESSION: &str = "auto";
+pub(crate) const RETRY_LOCK: &str = "30s";
+pub(crate) const HARDLINK_FEATURE: &str = "device-id-for-hardlinks=true";
+
+/// Inherited `RESTIC_*` variables stripped from every child `restic` command
+/// so user shell settings cannot conflict with holo's repository or password.
+pub(crate) const CONFLICTING_VARS: &[&str] = &[
+    "RESTIC_PASSWORD",
+    "RESTIC_PASSWORD_FILE",
+    "RESTIC_PASSWORD_COMMAND",
+    "RESTIC_FROM_PASSWORD",
+    "RESTIC_FROM_PASSWORD_FILE",
+    "RESTIC_FROM_PASSWORD_COMMAND",
+    "RESTIC_REPOSITORY",
+    "RESTIC_REPOSITORY_FILE",
+    "RESTIC_FROM_REPOSITORY",
+    "RESTIC_FROM_REPOSITORY_FILE",
+    "RESTIC_KEY_HINT",
+    "RESTIC_HOST",
+    "RESTIC_COMPRESSION",
+    "RESTIC_PACK_SIZE",
+    "RESTIC_IGNORE_CACHES",
+    "RESTIC_IGNORE_INODE",
+    "RESTIC_FEATURES",
+    "RESTIC_PROGRESS_FPS",
+    "RESTIC_READ_CONCURRENCY",
+];
+
+/// Validated `restic` runner ready for host-side repository operations.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct Restic {
+    bin: PathBuf,
+    password: String,
+    cache_dir: PathBuf,
+    drive_chunk_size: Option<&'static str>,
+}
+
+/// Snapshot metadata returned by `restic snapshots --json`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Snapshot {
+    pub id: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub original: Option<String>,
+    pub time: String,
+    pub hostname: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<SnapshotSummary>,
+}
+
+#[allow(dead_code)]
+impl Snapshot {
+    /// Persistent snapshot identity preserved across `restic tag`, `rewrite`,
+    /// and `copy`.
+    pub(crate) fn canonical_id(&self) -> &str {
+        self.original.as_deref().unwrap_or(&self.id)
+    }
+
+    pub(crate) fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|candidate| candidate == tag)
+    }
+
+    pub(crate) fn tag_value(&self, prefix: &str) -> Option<&str> {
+        self.tags.iter().find_map(|tag| tag.strip_prefix(prefix))
+    }
+}
+
+/// Summary block embedded in `restic snapshots --json` and `restic backup --json`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct SnapshotSummary {
+    #[serde(default)]
+    pub data_added: u64,
+    #[serde(default)]
+    pub data_added_packed: u64,
+    #[serde(default)]
+    pub total_files_processed: u64,
+    #[serde(default)]
+    pub total_bytes_processed: u64,
+}
+
+/// Result of a `restic backup --json` invocation (exit code 0 or 3).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct BackupResult {
+    pub exit_code: i32,
+    pub snapshot_id: Option<String>,
+    pub summary: SnapshotSummary,
+    pub errors: Vec<BackupErrorRecord>,
+}
+
+/// One `message_type: "error"` record emitted by `restic backup --json`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackupErrorRecord {
+    pub item: String,
+    pub message: String,
+}
+
+/// One node entry from `restic ls --json`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LsNode {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+struct RawStats {
+    total_size: u64,
+}
+
+/// RAII private directory (`0700`) holding ephemeral `0600` password files.
+#[allow(dead_code)]
+pub(crate) struct PasswordDir {
+    dir: TempDir,
+}
+
+#[allow(dead_code)]
+impl PasswordDir {
+    pub(crate) fn create() -> Result<Self> {
+        let dir = runtime_temp_dir("holo-restic-pass-")?;
+        Ok(Self { dir })
+    }
+
+    pub(crate) fn write_file(&self, name: &str, password: &str) -> Result<PathBuf> {
+        let path = self.dir.path().join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("create password file {}", path.display()))?;
+        file.write_all(password.as_bytes())
+            .context("write restic password file")?;
+        file.write_all(b"\n")
+            .context("write restic password file")?;
+        Ok(path)
+    }
+}
+
+/// Creates a mode-`0700` temporary directory under `$XDG_RUNTIME_DIR` when it
+/// exists and is owned by the current user, falling back to the system temp dir.
+pub(crate) fn runtime_temp_dir(prefix: &str) -> Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700));
+    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && is_owned_dir(&runtime)
+        && let Ok(dir) = builder.tempdir_in(&runtime)
+    {
+        return Ok(dir);
+    }
+    builder.tempdir().context("create private temporary folder")
+}
+
+fn is_owned_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw())
+}
+
+/// Finds `restic` on `PATH`, resolving `mise` shims to the real executable.
+pub(crate) fn find_binary() -> Result<PathBuf> {
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let candidate = env::split_paths(&path_var)
+        .map(|dir| dir.join("restic"))
+        .find(|path| {
+            fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .context("restic is missing from PATH; install static restic 0.18.0 or newer")?;
+    let resolved = unwrap_mise_shim(&candidate)?;
+    resolved
+        .canonicalize()
+        .with_context(|| format!("resolve restic binary {}", resolved.display()))
+}
+
+fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
+    let canonical = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.to_path_buf());
+    let looks_like_shim = candidate.to_string_lossy().contains("/mise/shims/")
+        || canonical
+            .file_name()
+            .is_some_and(|name| name == OsStr::new("mise"));
+    if !looks_like_shim {
+        return Ok(canonical);
+    }
+    let output = Command::new("mise")
+        .args(["which", "restic"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("resolve restic through `mise which restic`")?;
+    ensure!(
+        output.status.success(),
+        "`mise which restic` failed; install restic 0.18.0 or newer"
+    );
+    let resolved = String::from_utf8(output.stdout)
+        .context("invalid UTF-8 from `mise which restic`")?
+        .trim()
+        .to_owned();
+    ensure!(
+        !resolved.is_empty(),
+        "`mise which restic` returned an empty path"
+    );
+    Ok(PathBuf::from(resolved))
+}
+
+/// Parses `restic X.Y.Z ...` version output into `(major, minor, patch)`.
+pub(crate) fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
+    let token = output.split_whitespace().nth(1)?;
+    let core = token.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Runs `<bin> version` and checks that it meets [`MIN_VERSION`].
+pub(crate) fn check_version(bin: &Path, cancel: Option<&CancelHandle>) -> Result<(u32, u32, u32)> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version").stdin(Stdio::null());
+    let output = match cancel {
+        Some(handle) => handle.output(&mut cmd).context("run `restic version`")?,
+        None => cmd.output().context("run `restic version`")?,
+    };
+    ensure!(
+        output.status.success(),
+        "`restic version` failed ({})",
+        output.status
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = parse_version(&stdout)
+        .with_context(|| format!("could not parse restic version from `{}`", stdout.trim()))?;
+    ensure!(
+        version >= MIN_VERSION,
+        "holo requires restic {}.{}.{} or newer (found {}.{}.{})",
+        MIN_VERSION.0,
+        MIN_VERSION.1,
+        MIN_VERSION.2,
+        version.0,
+        version.1,
+        version.2
+    );
+    Ok(version)
+}
+
+/// Verifies that `path` is a statically linked Linux ELF binary (no `PT_INTERP`
+/// program header) using pure zero-unsafe Rust.
+pub(crate) fn ensure_static_elf(path: &Path, label: &str) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if env::var_os("HOLO_TEST_ALLOW_SCRIPT_HELPER").is_some_and(|v| v == "1") && is_script(path) {
+        return Ok(());
+    }
+    let mut file = File::open(path).with_context(|| format!("open {label} {}", path.display()))?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)
+        .with_context(|| format!("read ELF header of {label} {}", path.display()))?;
+    ensure!(
+        &header[0..4] == b"\x7fELF",
+        "{label} ({}) is not a Linux ELF binary; install the static release binary",
+        path.display()
+    );
+    let is_64 = match header[4] {
+        1 => false,
+        2 => true,
+        _ => bail!("{label} ({}) has an unsupported ELF class", path.display()),
+    };
+    let little = match header[5] {
+        1 => true,
+        2 => false,
+        _ => bail!(
+            "{label} ({}) has an unsupported ELF endianness",
+            path.display()
+        ),
+    };
+    let has_interp = elf_has_interp(&mut file, &header, is_64, little)
+        .with_context(|| format!("inspect ELF headers of {label} {}", path.display()))?;
+    ensure!(
+        !has_interp,
+        "{label} ({}) is dynamically linked; holo requires the static release binary",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn is_script(path: &Path) -> bool {
+    let mut magic = [0u8; 2];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| &magic == b"#!")
+}
+
+fn elf_has_interp(file: &mut File, header: &[u8; 64], is_64: bool, little: bool) -> Result<bool> {
+    use std::io::Seek as _;
+    let (phoff, phentsize, phnum) = if is_64 {
+        (
+            read_u64(&header[32..40], little),
+            usize::from(read_u16(&header[54..56], little)),
+            usize::from(read_u16(&header[56..58], little)),
+        )
+    } else {
+        (
+            u64::from(read_u32(&header[28..32], little)),
+            usize::from(read_u16(&header[42..44], little)),
+            usize::from(read_u16(&header[44..46], little)),
+        )
+    };
+    if phnum == 0 || phentsize < 4 {
+        return Ok(false);
+    }
+    file.seek(std::io::SeekFrom::Start(phoff))?;
+    let mut entry = vec![0u8; phentsize];
+    for _ in 0..phnum {
+        file.read_exact(&mut entry)?;
+        if read_u32(&entry[0..4], little) == 3 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_u16(bytes: &[u8], little: bool) -> u16 {
+    let arr = [bytes[0], bytes[1]];
+    if little {
+        u16::from_le_bytes(arr)
+    } else {
+        u16::from_be_bytes(arr)
+    }
+}
+
+fn read_u32(bytes: &[u8], little: bool) -> u32 {
+    let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if little {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    }
+}
+
+fn read_u64(bytes: &[u8], little: bool) -> u64 {
+    let arr = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    if little {
+        u64::from_le_bytes(arr)
+    } else {
+        u64::from_be_bytes(arr)
+    }
+}
+
+/// Resolves `RESTIC_PASSWORD` from `holo env` first, then the process environment.
+pub(crate) fn resolve_password(config: &Config) -> Result<String> {
+    if let Some((value, _)) = config.variable("RESTIC_PASSWORD")
+        && !value.is_empty()
+    {
+        return Ok(value.to_owned());
+    }
+    if let Ok(value) = env::var("RESTIC_PASSWORD")
+        && !value.is_empty()
+    {
+        return Ok(value);
+    }
+    bail!(
+        "RESTIC_PASSWORD is not set. Run `holo env set RESTIC_PASSWORD` and save an offline copy \
+         for disaster recovery"
+    )
+}
+
+/// Masks both `RESTIC_PASSWORD` and every stored `holo env` secret in `text`.
+pub(crate) fn sanitize(
+    config: &Config,
+    extra_mask: Option<&Config>,
+    password: &str,
+    text: &str,
+) -> String {
+    let mut masked = config.mask_stored_values(text);
+    if let Some(extra) = extra_mask {
+        masked = extra.mask_stored_values(&masked);
+    }
+    if !password.is_empty() {
+        masked = masked.replace(password, "********");
+    }
+    masked
+}
+
+/// Removes conflicting `RESTIC_*` variables and applies sanitized `rclone`
+/// environment defaults to `cmd`.
+pub(crate) fn isolate_env(cmd: &mut Command, cache_dir: &Path, drive_chunk_size: Option<&str>) {
+    for var in CONFLICTING_VARS {
+        cmd.env_remove(var);
+    }
+    rclone::apply_env(cmd, drive_chunk_size);
+    cmd.env("RESTIC_CACHE_DIR", cache_dir);
+    cmd.env("RESTIC_FEATURES", HARDLINK_FEATURE);
+}
+
+#[allow(dead_code)]
+impl Restic {
+    /// Prepares a validated `restic` runner (binary, `>= 0.18.0`, password,
+    /// and cache directory). Does not require static linking unless helper
+    /// containers will be used (call [`Self::ensure_static`] before helper runs).
+    pub(crate) fn prepare(
+        config: &Config,
+        cache_dir: PathBuf,
+        drive_chunk_size: Option<&'static str>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Self> {
+        let bin = find_binary()?;
+        check_version(&bin, cancel)?;
+        let password = resolve_password(config)?;
+        Ok(Self {
+            bin,
+            password,
+            cache_dir,
+            drive_chunk_size,
+        })
+    }
+
+    /// Creates a runner from an already-validated binary and password (tests /
+    /// internal handoff).
+    pub(crate) fn from_parts(
+        bin: PathBuf,
+        password: String,
+        cache_dir: PathBuf,
+        drive_chunk_size: Option<&'static str>,
+    ) -> Self {
+        Self {
+            bin,
+            password,
+            cache_dir,
+            drive_chunk_size,
+        }
+    }
+
+    pub(crate) fn bin(&self) -> &Path {
+        &self.bin
+    }
+
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub(crate) fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub(crate) fn drive_chunk_size(&self) -> Option<&'static str> {
+        self.drive_chunk_size
+    }
+
+    pub(crate) fn ensure_static(&self) -> Result<()> {
+        ensure_static_elf(&self.bin, "restic")
+    }
+
+    fn base_command(&self, repo: &str, pass_file: &Path) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["-r", repo, "--password-file"])
+            .arg(pass_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        isolate_env(&mut cmd, &self.cache_dir, self.drive_chunk_size);
+        cmd
+    }
+
+    fn run_captured(
+        cmd: &mut Command,
+        interrupt: Option<&Interrupt>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Output> {
+        if let Some(interrupt) = interrupt {
+            let (child, ticket) = interrupt.spawn_restic(cmd)?;
+            let output = collect_child(child, ticket)?;
+            interrupt.check()?;
+            return Ok(output);
+        }
+        if let Some(cancel) = cancel {
+            return cancel.output(cmd).context("run restic");
+        }
+        cmd.output().context("run restic")
+    }
+
+    fn check_status(&self, config: &Config, operation: &str, output: &Output) -> Result<()> {
+        if output.status.success() {
+            return Ok(());
+        }
+        let code = output.status.code();
+        let detail_text = primary_error(config, &self.password, &output.stderr, &output.stdout);
+        match code {
+            Some(EXIT_WRONG_PASSWORD) => {
+                bail!("RESTIC_PASSWORD does not unlock the repository ({operation})")
+            }
+            Some(EXIT_LOCKED) => bail!(
+                "the repository is locked ({operation}); wait for another command to finish, \
+                 or retry after a stale lock expires (30 minutes): {detail_text}"
+            ),
+            _ => bail!(
+                "restic {operation} failed ({}): {detail_text}",
+                output.status
+            ),
+        }
+    }
+
+    /// Initializes a Restic v2 repository, optionally copying chunker
+    /// parameters from `from_repo` using an independent `--from-password-file`.
+    pub(crate) fn init(
+        &self,
+        config: &Config,
+        repo: &str,
+        from_repo: Option<&str>,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("dst", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.arg("init");
+        if let Some(source) = from_repo {
+            let from_pass = pass_dir.write_file("src", &self.password)?;
+            cmd.args([
+                "--from-repo",
+                source,
+                "--copy-chunker-params",
+                "--from-password-file",
+            ])
+            .arg(&from_pass);
+        } else {
+            cmd.args(["--repository-version", "2"]);
+        }
+        debug!("run restic init for {repo}");
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "init", &output)
+    }
+
+    /// Lists all snapshots in `repo` with `--no-lock --json`. Returns
+    /// `Ok(None)` when the repository does not exist yet (exit code `10`).
+    pub(crate) fn snapshots(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<Vec<Snapshot>>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["snapshots", "--no-lock", "--json"]);
+        let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        if output.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(None);
+        }
+        self.check_status(config, "snapshots", &output)?;
+        let snaps: Option<Vec<Snapshot>> =
+            serde_json::from_slice(&output.stdout).context("parse restic snapshots JSON")?;
+        Ok(Some(snaps.unwrap_or_default()))
+    }
+
+    /// Reads the raw stored size of `repo` with `--no-lock --mode raw-data --json`.
+    pub(crate) fn raw_size(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<u64>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["stats", "--no-lock", "--mode", "raw-data", "--json"]);
+        let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        if output.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(None);
+        }
+        self.check_status(config, "stats", &output)?;
+        let stats: RawStats =
+            serde_json::from_slice(&output.stdout).context("parse restic stats JSON")?;
+        Ok(Some(stats.total_size))
+    }
+
+    /// Dumps a single file from a snapshot using `--no-lock`.
+    pub(crate) fn dump(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        file_path: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<u8>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["dump", "--no-lock", snap_id, file_path]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status(config, "dump", &output)?;
+        Ok(output.stdout)
+    }
+
+    /// Lists every node in a snapshot via `restic ls --no-lock --json`.
+    pub(crate) fn ls(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<LsNode>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["ls", "--no-lock", "--json", snap_id]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status(config, "ls", &output)?;
+        parse_ls_json(&output.stdout)
+    }
+
+    /// Runs `restic backup .` from `staging_dir` for the `kind:config` snapshot.
+    pub(crate) fn backup_staging_dir(
+        &self,
+        config: &Config,
+        repo: &str,
+        staging_dir: &Path,
+        host: &str,
+        tags: &[String],
+        interrupt: &Interrupt,
+    ) -> Result<BackupResult> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.current_dir(staging_dir).args([
+            "backup",
+            ".",
+            "--host",
+            host,
+            "--compression",
+            COMPRESSION,
+            "--pack-size",
+            PACK_SIZE_MIB,
+            "--json",
+        ]);
+        for tag in tags {
+            cmd.args(["--tag", tag]);
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let code = output.status.code().unwrap_or(1);
+        if code != 0 && code != EXIT_INCOMPLETE_BACKUP {
+            self.check_status(config, "backup", &output)?;
+        }
+        let mut parsed = parse_backup_json(&output.stdout);
+        parsed.exit_code = code;
+        Ok(parsed)
+    }
+
+    /// Atomically promotes a `state:pending` config snapshot via `restic tag`
+    /// and verifies `changed_snapshots == 1`.
+    pub(crate) fn promote_config_tag(
+        &self,
+        config: &Config,
+        repo: &str,
+        pending_id: &str,
+        final_state_tag: &str,
+        interrupt: &Interrupt,
+    ) -> Result<String> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args([
+            "tag",
+            pending_id,
+            "--remove",
+            "state:pending",
+            "--add",
+            final_state_tag,
+            "--retry-lock",
+            RETRY_LOCK,
+            "--json",
+        ]);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "tag", &output)?;
+        parse_tag_promotion(&output.stdout, pending_id)
+    }
+
+    /// Strips raced excluded entries from a mutable-source snapshot using
+    /// `restic rewrite --forget --exclude-file`.
+    pub(crate) fn rewrite_exclude(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        exclude_file: &Path,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["rewrite", "--forget", snap_id, "--exclude-file"])
+            .arg(exclude_file)
+            .args(["--retry-lock", RETRY_LOCK]);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "rewrite", &output)
+    }
+
+    /// Copies explicit `snap_ids` from `src_repo` into `dst_repo` using
+    /// independent password files. Refuses an empty `snap_ids` slice.
+    pub(crate) fn copy(
+        &self,
+        config: &Config,
+        dst_repo: &str,
+        src_repo: &str,
+        snap_ids: &[String],
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        ensure!(
+            !snap_ids.is_empty(),
+            "refuse to run restic copy with no snapshot IDs"
+        );
+        let pass_dir = PasswordDir::create()?;
+        let dst_pass = pass_dir.write_file("dst", &self.password)?;
+        let src_pass = pass_dir.write_file("src", &self.password)?;
+        let mut cmd = self.base_command(dst_repo, &dst_pass);
+        cmd.args(["copy", "--from-repo", src_repo, "--from-password-file"])
+            .arg(&src_pass)
+            .args(["--compression", COMPRESSION, "--pack-size", PACK_SIZE_MIB])
+            .args(snap_ids);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "copy", &output)
+    }
+
+    /// Forgets explicit `snap_ids`, optionally pruning in the same command.
+    pub(crate) fn forget(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_ids: &[String],
+        prune_max_unused: Option<&str>,
+        interrupt: &Interrupt,
+    ) -> Result<String> {
+        ensure!(
+            !snap_ids.is_empty(),
+            "refuse to run restic forget with no snapshot IDs"
+        );
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["forget", "--retry-lock", RETRY_LOCK]);
+        if let Some(max_unused) = prune_max_unused {
+            cmd.args([
+                "--prune",
+                "--max-unused",
+                max_unused,
+                "--compression",
+                COMPRESSION,
+                "--pack-size",
+                PACK_SIZE_MIB,
+            ]);
+        }
+        cmd.args(snap_ids);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "forget", &output)?;
+        Ok(sanitize(
+            config,
+            None,
+            &self.password,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
+    }
+
+    /// Runs `restic prune` against `repo`.
+    pub(crate) fn prune(
+        &self,
+        config: &Config,
+        repo: &str,
+        max_unused: &str,
+        dry_run: bool,
+        interrupt: &Interrupt,
+    ) -> Result<String> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args([
+            "prune",
+            "--max-unused",
+            max_unused,
+            "--compression",
+            COMPRESSION,
+            "--pack-size",
+            PACK_SIZE_MIB,
+            "--retry-lock",
+            RETRY_LOCK,
+        ]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "prune", &output)?;
+        Ok(sanitize(
+            config,
+            None,
+            &self.password,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
+    }
+
+    /// Runs `restic check` against `repo`.
+    pub(crate) fn check(
+        &self,
+        config: &Config,
+        repo: &str,
+        read_data: bool,
+        read_data_subset: Option<&str>,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.arg("check");
+        if read_data {
+            cmd.arg("--read-data");
+        } else if let Some(subset) = read_data_subset {
+            cmd.args(["--read-data-subset", subset]);
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "check", &output)
+    }
+
+    /// Removes stale locks (without `--remove-all`), then checks remaining
+    /// locks via `list locks --no-lock` so an active lock fails early before
+    /// stopping containers or writing snapshots.
+    pub(crate) fn preflight_locks(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut unlock = self.base_command(repo, &pass);
+        unlock.arg("unlock");
+        let out = Self::run_captured(&mut unlock, Some(interrupt), None)?;
+        if out.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(());
+        }
+        self.check_status(config, "unlock", &out)?;
+
+        let mut list = self.base_command(repo, &pass);
+        list.args(["list", "locks", "--no-lock"]);
+        let locks_out = Self::run_captured(&mut list, Some(interrupt), None)?;
+        self.check_status(config, "list locks", &locks_out)?;
+        let remaining: Vec<&str> = std::str::from_utf8(&locks_out.stdout)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        ensure!(
+            remaining.is_empty(),
+            "the repository still holds {} active lock(s); wait for the other operation to \
+             finish or retry after a stale container lock expires (30 minutes)",
+            remaining.len()
+        );
+        Ok(())
+    }
+
+    /// Restores a snapshot directly on the host (used for `kind:config`).
+    pub(crate) fn restore_host(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        target: &Path,
+        no_lock: bool,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["restore", snap_id, "--target"])
+            .arg(target)
+            .arg("--no-cache");
+        if no_lock {
+            cmd.arg("--no-lock");
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "restore", &output)
+    }
+}
+
+/// Streams Restic `--json` stdout lines into `progress` while collecting the
+/// final backup summary and any error records.
+pub(crate) fn stream_backup_json(
+    reader: impl std::io::Read,
+    progress: Option<&Progress>,
+) -> BackupResult {
+    let mut state = BackupResult {
+        exit_code: 0,
+        snapshot_id: None,
+        summary: SnapshotSummary::default(),
+        errors: Vec::new(),
+    };
+    for line in BufReader::new(reader)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        consume_backup_line(&line, progress, &mut state);
+    }
+    state
+}
+
+/// Streams Restic `restore --json` stdout lines into `progress`.
+#[allow(dead_code)]
+pub(crate) fn stream_restore_json(reader: impl std::io::Read, progress: Option<&Progress>) {
+    for line in BufReader::new(reader)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        consume_restore_line(&line, progress);
+    }
+}
+
+pub(crate) fn parse_backup_json(stdout: &[u8]) -> BackupResult {
+    stream_backup_json(stdout, None)
+}
+
+fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut BackupResult) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    match val["message_type"].as_str() {
+        Some("status") => {
+            if let Some(progress) = progress {
+                update_progress(&val, "bytes_done", "total_bytes", progress);
+            }
+        }
+        Some("error") => {
+            let item = val["item"].as_str().unwrap_or_default().to_owned();
+            let message = val["error"]["message"]
+                .as_str()
+                .or_else(|| val["error"].as_str())
+                .unwrap_or("read error")
+                .to_owned();
+            state.errors.push(BackupErrorRecord { item, message });
+        }
+        Some("summary") => {
+            state.snapshot_id = val["snapshot_id"].as_str().map(str::to_owned);
+            state.summary = SnapshotSummary {
+                data_added: val["data_added"].as_u64().unwrap_or(0),
+                data_added_packed: val["data_added_packed"].as_u64().unwrap_or(0),
+                total_files_processed: val["total_files_processed"].as_u64().unwrap_or(0),
+                total_bytes_processed: val["total_bytes_processed"].as_u64().unwrap_or(0),
+            };
+        }
+        _ => {}
+    }
+}
+
+fn consume_restore_line(line: &str, progress: Option<&Progress>) {
+    let Some(progress) = progress else { return };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    if val["message_type"].as_str() == Some("status") {
+        update_progress(&val, "bytes_restored", "total_bytes", progress);
+    }
+}
+
+fn update_progress(val: &serde_json::Value, done_key: &str, total_key: &str, progress: &Progress) {
+    let total = val[total_key]
+        .as_u64()
+        .filter(|&bytes| bytes > 0)
+        .map_or(Total::Unknown, Total::Exact);
+    progress.set_total(total);
+    if let Some(done) = val[done_key].as_u64() {
+        progress.set(done);
+    }
+}
+
+fn parse_ls_json(stdout: &[u8]) -> Result<Vec<LsNode>> {
+    let mut nodes = Vec::new();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.context("read restic ls JSON")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(&line).context("parse restic ls JSON")?;
+        if val["message_type"].as_str() == Some("node")
+            && let (Some(path), Some(kind)) = (val["path"].as_str(), val["type"].as_str())
+        {
+            nodes.push(LsNode {
+                path: path.to_owned(),
+                kind: kind.to_owned(),
+            });
+        }
+    }
+    Ok(nodes)
+}
+
+fn parse_tag_promotion(stdout: &[u8], pending_id: &str) -> Result<String> {
+    let mut new_id = None;
+    let mut changed = 0u64;
+    for line in BufReader::new(stdout)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match val["message_type"].as_str() {
+            Some("changed") => {
+                if let Some(id) = val["new_snapshot_id"].as_str() {
+                    new_id = Some(id.to_owned());
+                }
+            }
+            Some("summary") => {
+                changed = val["changed_snapshots"].as_u64().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        changed == 1,
+        "restic tag did not promote pending snapshot {pending_id} (changed_snapshots = {changed})"
+    );
+    new_id.context("restic tag reported changed_snapshots = 1 without a new snapshot ID")
+}
+
+/// Checks whether every error from exit code 3 is a vanished file/dir strictly
+/// beneath `root` (matching holo's live-read tolerance).
+#[allow(dead_code)]
+pub(crate) fn only_vanished_below_root(errors: &[BackupErrorRecord], root: &str) -> bool {
+    if errors.is_empty() {
+        return false;
+    }
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    errors.iter().all(|rec| {
+        rec.item.starts_with(&prefix)
+            && rec
+                .message
+                .to_ascii_lowercase()
+                .contains("no such file or directory")
+    })
+}
+
+fn collect_child(mut child: Child, ticket: Ticket<'_>) -> Result<Output> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(move || read_all_pipe(stdout_pipe));
+        let err_res = read_all_pipe(stderr_pipe);
+        let out_res = out_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("restic stdout reader failed"))?;
+        Ok::<_, anyhow::Error>((out_res?, err_res?))
+    })?;
+    let status: ExitStatus = ticket.wait(child)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_all_pipe(pipe: Option<impl std::io::Read>) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buf)?;
+    }
+    Ok(buf)
+}
+
+fn log_verbose_lines(config: &Config, password: &str, bytes: &[u8]) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            detail!("{}", sanitize(config, None, password, trimmed));
+        }
+    }
+}
+
+fn primary_error(config: &Config, password: &str, stderr: &[u8], stdout: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    let lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| sanitize(config, None, password, line))
+        .collect();
+    if !lines.is_empty() {
+        let first = lines[0].clone();
+        if lines.len() > 1 && !tracing::enabled!(tracing::Level::DEBUG) {
+            return format!("{first}; run with -v to see every restic message");
+        }
+        return first;
+    }
+    let out = String::from_utf8_lossy(stdout);
+    out.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map_or_else(
+            || "no diagnostic output".to_owned(),
+            |line| sanitize(config, None, password, line),
+        )
+}
+
+/// Ensures `dir` exists with mode `0700` (creating parent directories if needed).
+#[allow(dead_code)]
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create parent of {}", dir.display()))?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta =
+                fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+            ensure!(meta.is_dir(), "{} must be a directory", dir.display());
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("create {}", dir.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_restic_version_strings() {
+        assert_eq!(
+            parse_version("restic 0.18.0 compiled with go1.24.0 on linux/amd64"),
+            Some((0, 18, 0))
+        );
+        assert_eq!(
+            parse_version("restic 0.20.0-dev compiled with go1.25"),
+            Some((0, 20, 0))
+        );
+        assert_eq!(parse_version("not-restic"), None);
+    }
+
+    #[test]
+    fn elf_checker_rejects_dynamic_elf_and_accepts_static_elf() {
+        let dir = tempfile::tempdir().unwrap();
+        // Minimal 64-bit little-endian ELF with one PT_LOAD (static) vs PT_INTERP (dynamic).
+        let make_elf = |p_type: u32| {
+            let mut buf = vec![0u8; 64 + 56];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELF64
+            buf[5] = 1; // little-endian
+            buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            buf[64..68].copy_from_slice(&p_type.to_le_bytes());
+            buf
+        };
+        let static_path = dir.path().join("static-bin");
+        fs::write(&static_path, make_elf(1)).unwrap();
+        assert!(ensure_static_elf(&static_path, "restic").is_ok());
+
+        let dynamic_path = dir.path().join("dynamic-bin");
+        fs::write(&dynamic_path, make_elf(3)).unwrap();
+        let err = ensure_static_elf(&dynamic_path, "restic")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("dynamically linked"), "{err}");
+    }
+
+    #[test]
+    fn isolates_conflicting_restic_and_rclone_vars_while_setting_cache() {
+        let mut cmd = Command::new("restic");
+        isolate_env(&mut cmd, Path::new("/cache/holo/restic"), Some("128M"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for forbidden in [
+            "RESTIC_PASSWORD_COMMAND",
+            "RESTIC_REPOSITORY_FILE",
+            "RCLONE_MAX_SIZE",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new(forbidden) && v.is_none()),
+                "missing removal of {forbidden}"
+            );
+        }
+        assert!(envs.iter().any(|(k, v)| {
+            *k == OsStr::new("RESTIC_CACHE_DIR") && *v == Some(OsStr::new("/cache/holo/restic"))
+        }));
+        assert!(envs.iter().any(|(k, v)| {
+            *k == OsStr::new("RESTIC_FEATURES") && *v == Some(OsStr::new(HARDLINK_FEATURE))
+        }));
+    }
+
+    #[test]
+    fn exit_3_classifier_accepts_only_vanished_entries_strictly_below_root() {
+        let ok = vec![BackupErrorRecord {
+            item: "/apps/plex/tmp/a.tmp".to_owned(),
+            message: "lstat /apps/plex/tmp/a.tmp: no such file or directory".to_owned(),
+        }];
+        assert!(only_vanished_below_root(&ok, "/apps/plex"));
+
+        let root_missing = vec![BackupErrorRecord {
+            item: "/apps/plex".to_owned(),
+            message: "lstat /apps/plex: no such file or directory".to_owned(),
+        }];
+        assert!(!only_vanished_below_root(&root_missing, "/apps/plex"));
+
+        let io_err = vec![BackupErrorRecord {
+            item: "/apps/plex/db.sqlite".to_owned(),
+            message: "read /apps/plex/db.sqlite: input/output error".to_owned(),
+        }];
+        assert!(!only_vanished_below_root(&io_err, "/apps/plex"));
+        assert!(!only_vanished_below_root(&[], "/apps/plex"));
+    }
+
+    #[test]
+    fn tag_promotion_requires_changed_snapshots_equal_to_one() {
+        let ok = br#"{"message_type":"changed","old_snapshot_id":"aaa","new_snapshot_id":"bbb"}
+{"message_type":"summary","changed_snapshots":1}
+"#;
+        assert_eq!(parse_tag_promotion(ok, "aaa").unwrap(), "bbb");
+
+        let zero = br#"{"message_type":"summary","changed_snapshots":0}"#;
+        let err = parse_tag_promotion(zero, "aaa").unwrap_err().to_string();
+        assert!(err.contains("changed_snapshots = 0"), "{err}");
+    }
+
+    #[test]
+    fn password_dir_creates_private_files_and_cleans_up_on_drop() {
+        let dir_path;
+        {
+            let pass_dir = PasswordDir::create().unwrap();
+            let p1 = pass_dir.write_file("dst", "secret-pass").unwrap();
+            let p2 = pass_dir.write_file("src", "secret-pass").unwrap();
+            assert_ne!(p1, p2);
+            assert_eq!(
+                fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read_to_string(&p1).unwrap(), "secret-pass\n");
+            dir_path = pass_dir.dir.path().to_path_buf();
+            assert_eq!(
+                fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert!(!dir_path.exists());
+    }
+}

@@ -2,6 +2,7 @@
 
 mod apps;
 mod archive;
+mod bridge;
 mod combined;
 mod config_archive;
 mod extract;
@@ -14,6 +15,8 @@ pub mod overview;
 mod proc;
 mod rclone;
 mod remote;
+mod repo;
+mod restic;
 mod restore;
 mod retention;
 mod rules;
