@@ -248,7 +248,7 @@ pub(crate) fn find_raced_excludes(
     for (parent, children) in by_parent {
         if excluded_dirs
             .iter()
-            .any(|anc| parent == *anc || parent.starts_with(&format!("{anc}/")))
+            .any(|ancestor| parent == *ancestor || parent.starts_with(&format!("{ancestor}/")))
         {
             continue;
         }
