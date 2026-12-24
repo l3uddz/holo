@@ -20,11 +20,15 @@ pub(crate) enum RunHealth {
     Healthy,
     Failed,
     Incomplete,
+    /// Manifest verification failed transiently (e.g. `restic dump` error).
+    /// Never counts as healthy (cannot displace intact runs), never expires,
+    /// and never consumes a `MAX_RETAINED_UNHEALTHY` slot.
+    Unverified,
 }
 
 impl RunHealth {
     pub(crate) const fn is_finished(self) -> bool {
-        !matches!(self, Self::Incomplete)
+        matches!(self, Self::Healthy | Self::Failed)
     }
 }
 
@@ -144,8 +148,10 @@ pub(crate) fn plan_local(
         if kept.contains(run.time.as_str()) {
             continue;
         }
-        if run.health.is_finished() && protected_local.contains(&run.time) {
-            plan.kept_not_uploaded += 1;
+        if protected_local.contains(&run.time) {
+            if run.health.is_finished() {
+                plan.kept_not_uploaded += 1;
+            }
         } else {
             expire.push(run.time.clone());
         }
@@ -199,7 +205,16 @@ pub(crate) fn plan_remote_uploads(
         .collect();
     uploads.sort_unstable();
     uploads.dedup();
-    let protected_local: BTreeSet<String> = uploads.iter().cloned().collect();
+    let mut protected_local: BTreeSet<String> = uploads.iter().cloned().collect();
+    for run in local {
+        if run.host == host
+            && run.health == RunHealth::Unverified
+            && is_timestamp(run.time.as_bytes())
+            && !remote_confirmed.contains(run.time.as_str())
+        {
+            protected_local.insert(run.time.clone());
+        }
+    }
     Ok(RemoteSyncPlan {
         uploads,
         protected_local,
@@ -236,6 +251,11 @@ fn kept_local_set<'a>(runs: &[&'a RepoRun], keep_local: usize) -> BTreeSet<&'a s
     let cutoff = cutoff_for_unhealthy(&healthy, &kept_last, keep_local);
     let mut kept: BTreeSet<&'a str> = kept_last.into_iter().collect();
     kept.extend(kept_unhealthy(runs, cutoff));
+    kept.extend(
+        runs.iter()
+            .filter(|run| run.health == RunHealth::Unverified)
+            .map(|run| run.time.as_str()),
+    );
     kept
 }
 
@@ -252,6 +272,11 @@ fn kept_remote_set<'a>(
         collect_gfs_buckets(&healthy, policy, tz, &mut kept)?;
     }
     kept.extend(kept_unhealthy(runs, cutoff));
+    kept.extend(
+        runs.iter()
+            .filter(|run| run.health == RunHealth::Unverified)
+            .map(|run| run.time.as_str()),
+    );
     Ok(kept)
 }
 
@@ -281,7 +306,7 @@ fn cutoff_for_unhealthy<'a>(
 fn kept_unhealthy<'a>(runs: &[&'a RepoRun], cutoff: Option<&str>) -> Vec<&'a str> {
     let mut unhealthy: Vec<&'a str> = runs
         .iter()
-        .filter(|run| run.health != RunHealth::Healthy)
+        .filter(|run| matches!(run.health, RunHealth::Failed | RunHealth::Incomplete))
         .map(|run| run.time.as_str())
         .filter(|&time| cutoff.is_none_or(|min| time > min))
         .collect();
@@ -484,6 +509,46 @@ mod tests {
         assert_eq!(
             local_plan.other_hosts,
             [("20261201T030000Z".to_owned(), "other".to_owned())]
+        );
+    }
+
+    #[test]
+    fn unverified_runs_never_expire_never_displace_healthy_and_stay_protected() {
+        let runs = vec![
+            repo_run("20261201T030000Z", "nuc", RunHealth::Unverified),
+            repo_run("20261202T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261203T030000Z", "nuc", RunHealth::Unverified),
+            repo_run("20261204T030000Z", "nuc", RunHealth::Failed),
+            repo_run("20261205T030000Z", "nuc", RunHealth::Incomplete),
+        ];
+        let policy = RemotePolicy {
+            last: 1,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        // Both Unverified runs stay, the Healthy run is NOT displaced, and
+        // Unverified runs do not consume the two unhealthy slots (so both
+        // Failed and Incomplete stay too).
+        let expired = plan_remote_expiry(&runs, "nuc", policy, &TimeZone::UTC).unwrap();
+        assert!(expired.is_empty(), "unexpected remote expiry: {expired:?}");
+
+        let sync = plan_remote_uploads(&runs, &[], "nuc", policy, &TimeZone::UTC).unwrap();
+        assert!(sync.protected_local.contains("20261201T030000Z"));
+        assert!(sync.protected_local.contains("20261203T030000Z"));
+
+        // Even if a subsequent pass treats a protected run as Incomplete,
+        // `plan_local` honors `protected_local` regardless of health.
+        let local = vec![
+            repo_run("20261201T030000Z", "nuc", RunHealth::Incomplete),
+            repo_run("20261202T030000Z", "nuc", RunHealth::Healthy),
+        ];
+        let protected = BTreeSet::from(["20261201T030000Z".to_owned()]);
+        let local_plan = plan_local(&local, "nuc", 1, &protected);
+        assert!(
+            local_plan.expire.is_empty(),
+            "protected run expired: {:?}",
+            local_plan.expire
         );
     }
 }

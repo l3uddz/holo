@@ -61,7 +61,7 @@ fn maintain_remote_only(
         .snapshots(params.config, &repo_arg, Some(params.interrupt), None)?
         .unwrap_or_default();
     let groups = repo::group_snapshots(snaps);
-    let runs = verified_repo_runs(
+    let verified = verify_repo_runs(
         params.restic,
         params.config,
         &repo_arg,
@@ -69,7 +69,11 @@ fn maintain_remote_only(
         params.host,
         Some(params.interrupt),
     )?;
-    let expired = retention::plan_remote_expiry(&runs, params.host, policy, &tz)?;
+    if verified.had_verification_error {
+        warn!("skipping remote expiry because one or more runs could not be verified");
+        return Ok(true);
+    }
+    let expired = retention::plan_remote_expiry(&verified.runs, params.host, policy, &tz)?;
     let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
     let needs_prune = params.was_pending || !expired.is_empty() || params.had_failed_or_rewritten;
     let failed = apply_expiry_and_prune(
@@ -101,7 +105,7 @@ fn maintain_local_only(
         .snapshots(params.config, local_arg, Some(params.interrupt), None)?
         .unwrap_or_default();
     let groups = repo::group_snapshots(snaps);
-    let runs = verified_repo_runs(
+    let verified = verify_repo_runs(
         params.restic,
         params.config,
         local_arg,
@@ -109,7 +113,11 @@ fn maintain_local_only(
         params.host,
         Some(params.interrupt),
     )?;
-    let plan = retention::plan_local(&runs, params.host, keep_local, &BTreeSet::new());
+    if verified.had_verification_error {
+        warn!("skipping local expiry because one or more runs could not be verified");
+        return Ok(true);
+    }
+    let plan = retention::plan_local(&verified.runs, params.host, keep_local, &BTreeSet::new());
     note_other_hosts(&plan.other_hosts);
     let expired_set: BTreeSet<String> = plan.expire.iter().cloned().collect();
     let needs_prune =
@@ -150,21 +158,17 @@ fn maintain_local_and_remote(
         // Remote listing failed: forget NO local runs.
         return Ok(true);
     };
+    if sync.verified_local.had_verification_error {
+        warn!("skipping local expiry because one or more local runs could not be verified");
+        return Ok(true);
+    }
     let keep_local = repo::keep_local_count(params.config)?;
-    let snaps = params
-        .restic
-        .snapshots(params.config, local_arg, Some(params.interrupt), None)?
-        .unwrap_or_default();
-    let groups = repo::group_snapshots(snaps);
-    let runs = verified_repo_runs(
-        params.restic,
-        params.config,
-        local_arg,
-        &groups,
+    let plan = retention::plan_local(
+        &sync.verified_local.runs,
         params.host,
-        Some(params.interrupt),
-    )?;
-    let plan = retention::plan_local(&runs, params.host, keep_local, &protected_local);
+        keep_local,
+        &protected_local,
+    );
     note_other_hosts(&plan.other_hosts);
     if plan.kept_not_uploaded > 0 {
         let noun = if plan.kept_not_uploaded == 1 {
@@ -184,7 +188,7 @@ fn maintain_local_and_remote(
         params.restic,
         params.config,
         local_arg,
-        &groups,
+        &sync.local_groups,
         &expired_set,
         params.host,
         needs_prune,
@@ -205,12 +209,30 @@ pub(crate) struct SyncOutcome {
     /// `None` when the remote repository could not be listed (local retention
     /// must NOT delete anything in that case).
     pub protected_local: Option<BTreeSet<String>>,
-    /// Non-expired remote runs of this host whose manifest verification failed
-    /// or that lack a complete promoted set.
+    /// Non-expired remote runs of this host proven incomplete (missing
+    /// manifest apps or promoted config).
     pub unconfirmed_remote: Vec<String>,
-    /// Local runs whose tags claimed publication (`is_published()`) yet failed
-    /// manifest verification and have no confirmed remote copy.
+    /// Local runs with a promoted `kind:config` that failed manifest
+    /// verification and have no confirmed remote copy.
     pub damaged_local: Vec<String>,
+    /// Local snapshot groups and manifest verification reused for local expiry
+    /// (avoiding a second dump pass or pass-to-pass health drift).
+    pub local_groups: Vec<GroupedRun>,
+    pub verified_local: VerifiedRuns,
+}
+
+impl SyncOutcome {
+    fn remote_unavailable(local_groups: Vec<GroupedRun>) -> Self {
+        Self {
+            failed: true,
+            uploaded_any: false,
+            protected_local: None,
+            unconfirmed_remote: Vec::new(),
+            damaged_local: Vec::new(),
+            local_groups,
+            verified_local: VerifiedRuns::default(),
+        }
+    }
 }
 
 /// Copies missing finished local runs of `host` in the remote window oldest
@@ -237,16 +259,10 @@ pub(crate) fn sync_local_to_remote(
     let Some(mut remote_groups) =
         prepare_remote_groups(restic, config, &remote_target, local_target, interrupt)?
     else {
-        return Ok(SyncOutcome {
-            failed: true,
-            uploaded_any: false,
-            protected_local: None,
-            unconfirmed_remote: Vec::new(),
-            damaged_local: Vec::new(),
-        });
+        return Ok(SyncOutcome::remote_unavailable(local_groups));
     };
 
-    let verified_local = verify_repo_runs_with_mismatches(
+    let verified_local = verify_repo_runs(
         restic,
         config,
         &local_arg,
@@ -264,8 +280,11 @@ pub(crate) fn sync_local_to_remote(
         host,
         Some(interrupt),
     )?;
-    let confirmed_times: BTreeSet<&str> =
-        confirmed_remote.iter().map(|r| r.time.as_str()).collect();
+    let confirmed_times: BTreeSet<&str> = confirmed_remote
+        .runs
+        .iter()
+        .map(|r| r.time.as_str())
+        .collect();
     let damaged_local = warn_damaged_unconfirmed_locals(
         restic,
         config,
@@ -276,8 +295,13 @@ pub(crate) fn sync_local_to_remote(
         host,
         interrupt,
     )?;
-    let sync_plan =
-        retention::plan_remote_uploads(&verified_local.runs, &confirmed_remote, host, policy, &tz)?;
+    let sync_plan = retention::plan_remote_uploads(
+        &verified_local.runs,
+        &confirmed_remote.runs,
+        host,
+        policy,
+        &tz,
+    )?;
     let was_remote_pending = if sync_plan.uploads.is_empty() {
         state::is_prune_pending(config, true)
     } else {
@@ -306,16 +330,22 @@ pub(crate) fn sync_local_to_remote(
         &tz,
         was_remote_pending,
         copy_failed,
+        confirmed_remote.had_verification_error,
         interrupt,
         summary,
     )?;
 
     Ok(SyncOutcome {
-        failed: copy_failed || expiry_failed,
+        failed: copy_failed
+            || expiry_failed
+            || verified_local.had_verification_error
+            || confirmed_remote.had_verification_error,
         uploaded_any,
         protected_local: Some(protected_local),
         unconfirmed_remote,
         damaged_local,
+        local_groups,
+        verified_local,
     })
 }
 
@@ -331,10 +361,11 @@ fn finalize_remote_expiry(
     tz: &jiff::tz::TimeZone,
     was_remote_pending: bool,
     copy_failed: bool,
+    prior_remote_verify_error: bool,
     interrupt: &Interrupt,
     mut summary: Option<&mut Summary>,
 ) -> Result<(bool, Vec<String>)> {
-    let remote_runs = verified_repo_runs(
+    let verified_remote = verify_repo_runs(
         restic,
         config,
         remote_arg,
@@ -342,9 +373,18 @@ fn finalize_remote_expiry(
         host,
         Some(interrupt),
     )?;
-    record_sync_summary(summary.as_deref_mut(), &remote_runs, host, planned_uploads);
+    record_sync_summary(
+        summary.as_deref_mut(),
+        &verified_remote.runs,
+        host,
+        planned_uploads,
+    );
+    if verified_remote.had_verification_error || prior_remote_verify_error {
+        warn!("skipping remote expiry because one or more remote runs could not be verified");
+        return Ok((true, Vec::new()));
+    }
 
-    let expired = retention::plan_remote_expiry(&remote_runs, host, policy, tz)?;
+    let expired = retention::plan_remote_expiry(&verified_remote.runs, host, policy, tz)?;
     let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
     let needs_remote_prune = was_remote_pending || !expired.is_empty() || copy_failed;
     let expiry_failed = apply_expiry_and_prune(
@@ -362,11 +402,12 @@ fn finalize_remote_expiry(
     if !expiry_failed && !copy_failed {
         state::clear_prune_pending(config, true)?;
     }
-    let unconfirmed_remote = remote_runs
+    let unconfirmed_remote = verified_remote
+        .runs
         .iter()
         .filter(|run| {
             run.host == host
-                && !run.health.is_finished()
+                && run.health == RunHealth::Incomplete
                 && (expiry_failed || !expired_set.contains(&run.time))
         })
         .map(|run| run.time.clone())
@@ -584,15 +625,16 @@ fn copy_one_run(
 pub(crate) struct RunUploadCheck {
     pub place: UploadPlace,
     pub local_complete: bool,
+    pub had_error: bool,
 }
 
 /// Verifies `local_run` against `remote_run` using manifest-authoritative
 /// completed-app identities rather than snapshot counts alone.
 ///
-/// - When `local_run` has a promoted `kind:config` snapshot with `complete_apps > 0`,
-///   reads `/manifest.toml` from `local_arg` and checks every completed app
-///   `(app, stack, canonical_id)` against BOTH `local_run` (`local_complete`)
-///   and `remote_run` (`place`).
+/// - When `local_run` has a promoted `kind:config` snapshot, reads
+///   `/manifest.toml` from `local_arg` (even when `complete_apps` is `0`) and
+///   checks exact completed-app agreement against BOTH `local_run`
+///   (`local_complete`) and `remote_run` (`place`).
 /// - When `local_run` has lost its `kind:config` snapshot (e.g., an interrupted
 ///   two-phase expiry/remove), verifies `remote_run` against remote's own
 ///   promoted `/manifest.toml` so complete remote copies stay confirmed and
@@ -617,12 +659,15 @@ pub(crate) fn inspect_upload_status(
         return Ok(RunUploadCheck {
             place: UploadPlace::LocalOnly,
             local_complete: false,
+            had_error: false,
         });
     };
-    let place = inspect_remote_only_completeness(restic, config, remote_arg, remote, interrupt)?;
+    let (place, had_error) =
+        inspect_remote_only_with_status(restic, config, remote_arg, remote, interrupt)?;
     Ok(RunUploadCheck {
         place,
         local_complete: false,
+        had_error,
     })
 }
 
@@ -639,29 +684,18 @@ fn inspect_with_local_config(
     remote: Option<&GroupedRun>,
     interrupt: Option<&Interrupt>,
 ) -> Result<RunUploadCheck> {
-    let expected = local_run
-        .config_tags
-        .as_ref()
-        .map_or(0, |tags| tags.complete_apps);
-    if expected == 0 {
-        let place = match remote {
-            None => UploadPlace::LocalOnly,
-            Some(rem)
-                if rem.host == local_run.host
-                    && rem
-                        .config
-                        .as_ref()
-                        .is_some_and(|r_cfg| repo::config_matches(l_cfg, r_cfg)) =>
-            {
-                UploadPlace::Synced
-            }
-            Some(_) => UploadPlace::RemoteIncomplete,
-        };
+    let Some(tags) = local_run.config_tags.as_ref() else {
         return Ok(RunUploadCheck {
-            place,
-            local_complete: true,
+            place: if remote.is_some() {
+                UploadPlace::RemoteIncomplete
+            } else {
+                UploadPlace::LocalOnly
+            },
+            local_complete: false,
+            had_error: false,
         });
-    }
+    };
+    let expected = tags.complete_apps;
     match read_manifest_from_repo(
         restic,
         config,
@@ -690,6 +724,7 @@ fn inspect_with_local_config(
             Ok(RunUploadCheck {
                 place,
                 local_complete,
+                had_error: false,
             })
         }
         Err(err) => {
@@ -707,6 +742,7 @@ fn inspect_with_local_config(
                     UploadPlace::LocalOnly
                 },
                 local_complete: false,
+                had_error: true,
             })
         }
     }
@@ -719,21 +755,27 @@ pub(crate) fn inspect_remote_only_completeness(
     remote: &GroupedRun,
     interrupt: Option<&Interrupt>,
 ) -> Result<UploadPlace> {
+    Ok(inspect_remote_only_with_status(restic, config, remote_arg, remote, interrupt)?.0)
+}
+
+fn inspect_remote_only_with_status(
+    restic: &Restic,
+    config: &Config,
+    remote_arg: Option<&str>,
+    remote: &GroupedRun,
+    interrupt: Option<&Interrupt>,
+) -> Result<(UploadPlace, bool)> {
     let Some(r_cfg) = remote.config.as_ref() else {
-        return Ok(UploadPlace::RemoteIncomplete);
+        return Ok((UploadPlace::RemoteIncomplete, false));
     };
     if remote.state() == repo::RunState::Incomplete {
-        return Ok(UploadPlace::RemoteIncomplete);
+        return Ok((UploadPlace::RemoteIncomplete, false));
     }
-    let expected = remote
-        .config_tags
-        .as_ref()
-        .map_or(0, |tags| tags.complete_apps);
-    if expected == 0 {
-        return Ok(UploadPlace::Synced);
-    }
+    let Some(tags) = remote.config_tags.as_ref() else {
+        return Ok((UploadPlace::RemoteIncomplete, false));
+    };
     let Some(remote_arg) = remote_arg else {
-        return Ok(UploadPlace::RemoteIncomplete);
+        return Ok((UploadPlace::RemoteIncomplete, false));
     };
     match read_manifest_from_repo(
         restic,
@@ -744,10 +786,10 @@ pub(crate) fn inspect_remote_only_completeness(
         interrupt,
     ) {
         Ok(manifest) => {
-            if run_matches_manifest_apps(remote, &manifest, expected) {
-                Ok(UploadPlace::Synced)
+            if run_matches_manifest_apps(remote, &manifest, tags.complete_apps) {
+                Ok((UploadPlace::Synced, false))
             } else {
-                Ok(UploadPlace::RemoteIncomplete)
+                Ok((UploadPlace::RemoteIncomplete, false))
             }
         }
         Err(err) => {
@@ -758,7 +800,7 @@ pub(crate) fn inspect_remote_only_completeness(
                 "could not verify remote manifest for run {}: {err:#}",
                 remote.time
             );
-            Ok(UploadPlace::RemoteIncomplete)
+            Ok((UploadPlace::RemoteIncomplete, true))
         }
     }
 }
@@ -806,7 +848,7 @@ fn check_manifest_apps(
         }
         matched += 1;
     }
-    if matched >= expected {
+    if matched == expected {
         ManifestAppsCheck::Complete
     } else {
         ManifestAppsCheck::MalformedOrCountMismatch
@@ -824,27 +866,19 @@ pub(crate) fn run_matches_manifest_apps(
     )
 }
 
-struct VerifiedRuns {
-    runs: Vec<RepoRun>,
-    mismatches: Vec<(String, String)>,
+#[derive(Default)]
+pub(crate) struct VerifiedRuns {
+    pub runs: Vec<RepoRun>,
+    pub mismatches: Vec<(String, String)>,
+    pub had_verification_error: bool,
 }
 
-/// Verifies every published run of `host` in `groups` against `/manifest.toml`
-/// in `repo_arg`, downgrading any run missing a completed manifest app (such as
-/// an equal-count orphan replacement) or with an unreadable manifest to
-/// `RunHealth::Incomplete`.
-pub(crate) fn verified_repo_runs(
-    restic: &Restic,
-    config: &Config,
-    repo_arg: &str,
-    groups: &[GroupedRun],
-    host: &str,
-    interrupt: Option<&Interrupt>,
-) -> Result<Vec<RepoRun>> {
-    Ok(verify_repo_runs_with_mismatches(restic, config, repo_arg, groups, host, interrupt)?.runs)
-}
-
-fn verify_repo_runs_with_mismatches(
+/// Verifies every promoted run of `host` in `groups` against `/manifest.toml`
+/// in `repo_arg` (including `complete_apps == 0` and count-incomplete promoted
+/// runs), downgrading proven mismatches to `RunHealth::Incomplete` and
+/// transient manifest read failures to `RunHealth::Unverified` (setting
+/// `had_verification_error` so callers suppress destructive expiry).
+pub(crate) fn verify_repo_runs(
     restic: &Restic,
     config: &Config,
     repo_arg: &str,
@@ -854,27 +888,28 @@ fn verify_repo_runs_with_mismatches(
 ) -> Result<VerifiedRuns> {
     let mut runs = Vec::with_capacity(groups.len());
     let mut mismatches = Vec::new();
+    let mut had_verification_error = false;
     for group in groups {
         let mut run = group.to_repo_run();
-        if group.host != host || !run.health.is_finished() {
-            runs.push(run);
-            continue;
-        }
-        let expected = group
-            .config_tags
-            .as_ref()
-            .map_or(0, |tags| tags.complete_apps);
-        if expected == 0 {
+        if group.host != host {
             runs.push(run);
             continue;
         }
         let Some(cfg) = group.config.as_ref() else {
+            runs.push(run);
+            continue;
+        };
+        let Some(tags) = group.config_tags.as_ref() else {
             run.health = RunHealth::Incomplete;
+            mismatches.push((
+                group.time.clone(),
+                "unreadable config summary tags".to_owned(),
+            ));
             runs.push(run);
             continue;
         };
         match read_manifest_from_repo(restic, config, repo_arg, &cfg.id, &group.time, interrupt) {
-            Ok(manifest) => match check_manifest_apps(group, &manifest, expected) {
+            Ok(manifest) => match check_manifest_apps(group, &manifest, tags.complete_apps) {
                 ManifestAppsCheck::Complete => {}
                 ManifestAppsCheck::MissingApp(app) => {
                     run.health = RunHealth::Incomplete;
@@ -893,13 +928,17 @@ fn verify_repo_runs_with_mismatches(
                     interrupt.check()?;
                 }
                 warn!("could not verify manifest for run {}: {err:#}", group.time);
-                run.health = RunHealth::Incomplete;
-                mismatches.push((group.time.clone(), format!("{err:#}")));
+                run.health = RunHealth::Unverified;
+                had_verification_error = true;
             }
         }
         runs.push(run);
     }
-    Ok(VerifiedRuns { runs, mismatches })
+    Ok(VerifiedRuns {
+        runs,
+        mismatches,
+        had_verification_error,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1055,6 +1094,11 @@ pub(crate) fn apply_expiry_and_prune(
     Ok(false)
 }
 
+struct ConfirmedRemote {
+    runs: Vec<RepoRun>,
+    had_verification_error: bool,
+}
+
 /// Filters `remote_groups` down to remote runs of `host` that are genuinely
 /// confirmed against their manifest (using local's manifest when a matching
 /// local run exists, or remote's own manifest when remote-only).
@@ -1068,44 +1112,46 @@ fn confirmed_remote_runs(
     remote_groups: &[GroupedRun],
     host: &str,
     interrupt: Option<&Interrupt>,
-) -> Result<Vec<RepoRun>> {
+) -> Result<ConfirmedRemote> {
     let mut confirmed = Vec::new();
+    let mut had_verification_error = false;
     for remote_run in remote_groups.iter().filter(|run| run.host == host) {
         if !remote_run.is_published() || remote_run.state() == repo::RunState::Incomplete {
             continue;
         }
-        let synced = match local_groups
+        let (synced, had_err) = if let Some(local_run) = local_groups
             .iter()
             .find(|local| local.host == remote_run.host && local.time == remote_run.time)
         {
-            Some(local_run) => {
-                inspect_upload_status(
-                    restic,
-                    config,
-                    local_arg,
-                    Some(remote_arg),
-                    local_run,
-                    Some(remote_run),
-                    interrupt,
-                )?
-                .place
-                    == UploadPlace::Synced
-            }
-            None => {
-                inspect_remote_only_completeness(
-                    restic,
-                    config,
-                    Some(remote_arg),
-                    remote_run,
-                    interrupt,
-                )? == UploadPlace::Synced
-            }
+            let check = inspect_upload_status(
+                restic,
+                config,
+                local_arg,
+                Some(remote_arg),
+                local_run,
+                Some(remote_run),
+                interrupt,
+            )?;
+            (check.place == UploadPlace::Synced, check.had_error)
+        } else {
+            let (place, err) = inspect_remote_only_with_status(
+                restic,
+                config,
+                Some(remote_arg),
+                remote_run,
+                interrupt,
+            )?;
+            (place == UploadPlace::Synced, err)
         };
+        had_verification_error |= had_err;
         if synced {
             confirmed.push(remote_run.to_repo_run());
         }
     }
-    Ok(confirmed)
+    Ok(ConfirmedRemote {
+        runs: confirmed,
+        had_verification_error,
+    })
 }
 
 fn collect_expiry_ids(

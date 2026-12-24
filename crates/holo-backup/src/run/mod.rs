@@ -125,6 +125,7 @@ impl Create<'_> {
             &self.args.exclude,
         )?;
         preview(
+            &restic,
             self.config,
             self.version,
             password,
@@ -325,7 +326,18 @@ impl Create<'_> {
             interrupt.finish("backup", Manifest::new(self.config, self.version, time))?;
         let resolved =
             interrupt.finish("backup", plan.resolve(self.config, password, &mut manifest))?;
-        let prior = prior_host_state(self.config, target, local_groups, &manifest.host);
+        let prior = interrupt.finish(
+            "backup",
+            prior_host_state(
+                restic,
+                self.config,
+                target,
+                local_groups,
+                &manifest.host,
+                Some(interrupt),
+            )
+            .map_err(mask_err),
+        )?;
         interrupt.finish(
             "backup",
             prior
@@ -525,11 +537,9 @@ fn missing_config_message(
         let cached = state::read_host(config, host);
         cached.run.filter(|_| cached.stacks)
     } else {
-        local_groups
-            .iter()
-            .find(|g| g.host == host && g.state() == repo::RunState::Complete)
-            .filter(|g| run_recorded_stacks(restic, config, target, g, interrupt))
-            .map(|g| g.time.clone())
+        verified_newest_complete_run(restic, config, target, local_groups, host, interrupt)?
+            .filter(|(_, manifest)| !manifest.stacks.is_empty())
+            .map(|(group, _)| group.time.clone())
     };
     let Some(time) = prior_run else {
         return Ok(None);
@@ -543,49 +553,55 @@ fn missing_config_message(
     )))
 }
 
-fn run_recorded_stacks(
+fn verified_newest_complete_run<'a>(
     restic: &Restic,
     config: &Config,
     target: &RepoTarget,
-    group: &GroupedRun,
+    local_groups: &'a [GroupedRun],
+    host: &str,
     interrupt: Option<&Interrupt>,
-) -> bool {
-    if let Some(cfg_snap) = &group.config
-        && let Ok(bytes) = restic.dump(
-            config,
-            &target.restic_arg(),
-            &cfg_snap.id,
-            "/manifest.toml",
-            interrupt,
-        )
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Ok(parsed) = Manifest::parse(text)
+) -> Result<Option<(&'a GroupedRun, Manifest)>> {
+    let repo_arg = target.restic_arg();
+    for group in local_groups
+        .iter()
+        .filter(|g| g.host == host && g.state() == repo::RunState::Complete)
     {
-        return !parsed.stacks.is_empty();
+        if let Some(manifest) =
+            crate::inspect::verify_group_manifest(restic, config, &repo_arg, group, interrupt)?
+        {
+            return Ok(Some((group, manifest)));
+        }
     }
-    group.app_count() > 0
+    Ok(None)
 }
 
 fn prior_host_state(
+    restic: &Restic,
     config: &Config,
     target: &RepoTarget,
     local_groups: &[GroupedRun],
     host: &str,
-) -> HostState {
+    interrupt: Option<&Interrupt>,
+) -> Result<HostState> {
     if target.is_remote() {
-        return state::read_host(config, host);
+        return Ok(state::read_host(config, host));
     }
-    let Some(newest) = local_groups
-        .iter()
-        .find(|g| g.host == host && g.state() == repo::RunState::Complete)
+    let Some((newest, manifest)) =
+        verified_newest_complete_run(restic, config, target, local_groups, host, interrupt)?
     else {
-        return HostState::default();
+        return Ok(HostState::default());
     };
-    HostState {
+    let apps = manifest
+        .archives
+        .iter()
+        .filter(|a| a.kind == manifest::Kind::App && a.status == Status::Complete)
+        .map(|a| a.name.clone())
+        .collect();
+    Ok(HostState {
         run: Some(newest.time.clone()),
-        stacks: !newest.apps.is_empty(),
-        apps: newest.apps.iter().map(|a| a.app.clone()).collect(),
-    }
+        stacks: !manifest.stacks.is_empty(),
+        apps,
+    })
 }
 
 fn ensure_unique_run_time(existing: &[GroupedRun], host: &str, time: &str) -> Result<()> {
@@ -598,6 +614,7 @@ fn ensure_unique_run_time(existing: &[GroupedRun], host: &str, time: &str) -> Re
 
 #[allow(clippy::too_many_arguments)]
 fn preview(
+    restic: &Restic,
     config: &Config,
     version: &str,
     password: &str,
@@ -610,7 +627,7 @@ fn preview(
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let resolved = plan.resolve(config, password, &mut manifest)?;
-    let prior = prior_host_state(config, target, local_groups, &manifest.host);
+    let prior = prior_host_state(restic, config, target, local_groups, &manifest.host, None)?;
     if let Err(err) = prior.check_app_data(&resolved, &manifest.data_dir) {
         warn!(
             "the run would fail: {}",
@@ -634,7 +651,7 @@ fn preview(
         return Ok(preview_status(&manifest));
     }
     preview_apps(config, password, &resolved.apps, host, live)?;
-    preview_retention(config, password, target, local_groups, &manifest)?;
+    preview_retention(restic, config, password, target, local_groups, &manifest)?;
     Ok(preview_status(&manifest))
 }
 
@@ -689,6 +706,7 @@ fn preview_apps(
 }
 
 fn preview_retention(
+    restic: &Restic,
     config: &Config,
     password: &str,
     target: &RepoTarget,
@@ -698,23 +716,24 @@ fn preview_retention(
     if target.is_remote() {
         return Ok(());
     }
-    if let Some(remote) = config.get(Key::BackupRemote) {
-        let path = format!(
-            "{}/{}",
-            rclone::host_path(remote, &manifest.host)?,
-            repo::LOCAL_REPO_SUBDIR
-        );
-        note!(
-            "would copy snapshots to remote repository {}",
-            crate::restic::sanitize(config, None, password, &path)
-        );
-    }
+    note_preview_remote_copy(config, password, &manifest.host)?;
     if !manifest.healthy() {
         return Ok(());
     }
     let keep_local = repo::keep_local_count(config)?;
-    let mut runs: Vec<retention::RepoRun> =
-        local_groups.iter().map(GroupedRun::to_repo_run).collect();
+    let verified = maintenance::verify_repo_runs(
+        restic,
+        config,
+        &target.restic_arg(),
+        local_groups,
+        &manifest.host,
+        None,
+    )?;
+    if verified.had_verification_error {
+        warn!("cannot preview local retention: one or more runs could not be verified");
+        return Ok(());
+    }
+    let mut runs = verified.runs;
     if !runs
         .iter()
         .any(|r| r.host == manifest.host && r.time == manifest.time)
@@ -736,6 +755,21 @@ fn preview_retention(
     };
     for time in plan.expire {
         note!("would remove run {time}{cond}");
+    }
+    Ok(())
+}
+
+fn note_preview_remote_copy(config: &Config, password: &str, host: &str) -> Result<()> {
+    if let Some(remote) = config.get(Key::BackupRemote) {
+        let path = format!(
+            "{}/{}",
+            rclone::host_path(remote, host)?,
+            repo::LOCAL_REPO_SUBDIR
+        );
+        note!(
+            "would copy snapshots to remote repository {}",
+            crate::restic::sanitize(config, None, password, &path)
+        );
     }
     Ok(())
 }

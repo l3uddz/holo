@@ -542,9 +542,11 @@ fn label(name: &str, value: &str) -> String {
     format!("<b>{name}</b> {value}")
 }
 
-/// Escapes text for Pushover's HTML mode.
+/// Masks registered secrets and escapes text for Pushover's HTML mode so
+/// secrets containing `&`, `<`, or `>` are redacted before HTML encoding.
 fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
+    holo_log::mask_text(text)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -780,6 +782,21 @@ mod tests {
             assert_eq!(err.to_string(), expected);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn masks_secrets_with_html_special_chars_before_escaping() {
+        let secret = "sec&<tok>99";
+        let _guard = holo_log::mask_secrets([secret.to_owned()]);
+        let mut s = summary();
+        s.apps = vec![(format!("ok-{secret}"), 10, 20)];
+        s.failures = vec![format!("bad-{secret} (backup)")];
+        let body = s.body(Some("uploaded"), BODY_LIMIT);
+        assert!(!body.contains(secret), "{body}");
+        assert!(!body.contains("sec&amp;"), "{body}");
+        assert!(!body.contains("tok&gt;"), "{body}");
+        assert!(body.contains("ok-********"), "{body}");
+        assert!(body.contains("bad-******** (backup)"), "{body}");
     }
 
     fn reject(listener: &TcpListener, body: &str) {

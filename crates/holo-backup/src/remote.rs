@@ -18,7 +18,7 @@ use crate::restic::Restic;
 use crate::retention::{self, RemotePolicy};
 use crate::run::maintenance::{
     apply_expiry_and_prune, inspect_remote_only_completeness, inspect_upload_status,
-    sync_local_to_remote, verified_repo_runs,
+    sync_local_to_remote, verify_repo_runs,
 };
 use crate::run::{state, warn_leftover_local};
 use crate::signals::Interrupt;
@@ -44,44 +44,15 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
 
     let keep_local = repo::keep_local_count(config)?;
     if keep_local == 0 {
-        state::check_state_path(config)?;
-        note!("no local runs await upload (backup_keep_local is 0); applying remote retention");
-        if !repo::validate_existing(&restic, config, &remote_target, interrupt)? {
-            return Ok(ExitCode::SUCCESS);
-        }
-        let remote_arg = remote_target.restic_arg();
-        let Some(snaps) = restic.snapshots(config, &remote_arg, Some(interrupt), None)? else {
-            return Ok(ExitCode::SUCCESS);
-        };
-        restic.preflight_locks(config, &remote_arg, interrupt)?;
-        let groups = repo::group_snapshots(snaps);
-        let runs = verified_repo_runs(
-            &restic,
+        return run_upload_remote_only(
             config,
-            &remote_arg,
-            &groups,
-            &host,
-            Some(interrupt),
-        )?;
-        let expired = retention::plan_remote_expiry(&runs, &host, policy, &tz)?;
-        let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
-        let needs_prune = state::is_prune_pending(config, true) || !expired.is_empty();
-        let failed = apply_expiry_and_prune(
             &restic,
-            config,
-            &remote_arg,
-            &groups,
-            &expired_set,
+            &remote_target,
             &host,
-            needs_prune,
-            true,
+            policy,
+            &tz,
             interrupt,
-            None,
-        )?;
-        if !failed {
-            state::clear_prune_pending(config, true)?;
-        }
-        return Ok(ExitCode::from(u8::from(failed)));
+        );
     }
 
     let local_path = repo::local_repo_path(config)?;
@@ -100,40 +71,103 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
     }
     let mut failed = sync.failed || has_incomplete;
     if let Some(protected) = sync.protected_local {
-        let local_arg = local_target.restic_arg();
-        let local_snaps = restic
-            .snapshots(config, &local_arg, Some(interrupt), None)?
-            .unwrap_or_default();
-        let local_groups = repo::group_snapshots(local_snaps);
-        let local_runs = verified_repo_runs(
-            &restic,
+        failed |= apply_upload_local_expiry(
             config,
-            &local_arg,
-            &local_groups,
-            &host,
-            Some(interrupt),
-        )?;
-        let plan = retention::plan_local(&local_runs, &host, keep_local, &protected);
-        let expired_set: BTreeSet<String> = plan.expire.iter().cloned().collect();
-        let needs_prune = state::is_prune_pending(config, false) || !plan.expire.is_empty();
-        let local_failed = apply_expiry_and_prune(
             &restic,
-            config,
-            &local_arg,
-            &local_groups,
-            &expired_set,
+            &local_target,
             &host,
-            needs_prune,
-            false,
+            keep_local,
+            &protected,
+            &sync.local_groups,
+            &sync.verified_local,
             interrupt,
-            None,
         )?;
-        if !local_failed {
-            state::clear_prune_pending(config, false)?;
-        }
-        failed |= local_failed;
     }
     Ok(ExitCode::from(u8::from(failed)))
+}
+
+fn run_upload_remote_only(
+    config: &Config,
+    restic: &Restic,
+    remote_target: &RepoTarget,
+    host: &str,
+    policy: RemotePolicy,
+    tz: &jiff::tz::TimeZone,
+    interrupt: &Interrupt,
+) -> Result<ExitCode> {
+    state::check_state_path(config)?;
+    note!("no local runs await upload (backup_keep_local is 0); applying remote retention");
+    if !repo::validate_existing(restic, config, remote_target, interrupt)? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let remote_arg = remote_target.restic_arg();
+    let Some(snaps) = restic.snapshots(config, &remote_arg, Some(interrupt), None)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    restic.preflight_locks(config, &remote_arg, interrupt)?;
+    let groups = repo::group_snapshots(snaps);
+    let verified = verify_repo_runs(restic, config, &remote_arg, &groups, host, Some(interrupt))?;
+    if verified.had_verification_error {
+        warn!("skipping remote expiry because one or more runs could not be verified");
+        return Ok(ExitCode::FAILURE);
+    }
+    let expired = retention::plan_remote_expiry(&verified.runs, host, policy, tz)?;
+    let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
+    let needs_prune = state::is_prune_pending(config, true) || !expired.is_empty();
+    let failed = apply_expiry_and_prune(
+        restic,
+        config,
+        &remote_arg,
+        &groups,
+        &expired_set,
+        host,
+        needs_prune,
+        true,
+        interrupt,
+        None,
+    )?;
+    if !failed {
+        state::clear_prune_pending(config, true)?;
+    }
+    Ok(ExitCode::from(u8::from(failed)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_upload_local_expiry(
+    config: &Config,
+    restic: &Restic,
+    local_target: &RepoTarget,
+    host: &str,
+    keep_local: usize,
+    protected: &BTreeSet<String>,
+    local_groups: &[GroupedRun],
+    verified_local: &crate::run::maintenance::VerifiedRuns,
+    interrupt: &Interrupt,
+) -> Result<bool> {
+    if verified_local.had_verification_error {
+        warn!("skipping local expiry because one or more local runs could not be verified");
+        return Ok(true);
+    }
+    let local_arg = local_target.restic_arg();
+    let plan = retention::plan_local(&verified_local.runs, host, keep_local, protected);
+    let expired_set: BTreeSet<String> = plan.expire.iter().cloned().collect();
+    let needs_prune = state::is_prune_pending(config, false) || !plan.expire.is_empty();
+    let local_failed = apply_expiry_and_prune(
+        restic,
+        config,
+        &local_arg,
+        local_groups,
+        &expired_set,
+        host,
+        needs_prune,
+        false,
+        interrupt,
+        None,
+    )?;
+    if !local_failed {
+        state::clear_prune_pending(config, false)?;
+    }
+    Ok(local_failed)
 }
 
 /// `holo backup verify [--remote] [--host <host>] [--read-data | --read-data-subset <spec>]`.

@@ -172,7 +172,7 @@ pub(crate) fn load_published_run<'a>(
     Ok((group, manifest))
 }
 
-fn verify_group_manifest(
+pub(crate) fn verify_group_manifest(
     restic: &Restic,
     config: &Config,
     repo_arg: &str,
@@ -182,16 +182,15 @@ fn verify_group_manifest(
     let Some(cfg_snap) = group.config.as_ref() else {
         return Ok(None);
     };
+    let Some(tags) = group.config_tags.as_ref() else {
+        return Ok(None);
+    };
     let manifest_bytes =
         restic.dump(config, repo_arg, &cfg_snap.id, "/manifest.toml", interrupt)?;
     let manifest_text =
         std::str::from_utf8(&manifest_bytes).context("manifest.toml is not UTF-8")?;
     let mut manifest = Manifest::parse(manifest_text)?;
-    let expected = group
-        .config_tags
-        .as_ref()
-        .map_or(0, |tags| tags.complete_apps);
-    if expected > 0 && !maintenance::run_matches_manifest_apps(group, &manifest, expected) {
+    if !maintenance::run_matches_manifest_apps(group, &manifest, tags.complete_apps) {
         return Ok(None);
     }
     enrich_config_archive(&mut manifest, cfg_snap);

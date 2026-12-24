@@ -3419,6 +3419,24 @@ fn assert_config_load_masks_secret_bearing_dir_and_env_warning() {
     assert!(stderr.contains("loaded "), "{stderr}");
     assert!(stderr.contains("********"), "{stderr}");
     assert!(!stderr.contains(secret), "{stderr}");
+
+    // Unknown preference in config.toml must still mask the stored secret in the error path.
+    assert_invalid_config_masks_secret_dir(&fx, &holo_cfg, secret);
+}
+
+fn assert_invalid_config_masks_secret_dir(fx: &Fixture, holo_cfg: &Path, secret: &str) {
+    fs::write(holo_cfg.join("config.toml"), "unknown_pref = \"x\"\n").unwrap();
+    let bad_cfg = fx
+        .holo()
+        .env("HOLO_CONFIG", holo_cfg.join("config.toml"))
+        .args(["-v", "backup", "create", "--dry-run"])
+        .output()
+        .unwrap();
+    let bad_err = String::from_utf8_lossy(&bad_cfg.stderr);
+    assert_eq!(bad_cfg.status.code(), Some(1), "{bad_err}");
+    assert!(bad_err.contains("unknown key `unknown_pref`"), "{bad_err}");
+    assert!(bad_err.contains("********"), "{bad_err}");
+    assert!(!bad_err.contains(secret), "{bad_err}");
 }
 
 fn assert_rotated_secret_not_in_cmd(
@@ -3796,6 +3814,323 @@ fn failed_run_with_orphan_replacing_complete_app_reports_incomplete() {
     let ls_remote = ls_all_json(&fx);
     assert_eq!(ls_remote["runs"][0]["state"], "incomplete");
     assert_eq!(ls_remote["runs"][0]["place"], "remote");
+}
+
+fn find_run_config_snapshot_id(fx: &Fixture, repo: &Path, run_time: &str) -> String {
+    let snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(repo, &["snapshots", "--json"])).unwrap();
+    let run_tag = format!("run:{run_time}");
+    snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == &run_tag) && tags.iter().any(|t| t == "kind:config")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn write_fail_once_dump_wrapper(fx: &Fixture, snap_id: &str, marker_name: &str) -> PathBuf {
+    let marker = fx.path(marker_name);
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {snap_id} /manifest.toml \"*)\n\
+                 if [ ! -f \"{}\" ]; then\n\
+                   touch \"{}\"\n\
+                   echo 'simulated transient dump failure' >&2\n\
+                   exit 1\n\
+                 fi ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            marker.display(),
+            marker.display(),
+            restic_bin().display()
+        ),
+    );
+    wrapper
+}
+
+#[test]
+fn transient_remote_manifest_dump_error_suppresses_expiry_and_fails() {
+    let fx = seed_two_mirrored_two_app_runs();
+    let first_remote_cfg = find_run_config_snapshot_id(&fx, &fx.remote_repo("host"), FIRST_RUN);
+    let wrapper = write_fail_once_dump_wrapper(&fx, &first_remote_cfg, "fail-once-marker");
+
+    let direct = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("HOLO_BACKUP_KEEP_DAILY", "7")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let direct_err = String::from_utf8_lossy(&direct.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(direct.status.code(), Some(1), "{direct_err}");
+    assert!(
+        direct_err.contains("simulated transient dump failure"),
+        "{direct_err}"
+    );
+    assert!(
+        !direct_err.contains(&format!("removed run {FIRST_RUN}")),
+        "{direct_err}"
+    );
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn transient_local_manifest_dump_error_keeps_awaiting_upload_run() {
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    fx2.create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx2.create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    let first_local_cfg = find_run_config_snapshot_id(&fx2, &fx2.local_repo(), FIRST_RUN);
+    let wrapper2 = write_fail_once_dump_wrapper(&fx2, &first_local_cfg, "fail-local-once");
+    let up2 = fx2
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "7")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let up2_err = String::from_utf8_lossy(&up2.stderr);
+    fs::remove_file(&wrapper2).unwrap();
+    assert_eq!(up2.status.code(), Some(1), "{up2_err}");
+    assert!(
+        up2_err.contains("simulated transient dump failure"),
+        "{up2_err}"
+    );
+    assert!(
+        !up2_err.contains(&format!("removed run {FIRST_RUN}")),
+        "{up2_err}"
+    );
+    fx2.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn equal_count_orphan_cannot_bypass_missing_data_or_dry_run_retention() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx.create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    forget_run_app_snapshot(&fx, &fx.local_repo(), SECOND_RUN, "app:alpha");
+    inject_orphan_gamma(&fx, &fx.local_repo(), SECOND_RUN);
+
+    // Dry-run retention with `keep_local=2` must agree with actual retention
+    // and NOT predict removing intact FIRST_RUN.
+    let dry = fx
+        .create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry.status.success(), "{dry_err}");
+    assert!(
+        !dry_err.contains(&format!("would remove run {FIRST_RUN}")),
+        "{dry_err}"
+    );
+
+    // Make data_dir lose `alpha`: missing-data protection must check intact
+    // FIRST_RUN's authorized manifest apps (`alpha`) and refuse to overwrite it.
+    fs::remove_dir_all(fx.path("apps/alpha")).unwrap();
+    let create = fx
+        .create_at(THIRD_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    let create_err = String::from_utf8_lossy(&create.stderr);
+    assert_eq!(create.status.code(), Some(1), "{create_err}");
+    assert!(
+        create_err.contains("no app has a data folder in data_dir"),
+        "{create_err}"
+    );
+    fx.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn zero_complete_apps_tag_tampering_and_count_incomplete_local_upload_fail_closed() {
+    // 1. Tampering `complete_apps:1` -> `complete_apps:0` after deleting app
+    //    snapshot must NOT bypass manifest verification in `show` or expiry.
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    forget_run_app_snapshot(&fx, &fx.remote_repo("host"), SECOND_RUN, "app:alpha");
+    let remote_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    let second_cfg = remote_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == &format!("run:{SECOND_RUN}"))
+                && tags.iter().any(|t| t == "kind:config")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.restic_raw(
+        &fx.remote_repo("host"),
+        &[
+            "tag",
+            &second_cfg,
+            "--remove",
+            "complete_apps:1",
+            "--add",
+            "complete_apps:0",
+        ],
+    );
+
+    let shown: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "show", "latest", "--remote", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(shown["run"], FIRST_RUN);
+
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&up.stderr).contains(&format!("removed run {FIRST_RUN}")),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+
+    // 2. Removing the only completed local app snapshot (without an orphan)
+    //    against an empty remote must make `backup upload` fail, not claim
+    //    `every run is on the remote`.
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    fx2.create_at(FIRST_RUN).assert().success();
+    forget_run_app_snapshot(&fx2, &fx2.local_repo(), FIRST_RUN, "app:alpha");
+    let up2 = fx2.remote().args(["backup", "upload"]).output().unwrap();
+    let up2_err = String::from_utf8_lossy(&up2.stderr);
+    assert_eq!(up2.status.code(), Some(1), "{up2_err}");
+    assert!(!up2_err.contains("every run is on the remote"), "{up2_err}");
+}
+
+#[test]
+fn mirrored_create_expiry_dump_error_keeps_older_run_on_remote() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("HOLO_BACKUP_KEEP_DAILY", "7")
+        .assert()
+        .success();
+    let remote_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    let first_remote_cfg = remote_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == &format!("run:{FIRST_RUN}"))
+                && tags.iter().any(|t| t == "kind:config")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Fail the expiry-pass dump of FIRST_RUN on remote while creating SECOND_RUN.
+    let hits = fx.path("remote-dump-hits");
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {first_remote_cfg} /manifest.toml \"*)\n\
+                 echo x >> \"{}\"\n\
+                 if [ \"$(wc -l < \"{}\")\" -eq 1 ]; then\n\
+                   echo 'simulated remote expiry dump error' >&2\n\
+                   exit 1\n\
+                 fi ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            hits.display(),
+            hits.display(),
+            restic_bin().display()
+        ),
+    );
+
+    let out = fx
+        .remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("HOLO_BACKUP_KEEP_DAILY", "7")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("simulated remote expiry dump error"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("removed run {FIRST_RUN} from the remote")),
+        "{stderr}"
+    );
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
 }
 
 fn ls_all_json(fx: &Fixture) -> serde_json::Value {
