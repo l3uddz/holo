@@ -2026,6 +2026,11 @@ if [ "${{FAKE_EXIT3_KIND-}}" != "" ]; then
             if [ "$rc" -ne 0 ]; then exit "$rc"; fi
             if [ "$FAKE_EXIT3_KIND" = "vanished" ]; then
                 printf '{{"message_type":"error","error":{{"message":"open apps/alpha/tmp/gone.tmp: no such file or directory"}},"during":"archival","item":"apps/alpha/tmp/gone.tmp"}}\n' >&2
+            elif [ "$FAKE_EXIT3_KIND" = "spoofed" ]; then
+                printf '{{"message_type":"error","error":{{"message":"open apps/alpha/no such file or directory: permission denied"}},"during":"archival","item":"apps/alpha/no such file or directory"}}\n' >&2
+            elif [ "$FAKE_EXIT3_KIND" = "mixed" ]; then
+                printf '{{"message_type":"error","error":{{"message":"open apps/alpha/tmp/gone.tmp: no such file or directory"}},"during":"archival","item":"apps/alpha/tmp/gone.tmp"}}\n' >&2
+                printf '{{"message_type":"error","error":{{"message":"read apps/alpha/db.sqlite: input/output error"}},"during":"archival","item":"apps/alpha/db.sqlite"}}\n' >&2
             else
                 printf '{{"message_type":"error","error":{{"message":"open apps/alpha/db.sqlite: permission denied"}},"during":"archival","item":"apps/alpha/db.sqlite"}}\n' >&2
             fi
@@ -2055,34 +2060,13 @@ exec "{}" "$@"
     );
     let vanished_err = String::from_utf8_lossy(&vanished.stderr);
     assert!(!vanished_err.contains("\"message_type\""), "{vanished_err}");
-    let show_ok: serde_json::Value = serde_json::from_slice(
-        &fx.holo()
-            .args(["backup", "show", SECOND_RUN, "--json"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+    let show_ok = show_run_json(&fx, SECOND_RUN);
     assert_eq!(show_ok["state"], "complete");
-    let alpha = show_ok["archives"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "alpha")
-        .unwrap();
+    let alpha = archive_by_name(&show_ok, "alpha");
     assert_eq!(alpha["warnings"], 1);
 
     // 2. Non-vanished read error -> fails app, preserves SECOND_RUN as healthy recovery point.
-    let failed = fx
-        .create_at(THIRD_RUN)
-        .env("FAKE_EXIT3_KIND", "eacces")
-        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
-        .output()
-        .unwrap();
-    assert_eq!(failed.status.code(), Some(1));
-    let failed_err = String::from_utf8_lossy(&failed.stderr);
-    assert!(failed_err.contains("permission denied"), "{failed_err}");
-    assert!(!failed_err.contains("\"message_type\""), "{failed_err}");
+    assert_exit3_failure(&fx, THIRD_RUN, "eacces", "permission denied", None);
     let ls: serde_json::Value = serde_json::from_slice(
         &fx.holo()
             .args(["backup", "ls", "--json"])
@@ -2098,6 +2082,72 @@ exec "{}" "$@"
         .map(|r| (r["name"].as_str().unwrap(), r["state"].as_str().unwrap()))
         .collect();
     assert_eq!(runs, [(THIRD_RUN, "failed: 1"), (SECOND_RUN, "complete")]);
+
+    // 3. Filename containing "no such file or directory" with EACCES must still fail.
+    assert_exit3_failure(
+        &fx,
+        "20261104T030000Z",
+        "spoofed",
+        "permission denied",
+        None,
+    );
+
+    // 4. Mixed exit-3 (vanished temp file before real EIO) must blame db.sqlite, not gone.tmp.
+    assert_exit3_failure(
+        &fx,
+        "20261105T030000Z",
+        "mixed",
+        "input/output error",
+        Some("gone.tmp"),
+    );
+    let show_mixed = show_run_json(&fx, "20261105T030000Z");
+    assert!(
+        archive_by_name(&show_mixed, "alpha")["error"]
+            .as_str()
+            .unwrap()
+            .contains("input/output error")
+    );
+}
+
+fn assert_exit3_failure(
+    fx: &Fixture,
+    run: &str,
+    kind: &str,
+    expected: &str,
+    forbidden: Option<&str>,
+) {
+    let out = fx
+        .create_at(run)
+        .env("FAKE_EXIT3_KIND", kind)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(expected), "{kind}: {stderr}");
+    assert!(!stderr.contains("\"message_type\""), "{kind}: {stderr}");
+    if let Some(bad) = forbidden {
+        assert!(!stderr.contains(bad), "{kind}: {stderr}");
+    }
+}
+
+fn show_run_json(fx: &Fixture, run: &str) -> serde_json::Value {
+    let out = fx
+        .holo()
+        .args(["backup", "show", run, "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn archive_by_name<'a>(show: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    show["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == name)
+        .unwrap()
 }
 
 #[test]
@@ -2106,20 +2156,24 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
 
     let fx = Fixture::new();
     fx.app("alpha");
-    // Stack file with 0660 mode and fixed mtime + unreadable file containing secrets.
+    // Stack file with 0660 mode and distinct atime/mtime + unreadable file containing secrets.
     fx.write("stack/alpha/shared.cfg", "mode-check\n");
     let shared = fx.path("stack/alpha/shared.cfg");
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o660)).unwrap();
-    let fixed_ts = rustix::fs::Timespec {
+    let access_ts = rustix::fs::Timespec {
         tv_sec: 1_700_000_000,
+        tv_nsec: 0,
+    };
+    let modify_ts = rustix::fs::Timespec {
+        tv_sec: 1_710_000_000,
         tv_nsec: 0,
     };
     rustix::fs::utimensat(
         rustix::fs::CWD,
         &shared,
         &rustix::fs::Timestamps {
-            last_access: fixed_ts,
-            last_modification: fixed_ts,
+            last_access: access_ts,
+            last_modification: modify_ts,
         },
         rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
     )
@@ -2145,7 +2199,7 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
     );
     assert!(!create_stderr.contains(RESTIC_PASS), "{create_stderr}");
 
-    // Restoring stack must preserve 0660 mode and mtime (not reduced by umask).
+    // Restoring stack must preserve 0660 mode and both atime and mtime.
     fs::remove_dir_all(fx.path("stack")).unwrap();
     fx.holo()
         .args(["restore", FIRST_RUN, "--config", "--overwrite-config"])
@@ -2153,7 +2207,8 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
         .success();
     let restored_meta = fs::metadata(&shared).unwrap();
     assert_eq!(restored_meta.permissions().mode() & 0o777, 0o660);
-    assert_eq!(restored_meta.mtime(), 1_700_000_000);
+    assert_eq!(restored_meta.atime(), 1_700_000_000);
+    assert_eq!(restored_meta.mtime(), 1_710_000_000);
 
     // Rotate TOKEN and fail ONLY `dump ... /config/env.toml`: `backup show` must fail closed.
     fx.write(
@@ -2278,37 +2333,62 @@ fn rejects_v1_repo_enforces_private_dir_strips_conflicting_env_and_handles_newli
     assert_eq!(mode(&v1_repo), 0o700);
     fs::remove_dir_all(&v1_repo).unwrap();
 
-    // Excluded file inside an ancestor directory containing a newline succeeds cleanly.
+    // Excluded file inside newline ancestors, empty excluded dir sibling, and
+    // multi-newline ancestors all work cleanly with real Restic.
     fs::create_dir(fx.path("apps/alpha/dir\nparent")).unwrap();
     fx.write("apps/alpha/dir\nparent/drop.tmp", "drop");
     fx.write("apps/alpha/dir\nparent/keep.txt", "keep");
     fs::create_dir(fx.path("apps/alpha/dirXparent")).unwrap();
     fx.write("apps/alpha/dirXparent/keep.txt", "sibling");
-    fx.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    fx.write("apps/alpha/a\nb", "drop-file");
+    fs::create_dir(fx.path("apps/alpha/aXb")).unwrap();
+    fx.write("apps/alpha/aXb/child", "drop-child");
+    fs::create_dir(fx.path("apps/alpha/a\nb\nc")).unwrap();
+    fx.write("apps/alpha/a\nb\nc/omit.tmp", "drop-multi");
+    fs::create_dir(fx.path("apps/alpha/a\nbXc")).unwrap();
+    fx.write("apps/alpha/a\nbXc/keep.txt", "keep-multi");
+    fx.write(
+        "stack/alpha/backup.toml",
+        "exclude = [\"*.tmp\", \"a*b\"]\n",
+    );
     fx.create_at(FIRST_RUN)
         .env("RESTIC_PACK_SIZE", "invalid")
         .assert()
         .success();
-    let show: serde_json::Value = serde_json::from_slice(
-        &fx.holo()
-            .args(["backup", "show", FIRST_RUN, "--json"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let snap_id = show["archives"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "alpha")
-        .unwrap()["snapshot_id"]
+    let show = show_run_json(&fx, FIRST_RUN);
+    let snap_id = archive_by_name(&show, "alpha")["snapshot_id"]
         .as_str()
         .unwrap();
-    let ls = fx.restic_raw(&fx.local_repo(), &["ls", snap_id]);
-    assert!(ls.contains("/apps/alpha/dir\nparent/keep.txt"), "{ls}");
-    assert!(ls.contains("/apps/alpha/dirXparent/keep.txt"), "{ls}");
-    assert!(!ls.contains("drop.tmp"), "{ls}");
+    let ls_paths: std::collections::BTreeSet<String> = fx
+        .restic_raw(&fx.local_repo(), &["ls", "--json", snap_id])
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|val| val["message_type"] == "node")
+        .filter_map(|val| val["path"].as_str().map(str::to_owned))
+        .collect();
+    for expected in [
+        "/apps/alpha/dir\nparent/keep.txt",
+        "/apps/alpha/dirXparent/keep.txt",
+        "/apps/alpha/aXb",
+        "/apps/alpha/a\nb\nc",
+        "/apps/alpha/a\nbXc/keep.txt",
+    ] {
+        assert!(
+            ls_paths.contains(expected),
+            "missing {expected:?} in {ls_paths:?}"
+        );
+    }
+    for forbidden in [
+        "/apps/alpha/dir\nparent/drop.tmp",
+        "/apps/alpha/a\nb",
+        "/apps/alpha/aXb/child",
+        "/apps/alpha/a\nb\nc/omit.tmp",
+    ] {
+        assert!(
+            !ls_paths.contains(forbidden),
+            "unexpected {forbidden:?} in {ls_paths:?}"
+        );
+    }
 }
 
 #[test]
@@ -2360,4 +2440,176 @@ exec "{}" "$@"
     assert!(err.contains("remote auth rejected ********"), "{err}");
     assert!(!err.contains("sample-secret-value"), "{err}");
     assert!(!err.contains("holo-helper-walk-warnings"), "{err}");
+}
+
+#[test]
+fn failed_exclusion_cleanup_aborts_unpublishes_and_never_uploads_excluded_data() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    common::write_executable(
+        &fx.path("bin/restic"),
+        format!(
+            r#"#!/bin/sh
+if [ "${{FAKE_LOCK_REWRITE_FORGET-}}" = 1 ]; then
+    case "$*" in
+        *" rewrite "*|*" forget "*) echo 'simulated lock error' >&2; exit 11 ;;
+    esac
+fi
+exec "{}" "$@"
+"#,
+            restic_bin().display()
+        ),
+    );
+    fx.create_at(FIRST_RUN)
+        .arg("--live")
+        .env("HOLO_TEST_RACE_FILE", "omit.tmp:secret-excluded")
+        .env("FAKE_LOCK_REWRITE_FORGET", "1")
+        .assert()
+        .code(1);
+
+    // Run must NOT be published when the tainted snapshot could not be forgotten.
+    let ls: serde_json::Value = serde_json::from_slice(
+        &fx.holo()
+            .args(["backup", "ls", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(ls["runs"][0]["state"], "incomplete");
+
+    // Subsequent upload must NEVER copy the tainted snapshot containing `omit.tmp`.
+    fx.remote().args(["backup", "upload"]).assert().success();
+    let remote_snaps = fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(&remote_snaps).unwrap();
+    assert!(
+        parsed.as_array().is_none_or(Vec::is_empty),
+        "tainted snapshot was uploaded to remote: {remote_snaps}"
+    );
+}
+
+#[test]
+fn dry_run_and_rclone_probe_mask_stored_and_env_only_secrets() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+
+    // Dry-run masks env-only RESTIC_PASSWORD even when absent from env.toml.
+    let env_only_pw = "env-only-restic-secret-99";
+    fx.write("config/env.toml", "TOKEN = \"sample-secret-value\"\n");
+    let dry = fx
+        .holo()
+        .args(["backup", "create", "--dry-run", "--exclude", env_only_pw])
+        .env("RESTIC_PASSWORD", env_only_pw)
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(!dry_err.contains(env_only_pw), "{dry_err}");
+    assert!(dry_err.contains("********"), "{dry_err}");
+
+    // Verbose upload masks stored secrets echoed in rclone config probe stderr.
+    let upload_probe = fx
+        .remote()
+        .args(["backup", "upload", "-v"])
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("RCLONE_CONFIG", fx.path("missing-sample-secret-value.conf"))
+        .output()
+        .unwrap();
+    let probe_err = String::from_utf8_lossy(&upload_probe.stderr);
+    assert!(!probe_err.contains("sample-secret-value"), "{probe_err}");
+}
+
+#[test]
+fn verify_prune_reject_v1_tighten_mode_mark_pending_and_clean_failed_config_restore() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+
+    // 1. `verify` and `prune` reject existing format-v1 repo and tighten 0775 -> 0700.
+    let v1_repo = fx.local_repo();
+    fs::create_dir_all(&v1_repo).unwrap();
+    let init = Command::new(restic_bin())
+        .args([
+            "-r",
+            &v1_repo.display().to_string(),
+            "init",
+            "--repository-version",
+            "1",
+        ])
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_CACHE_DIR", fx.path("restic-cache"))
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    for sub in ["verify", "prune"] {
+        fs::set_permissions(&v1_repo, fs::Permissions::from_mode(0o775)).unwrap();
+        fx.holo()
+            .args(["backup", sub])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("repository version 2"));
+        assert_eq!(mode(&v1_repo), 0o700, "{sub}");
+    }
+    fs::remove_dir_all(&v1_repo).unwrap();
+
+    // 2. Manual non-dry-run prune sets `local_prune_pending = true` write-ahead.
+    let ro_dir = fx.path("stack/ro_restore");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("inside.txt"), "keep").unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    fx.create_at(FIRST_RUN).assert().success();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    common::write_executable(
+        &fx.path("bin/restic"),
+        format!(
+            r#"#!/bin/sh
+if [ "${{FAKE_FAIL_PRUNE-}}" = 1 ]; then
+    case "$*" in *" prune "*) echo 'simulated prune error' >&2; exit 1 ;; esac
+fi
+if [ "${{FAKE_FAIL_CONFIG_RESTORE-}}" = 1 ]; then
+    case "$*" in *" restore "*)
+        "{}" "$@"
+        echo 'simulated partial restore failure' >&2
+        exit 1
+        ;;
+    esac
+fi
+exec "{}" "$@"
+"#,
+            restic_bin().display(),
+            restic_bin().display()
+        ),
+    );
+    fx.write("config/backup-state.toml", "local_prune_pending = false\n");
+    fx.holo()
+        .args(["backup", "prune"])
+        .env("FAKE_FAIL_PRUNE", "1")
+        .assert()
+        .code(1);
+    assert!(
+        fs::read_to_string(fx.path("config/backup-state.toml"))
+            .unwrap()
+            .contains("local_prune_pending = true")
+    );
+
+    // 3. Failed config restore with 0500 stack dir leaves no plaintext env.toml behind.
+    let runtime_dir = fx.path("restore-runtime");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fx.holo()
+        .args(["restore", FIRST_RUN, "--config", "--overwrite-config"])
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("FAKE_FAIL_CONFIG_RESTORE", "1")
+        .assert()
+        .code(1);
+    let leftovers: Vec<_> = fs::read_dir(&runtime_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover config restore dirs: {leftovers:?}"
+    );
 }

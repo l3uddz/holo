@@ -552,6 +552,29 @@ pub(crate) fn check_local_repo_dir(repo_dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Validates an existing repository before verification, pruning, removal, or
+/// upload: enforces user-owned mode `0700` on local repositories and requires
+/// Restic format version `>= 2`. Returns `Ok(true)` if the repository exists
+/// and is valid, or `Ok(false)` if it does not exist yet.
+pub(crate) fn validate_existing(
+    restic: &Restic,
+    config: &Config,
+    target: &RepoTarget,
+    interrupt: &Interrupt,
+) -> Result<bool> {
+    if let Some(local) = target.local_path() {
+        if !check_local_repo_dir(local)? {
+            return Ok(false);
+        }
+        ensure_private_dir(local)?;
+    }
+    let Some(version) = restic.repo_version(config, &target.restic_arg(), Some(interrupt))? else {
+        return Ok(false);
+    };
+    ensure_v2_version(&target.restic_arg(), version)?;
+    Ok(true)
+}
+
 /// Ensures `target` is initialized as a Restic v2 repository (and mode `0700`
 /// for local repositories), copying chunker parameters from `align_from` when
 /// that sibling repository already exists.
@@ -562,34 +585,15 @@ pub(crate) fn ensure_initialized(
     align_from: Option<&RepoTarget>,
     interrupt: &Interrupt,
 ) -> Result<bool> {
-    if let Some(local) = target.local_path() {
-        if check_local_repo_dir(local)? {
-            ensure_private_dir(local)?;
-            verify_existing_v2(restic, config, &target.restic_arg(), interrupt)?;
-            return Ok(false);
-        }
-        ensure_private_dir(local)?;
-    } else if let Some(version) =
-        restic.repo_version(config, &target.restic_arg(), Some(interrupt))?
-    {
-        ensure_v2_version(&target.restic_arg(), version)?;
+    if validate_existing(restic, config, target, interrupt)? {
         return Ok(false);
+    }
+    if let Some(local) = target.local_path() {
+        ensure_private_dir(local)?;
     }
     let from_arg = resolve_chunker_source(restic, config, align_from, interrupt)?;
     restic.init(config, &target.restic_arg(), from_arg.as_deref(), interrupt)?;
     Ok(true)
-}
-
-fn verify_existing_v2(
-    restic: &Restic,
-    config: &Config,
-    repo_arg: &str,
-    interrupt: &Interrupt,
-) -> Result<()> {
-    let version = restic
-        .repo_version(config, repo_arg, Some(interrupt))?
-        .with_context(|| format!("repository {repo_arg} is missing its config"))?;
-    ensure_v2_version(repo_arg, version)
 }
 
 fn ensure_v2_version(repo_arg: &str, version: u32) -> Result<()> {

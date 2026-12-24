@@ -3,14 +3,15 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::warn;
 
 use super::state;
+use crate::manifest::{Kind, Manifest, Status};
 use crate::notify::Summary;
-use crate::repo::{self, GroupedRun, RepoTarget, UploadPlace};
+use crate::repo::{self, AppSnapshot, GroupedRun, RepoTarget, UploadPlace};
 use crate::restic::Restic;
 use crate::retention::{self, RemotePolicy, RepoRun};
 use crate::signals::Interrupt;
@@ -368,9 +369,10 @@ fn record_sync_summary(
     }
 }
 
-/// Copies missing completed `kind:app` snapshots first (never invoking
-/// `restic copy` with an empty list), verifies them on the remote by
-/// `canonical_id` + tags, and copies the promoted `kind:config` snapshot last.
+/// Copies missing manifest-authorized `kind:app` snapshots first (never
+/// invoking `restic copy` with an empty list and never uploading orphaned or
+/// tainted app snapshots absent from `manifest.toml`), verifies them on the
+/// remote by `canonical_id` + tags, and copies the promoted `kind:config` last.
 fn copy_one_run(
     restic: &Restic,
     config: &Config,
@@ -380,8 +382,15 @@ fn copy_one_run(
     remote_run: Option<&GroupedRun>,
     interrupt: &Interrupt,
 ) -> Result<Vec<GroupedRun>> {
-    let missing_apps: Vec<String> = local_run
-        .apps
+    let cfg = local_run.config.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "local run {} has no promoted config snapshot",
+            local_run.time
+        )
+    })?;
+    let authorized_apps =
+        authorized_app_snapshots(restic, config, local_arg, local_run, &cfg.id, interrupt)?;
+    let missing_apps: Vec<String> = authorized_apps
         .iter()
         .filter(|app| remote_run.is_none_or(|rem| !repo::app_present_in(app, rem)))
         .map(|app| app.snapshot.id.clone())
@@ -396,19 +405,13 @@ fn copy_one_run(
     let verified_remote = after_groups
         .iter()
         .find(|g| g.host == local_run.host && g.time == local_run.time);
-    for app in &local_run.apps {
+    for app in &authorized_apps {
         anyhow::ensure!(
             verified_remote.is_some_and(|rem| repo::app_present_in(app, rem)),
             "copied app snapshot {} was not confirmed on remote",
             app.app
         );
     }
-    let cfg = local_run.config.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "local run {} has no promoted config snapshot",
-            local_run.time
-        )
-    })?;
     let cfg_already = verified_remote
         .and_then(|rem| rem.config.as_ref())
         .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg));
@@ -428,12 +431,70 @@ fn copy_one_run(
     let confirmed = final_groups
         .iter()
         .find(|g| g.host == local_run.host && g.time == local_run.time);
+    let config_ok = confirmed
+        .and_then(|rem| rem.config.as_ref())
+        .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg));
+    let apps_ok = authorized_apps
+        .iter()
+        .all(|app| confirmed.is_some_and(|rem| repo::app_present_in(app, rem)));
     anyhow::ensure!(
-        repo::classify_upload(local_run, confirmed) == UploadPlace::Synced,
+        config_ok && apps_ok,
         "copied run {} was not confirmed complete on remote",
         local_run.time
     );
     Ok(final_groups)
+}
+
+fn authorized_app_snapshots<'a>(
+    restic: &Restic,
+    config: &Config,
+    local_arg: &str,
+    local_run: &'a GroupedRun,
+    cfg_snap_id: &str,
+    interrupt: &Interrupt,
+) -> Result<Vec<&'a AppSnapshot>> {
+    let raw = restic
+        .dump(
+            config,
+            local_arg,
+            cfg_snap_id,
+            "/manifest.toml",
+            Some(interrupt),
+        )
+        .with_context(|| format!("read manifest.toml for local run {}", local_run.time))?;
+    let text = std::str::from_utf8(&raw).context("local manifest.toml is not UTF-8")?;
+    let manifest = Manifest::parse(text)?;
+    let mut authorized = Vec::new();
+    for archive in manifest
+        .archives
+        .iter()
+        .filter(|a| a.kind == Kind::App && a.status == Status::Complete)
+    {
+        let stack = archive
+            .stack
+            .as_deref()
+            .with_context(|| format!("manifest app `{}` has no stack", archive.name))?;
+        let canonical = archive
+            .expected_canonical_id()
+            .with_context(|| format!("manifest app `{}` has no snapshot ID", archive.name))?;
+        let app_snap = local_run
+            .apps
+            .iter()
+            .find(|entry| {
+                entry.app == archive.name
+                    && entry.stack == stack
+                    && (entry.snapshot.canonical_id() == canonical
+                        || entry.snapshot.id == canonical)
+            })
+            .with_context(|| {
+                format!(
+                    "manifest app `{}` ({canonical}) is missing from local run {}",
+                    archive.name, local_run.time
+                )
+            })?;
+        authorized.push(app_snap);
+    }
+    Ok(authorized)
 }
 
 /// Two-phase crash-safe expiry + optional `restic prune --max-unused 5%`.

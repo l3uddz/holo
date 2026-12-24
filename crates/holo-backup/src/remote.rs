@@ -36,13 +36,16 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
     let tz = retention::load_timezone(config.get(Key::Timezone))?;
     let remote_target = repo::remote_repo(config, &host)?;
     ensure_rclone_on_path()?;
-    let chunk_size = rclone::drive_chunk_size(interrupt)?;
+    let chunk_size = rclone::drive_chunk_size(config, interrupt)?;
     let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
 
     let keep_local = repo::keep_local_count(config)?;
     if keep_local == 0 {
         state::check_state_path(config)?;
         note!("no local runs await upload (backup_keep_local is 0); applying remote retention");
+        if !repo::validate_existing(&restic, config, &remote_target, interrupt)? {
+            return Ok(ExitCode::SUCCESS);
+        }
         let remote_arg = remote_target.restic_arg();
         let Some(snaps) = restic.snapshots(config, &remote_arg, Some(interrupt), None)? else {
             return Ok(ExitCode::SUCCESS);
@@ -72,11 +75,11 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
     }
 
     let local_path = repo::local_repo_path(config)?;
-    if !local_path.join("config").is_file() {
+    let local_target = RepoTarget::Local(local_path);
+    if !repo::validate_existing(&restic, config, &local_target, interrupt)? {
         note!("no local runs of host {host} await upload");
         return Ok(ExitCode::SUCCESS);
     }
-    let local_target = RepoTarget::Local(local_path);
     let sync = sync_local_to_remote(&restic, config, &host, &local_target, interrupt, None)?;
     if !sync.uploaded_any && !sync.failed {
         note!("every run is on the remote");
@@ -136,13 +139,15 @@ pub(crate) fn verify_cmd(
     }
     let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
     step!("verifying backup repository {}", target.restic_arg());
-    let res = restic.check(
-        config,
-        &target.restic_arg(),
-        read_data,
-        read_data_subset,
-        &interrupt,
-    );
+    let res = repo::validate_existing(&restic, config, &target, &interrupt).and_then(|_| {
+        restic.check(
+            config,
+            &target.restic_arg(),
+            read_data,
+            read_data_subset,
+            &interrupt,
+        )
+    });
     interrupt.finish("verify", res)?;
     done!("backup repository passed verification");
     Ok(ExitCode::SUCCESS)
@@ -164,7 +169,7 @@ pub(crate) fn prune_cmd(
         ensure_rclone_on_path()?;
     }
     let chunk_size = if target.is_remote() {
-        rclone::drive_chunk_size(&interrupt)?
+        rclone::drive_chunk_size(config, &interrupt)?
     } else {
         None
     };
@@ -172,13 +177,18 @@ pub(crate) fn prune_cmd(
     step!("pruning backup repository {}", target.restic_arg());
     let output = interrupt.finish(
         "prune",
-        restic.prune(
-            config,
-            &target.restic_arg(),
-            max_unused,
-            dry_run,
-            &interrupt,
-        ),
+        repo::validate_existing(&restic, config, &target, &interrupt).and_then(|exists| {
+            if exists && !dry_run {
+                state::mark_prune_pending(config, target.is_remote())?;
+            }
+            restic.prune(
+                config,
+                &target.restic_arg(),
+                max_unused,
+                dry_run,
+                &interrupt,
+            )
+        }),
     )?;
     if !dry_run {
         state::clear_prune_pending(config, target.is_remote())?;

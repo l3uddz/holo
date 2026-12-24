@@ -94,12 +94,13 @@ fn run_rm(
         remote::ensure_rclone_on_path()?;
     }
     let chunk_size = if target.is_remote() {
-        rclone::drive_chunk_size(interrupt)?
+        rclone::drive_chunk_size(config, interrupt)?
     } else {
         None
     };
     let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
     let repo_arg = target.restic_arg();
+    repo::validate_existing(&restic, config, &target, interrupt)?;
     let snaps = restic
         .snapshots(config, &repo_arg, Some(interrupt), None)?
         .unwrap_or_default();

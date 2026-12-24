@@ -94,11 +94,7 @@ impl<'a> Helper<'a> {
     }
 
     fn mask(&self, text: &str) -> String {
-        let masked = self.config.mask_stored_values(text);
-        match self.extra_mask {
-            Some(extra) => extra.mask_stored_values(&masked),
-            None => masked,
-        }
+        restic::sanitize(self.config, self.extra_mask, "", text)
     }
 
     fn next_name(&self) -> String {

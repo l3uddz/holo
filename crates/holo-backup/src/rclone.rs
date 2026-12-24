@@ -7,11 +7,13 @@ use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, Result, bail};
+use holo_config::Config;
 use holo_log::detail;
 use serde_json::Value;
 use tracing::debug;
 
 use crate::manifest::check_host_name;
+use crate::restic;
 use crate::signals::{Interrupt, Ticket};
 
 pub(crate) const FILTERS: &[&str] = &[
@@ -107,15 +109,23 @@ const DRIVE_CHUNK_SIZE: &str = "RCLONE_DRIVE_CHUNK_SIZE";
 
 /// The chunk size holo sets for a remote write unless already configured in
 /// the environment or in `rclone config redacted`.
-pub(crate) fn drive_chunk_size(interrupt: &Interrupt) -> Result<Option<&'static str>> {
+pub(crate) fn drive_chunk_size(
+    config: &Config,
+    interrupt: &Interrupt,
+) -> Result<Option<&'static str>> {
     if std::env::var_os(DRIVE_CHUNK_SIZE).is_some() {
         return Ok(None);
     }
-    match run(interrupt, "config", ["redacted"]) {
-        Ok(config) => Ok((!sets_drive_chunk_size(&config)).then_some("128M")),
+    let password = restic::resolve_password(config).unwrap_or_default();
+    let mask = |line: &str| restic::sanitize(config, None, &password, line);
+    match run(interrupt, "config", ["redacted"], &mask) {
+        Ok(rclone_cfg) => Ok((!sets_drive_chunk_size(&rclone_cfg)).then_some("128M")),
         Err(err) => {
             interrupt.check()?;
-            debug!("cannot read the rclone configuration: {err:#}");
+            debug!(
+                "cannot read the rclone configuration: {}",
+                mask(&format!("{err:#}"))
+            );
             Ok(None)
         }
     }
@@ -137,13 +147,14 @@ fn run(
     interrupt: &Interrupt,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    mask: &(impl Fn(&str) -> String + Sync),
 ) -> Result<String> {
     let verbose = tracing::enabled!(tracing::Level::DEBUG);
     let level = if verbose { "INFO" } else { "NOTICE" };
     let mut cmd = command("rclone", operation, level);
     cmd.args(args);
     let (child, ticket) = interrupt.spawn_rclone(&mut cmd)?;
-    let out = collect(child, ticket, verbose)?;
+    let out = collect(child, ticket, verbose, mask)?;
     interrupt.check()?;
     read_stdout(operation, out)
 }
@@ -172,7 +183,12 @@ fn read_stdout(operation: &str, output: Output) -> Result<String> {
         .with_context(|| format!("rclone {operation} gave invalid UTF-8"))
 }
 
-fn collect(mut child: Child, ticket: Ticket<'_>, verbose: bool) -> Result<Output> {
+fn collect(
+    mut child: Child,
+    ticket: Ticket<'_>,
+    verbose: bool,
+    mask: &(impl Fn(&str) -> String + Sync),
+) -> Result<Output> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let show_message = |message: &str| {
@@ -191,7 +207,8 @@ fn collect(mut child: Child, ticket: Ticket<'_>, verbose: bool) -> Result<Output
         let diagnostics = stderr
             .context("rclone stderr is missing")
             .and_then(|stderr| {
-                read_diagnostics(BufReader::new(stderr), show_message).context("read rclone stderr")
+                read_diagnostics(BufReader::new(stderr), mask, show_message)
+                    .context("read rclone stderr")
             });
         let stdout = capture
             .join()
@@ -252,6 +269,7 @@ impl Diagnostics {
 
 fn read_diagnostics(
     stderr: impl BufRead,
+    mask: &(impl Fn(&str) -> String + Sync),
     mut show_message: impl FnMut(&str),
 ) -> io::Result<Diagnostics> {
     let mut diagnostics = Diagnostics::default();
@@ -259,10 +277,13 @@ fn read_diagnostics(
         let line = line?;
         let line = line.strip_suffix(b"\r").unwrap_or(&line);
         if !line.is_empty() {
-            let message = diagnostics.message(line);
+            let message = mask(&diagnostics.message(line));
             show_message(&message);
             diagnostics.last = Some(message);
         }
+    }
+    if let Some(err) = diagnostics.first_error.take() {
+        diagnostics.first_error = Some(mask(&err));
     }
     Ok(diagnostics)
 }

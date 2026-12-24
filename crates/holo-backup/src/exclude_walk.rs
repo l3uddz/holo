@@ -74,7 +74,7 @@ fn walk_dir(
         }
         Err(err) => return Err(err),
     };
-    let mut kept_names: Vec<String> = Vec::new();
+    let mut preserved_names: Vec<String> = Vec::new();
     let mut excluded_entries: Vec<ExcludedEntry> = Vec::new();
     let mut subdirs: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
     classify_entries(
@@ -83,14 +83,14 @@ fn walk_dir(
         snapshot,
         exclude,
         mounts,
-        &mut kept_names,
+        &mut preserved_names,
         &mut excluded_entries,
         &mut subdirs,
         walk,
     )?;
-    emit_excluded(root, escaped_dir, &excluded_entries, &kept_names, walk)?;
+    emit_excluded(root, escaped_dir, &excluded_entries, &preserved_names, walk)?;
     for (subdir, name) in subdirs {
-        let child_escaped = extend_escaped_dir(escaped_dir, &name, &kept_names, &subdir);
+        let child_escaped = extend_escaped_dir(escaped_dir, &name, &preserved_names, &subdir);
         walk_dir(
             root,
             &subdir,
@@ -147,7 +147,7 @@ fn classify_entries(
     snapshot: bool,
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
-    kept_names: &mut Vec<String>,
+    preserved_names: &mut Vec<String>,
     excluded_entries: &mut Vec<ExcludedEntry>,
     subdirs: &mut Vec<(PathBuf, std::ffi::OsString)>,
     walk: &mut ExcludeWalk,
@@ -157,14 +157,21 @@ fn classify_entries(
         let rel = child.path.strip_prefix(root).unwrap_or(&child.path);
         let is_dir = child.meta.is_dir();
         let ignored = exclude.matched(rel, is_dir).is_ignore();
-        if handle_special_or_excluded(&child, mounted, ignored, excluded_entries, walk) {
+        if handle_special_or_excluded(
+            &child,
+            mounted,
+            ignored,
+            preserved_names,
+            excluded_entries,
+            walk,
+        ) {
             continue;
         }
         if snapshot {
             check_snapshot_inode(&child.path, is_dir, entry_inode(&child.path, &child.meta))?;
         }
         if let Some(name) = child.name.to_str() {
-            kept_names.push(name.to_owned());
+            preserved_names.push(name.to_owned());
         }
         if is_dir {
             subdirs.push((child.path, child.name));
@@ -177,6 +184,7 @@ fn handle_special_or_excluded(
     child: &DirChild,
     mounted: bool,
     ignored: bool,
+    preserved_names: &mut Vec<String>,
     excluded_entries: &mut Vec<ExcludedEntry>,
     walk: &mut ExcludeWalk,
 ) -> bool {
@@ -184,6 +192,11 @@ fn handle_special_or_excluded(
     if mounted {
         warn!("skip mount point {}", child.path.display());
         walk.warnings += 1;
+        if ty.is_dir()
+            && let Some(name) = child.name.to_str()
+        {
+            preserved_names.push(name.to_owned());
+        }
         excluded_entries.push(ExcludedEntry {
             path: child.path.clone(),
             name: child.name.clone(),
@@ -192,6 +205,11 @@ fn handle_special_or_excluded(
         return true;
     }
     if ignored {
+        if ty.is_dir()
+            && let Some(name) = child.name.to_str()
+        {
+            preserved_names.push(name.to_owned());
+        }
         excluded_entries.push(ExcludedEntry {
             path: child.path.clone(),
             name: child.name.clone(),
@@ -218,7 +236,7 @@ fn emit_excluded(
     root: &Path,
     escaped_parent: &std::result::Result<String, String>,
     excluded: &[ExcludedEntry],
-    kept_siblings: &[String],
+    preserved_siblings: &[String],
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
     if excluded.is_empty() {
@@ -240,7 +258,7 @@ fn emit_excluded(
                 entry.path.display()
             )
         })?;
-        let comp = escape_component(name, kept_siblings, &entry.path)?;
+        let comp = escape_component(name, preserved_siblings, &entry.path)?;
         let pattern = if entry.keep_dir_empty {
             format!("{parent_escaped}/{comp}/*")
         } else {
@@ -365,6 +383,9 @@ fn classify_raced_node<'a>(
     let is_special = matches!(node.kind.as_str(), "fifo" | "dev" | "chardev" | "socket");
     if ignored && is_dir {
         excluded_dirs.push(node.path.clone());
+        // Excluded directories stay empty in the snapshot, so sibling newline
+        // patterns must not match and delete them.
+        kept_siblings.push(name.to_owned());
         if dir_has_children.contains(&node.path) {
             raced.push((node, name, true));
         }
@@ -526,37 +547,45 @@ fn push_escaped_char(out: &mut String, ch: char) {
 /// - `$` -> `$$` (prevents env var expansion)
 /// - `\ * ? [ ]` -> backslash-escaped
 /// - non-newline whitespace -> `[<ch>]` (prevents `strings.TrimSpace`)
-/// - `\n` -> sibling-disjoint negated class `[^...]` (or `?` when no kept
-///   sibling collides at the non-newline characters)
-fn escape_component(name: &str, kept_siblings: &[String], full_path: &Path) -> Result<String> {
+/// - `\n` -> sibling-disjoint negated class `[^...]` (or `?` when no preserved
+///   sibling collides at that position). For names with multiple newlines, each
+///   colliding sibling is blocked at a newline index where that sibling holds a
+///   non-newline character.
+fn escape_component(name: &str, preserved_siblings: &[String], full_path: &Path) -> Result<String> {
     if !name.contains('\n') {
         return Ok(escape_plain_str(name));
     }
     let target: Vec<char> = name.chars().collect();
-    let colliding: Vec<Vec<char>> = kept_siblings
+    let nl_positions: Vec<usize> = target
         .iter()
+        .enumerate()
+        .filter_map(|(idx, &ch)| (ch == '\n').then_some(idx))
+        .collect();
+    let colliding: Vec<Vec<char>> = preserved_siblings
+        .iter()
+        .filter(|sib| sib.as_str() != name)
         .map(|s| s.chars().collect::<Vec<char>>())
         .filter(|sib| matches_ignoring_newlines(&target, sib))
         .collect();
+    let mut blocked_at: BTreeMap<usize, BTreeSet<char>> = BTreeMap::new();
+    for sib in &colliding {
+        let Some(pos) = nl_positions.iter().copied().find(|&p| sib[p] != '\n') else {
+            anyhow::bail!(
+                "cannot disambiguate excluded path {} containing a newline",
+                full_path.display()
+            );
+        };
+        blocked_at.entry(pos).or_default().insert(sib[pos]);
+    }
     let mut out = String::with_capacity(name.len() + 8);
     for (idx, &ch) in target.iter().enumerate() {
         if ch != '\n' {
             push_escaped_char(&mut out, ch);
             continue;
         }
-        let blocked: BTreeSet<char> = colliding
-            .iter()
-            .filter_map(|sib| sib.get(idx).copied())
-            .collect();
-        ensure!(
-            !blocked.contains(&'\n'),
-            "cannot disambiguate excluded path {} containing a newline",
-            full_path.display()
-        );
-        if blocked.is_empty() {
-            out.push('?');
-        } else {
-            push_negated_class(&mut out, &blocked);
+        match blocked_at.get(&idx) {
+            None => out.push('?'),
+            Some(blocked) => push_negated_class(&mut out, blocked),
         }
     }
     Ok(out)
@@ -783,5 +812,40 @@ mod tests {
         ];
         let raced = find_raced_excludes("/apps/plex", &nodes, &rules).unwrap();
         assert_eq!(raced.patterns, ["/apps/plex/dir[^X]parent/raced.tmp"]);
+    }
+
+    #[test]
+    fn preserves_excluded_empty_dirs_and_disambiguates_multi_newline_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Rule `a*b` excludes file `a\nb` AND directory `aXb` (which must stay empty).
+        fs::write(root.join("a\nb"), b"drop-file").unwrap();
+        fs::create_dir(root.join("aXb")).unwrap();
+        fs::write(root.join("aXb/child"), b"drop-child").unwrap();
+
+        // Multi-newline ancestors `a\nb\nc` and `a\nbXc` must disambiguate via `a?b[^X]c`.
+        fs::create_dir(root.join("a\nb\nc")).unwrap();
+        fs::write(root.join("a\nb\nc/omit.tmp"), b"drop").unwrap();
+        fs::create_dir(root.join("a\nbXc")).unwrap();
+        fs::write(root.join("a\nbXc/keep.txt"), b"keep").unwrap();
+
+        let rules = matcher(["a*b", "*.tmp"]).unwrap();
+        let walk = walk_excludes(root, false, &rules, &HashSet::new(), None).unwrap();
+        let p = root.display().to_string();
+        assert!(
+            walk.patterns.contains(&format!("{p}/a[^X]b")),
+            "{:?}",
+            walk.patterns
+        );
+        assert!(
+            walk.patterns.contains(&format!("{p}/aXb/*")),
+            "{:?}",
+            walk.patterns
+        );
+        assert!(
+            walk.patterns.contains(&format!("{p}/a?b[^X]c/omit.tmp")),
+            "{:?}",
+            walk.patterns
+        );
     }
 }

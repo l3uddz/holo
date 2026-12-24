@@ -416,7 +416,8 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
     )
 }
 
-/// Masks both `RESTIC_PASSWORD` and every stored `holo env` secret in `text`.
+/// Masks `RESTIC_PASSWORD` (both explicit and process-environment) and every
+/// stored `holo env` secret in `text`.
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
@@ -429,6 +430,11 @@ pub(crate) fn sanitize(
     }
     if !password.is_empty() {
         masked = masked.replace(password, "********");
+    }
+    if let Ok(env_pass) = env::var("RESTIC_PASSWORD")
+        && !env_pass.is_empty()
+    {
+        masked = masked.replace(&env_pass, "********");
     }
     masked
 }
@@ -691,6 +697,7 @@ impl Restic {
             ".",
             "--host",
             host,
+            "--with-atime",
             "--compression",
             COMPRESSION,
             "--pack-size",
@@ -1112,22 +1119,28 @@ fn parse_tag_promotion(stdout: &[u8], pending_id: &str) -> Result<String> {
     new_id.context("restic tag reported changed_snapshots = 1 without a new snapshot ID")
 }
 
+/// Checks whether a single exit-3 error record is a vanished file/dir strictly
+/// beneath `root`, matching the trailing OS error cause independently of the
+/// filename so a file literally named "no such file or directory" with EACCES
+/// never counts as vanished.
+pub(crate) fn is_vanished_below_root(rec: &BackupErrorRecord, root: &str) -> bool {
+    let norm_root = root.trim_matches('/');
+    let prefix = format!("{norm_root}/");
+    let norm_item = rec.item.trim_start_matches('/');
+    if !norm_item.starts_with(&prefix) {
+        return false;
+    }
+    let lower = rec.message.trim().to_ascii_lowercase();
+    lower
+        .rsplit_once(": ")
+        .map_or(lower.as_str(), |(_, cause)| cause)
+        == "no such file or directory"
+}
+
 /// Checks whether every error from exit code 3 is a vanished file/dir strictly
 /// beneath `root` (matching holo's live-read tolerance).
 pub(crate) fn only_vanished_below_root(errors: &[BackupErrorRecord], root: &str) -> bool {
-    if errors.is_empty() {
-        return false;
-    }
-    let norm_root = root.trim_matches('/');
-    let prefix = format!("{norm_root}/");
-    errors.iter().all(|rec| {
-        let norm_item = rec.item.trim_start_matches('/');
-        norm_item.starts_with(&prefix)
-            && rec
-                .message
-                .to_ascii_lowercase()
-                .contains("no such file or directory")
-    })
+    !errors.is_empty() && errors.iter().all(|rec| is_vanished_below_root(rec, root))
 }
 
 fn collect_child(mut child: Child, ticket: Ticket<'_>) -> Result<Output> {
@@ -1351,6 +1364,13 @@ mod tests {
             message: "read /apps/plex/db.sqlite: input/output error".to_owned(),
         }];
         assert!(!only_vanished_below_root(&io_err, "/apps/plex"));
+        // A file whose name contains "no such file or directory" with EACCES
+        // must NOT match as vanished.
+        let spoofed_name = vec![BackupErrorRecord {
+            item: "/apps/plex/no such file or directory".to_owned(),
+            message: "open /apps/plex/no such file or directory: permission denied".to_owned(),
+        }];
+        assert!(!only_vanished_below_root(&spoofed_name, "/apps/plex"));
         assert!(!only_vanished_below_root(&[], "/apps/plex"));
     }
 

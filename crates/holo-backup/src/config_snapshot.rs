@@ -35,17 +35,31 @@ pub(crate) fn keep_stack_entry(entry: &ignore::DirEntry) -> bool {
         || holo_docker_core::is_legacy_generated_compose_file(name))
 }
 
+/// Private mode-`0700` temporary directory that ensures any read-only nested
+/// directories become writable before `TempDir` removes the tree on drop.
+struct WritableTempDir(TempDir);
+
+impl WritableTempDir {
+    fn new(prefix: &str) -> Result<Self> {
+        Ok(Self(restic::runtime_temp_dir(prefix)?))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for WritableTempDir {
+    fn drop(&mut self) {
+        make_writable_tree(self.0.path());
+    }
+}
+
 /// Private mode-`0700` staging directory holding `config/` and `stacks/`
 /// ready for `manifest.toml` and `restic backup .`.
 pub(crate) struct StagedConfig {
-    dir: TempDir,
+    dir: WritableTempDir,
     pub archive: Archive,
-}
-
-impl Drop for StagedConfig {
-    fn drop(&mut self) {
-        make_writable_tree(self.dir.path());
-    }
 }
 
 /// Committed and promoted `kind:config` snapshot details.
@@ -58,7 +72,7 @@ pub(crate) struct CommittedConfig {
 /// Stages `config.toml`, `env.toml` (when present), and every registered stack
 /// into a private mode-`0700` temporary directory at run start.
 pub(crate) fn stage(config: &Config, password: &str) -> Result<StagedConfig> {
-    let dir = restic::runtime_temp_dir("holo-config-stage-")?;
+    let dir = WritableTempDir::new("holo-config-stage-")?;
     let mut staged = StagedConfig {
         dir,
         archive: Archive::new(Kind::Config, "holo".to_owned(), None, "live"),
@@ -238,7 +252,8 @@ fn skip_walk_error(
     if let ignore::Error::WithDepth { err, .. } = err {
         return skip_walk_error(config, password, err, info);
     }
-    bail!("could not walk a registered stack: {err}");
+    let masked = restic::sanitize(config, None, password, &err.to_string());
+    bail!("could not walk a registered stack: {masked}");
 }
 
 fn record_skipped(config: &Config, password: &str, path: &Path, info: &mut Archive) {
@@ -397,7 +412,7 @@ pub(crate) fn snapshot_env_secrets(
 /// Restorable configuration and stack plan backed by a Restic `kind:config`
 /// snapshot restored into a private mode-`0700` temporary directory.
 pub(crate) struct ConfigPlan {
-    temp: TempDir,
+    _temp: WritableTempDir,
     pub data: PathBuf,
     pub services: BTreeSet<String>,
     pub stacks: BTreeMap<String, PathBuf>,
@@ -405,17 +420,12 @@ pub(crate) struct ConfigPlan {
     owner: Owner,
 }
 
-impl Drop for ConfigPlan {
-    fn drop(&mut self) {
-        make_writable_tree(self.temp.path());
-    }
-}
-
 struct WritePlan {
     source: PathBuf,
     target: PathBuf,
     action: Action,
     modes: DirectoryModes,
+    times: EntryTimes,
 }
 
 enum Action {
@@ -425,12 +435,14 @@ enum Action {
 }
 
 type DirectoryModes = BTreeMap<PathBuf, u32>;
+type EntryTimes = BTreeMap<PathBuf, Timestamps>;
 
 struct ConfigInput<'a> {
     current: &'a Config,
     manifest: &'a Manifest,
     temp: &'a Path,
     modes: &'a DirectoryModes,
+    times: &'a EntryTimes,
     skipped: &'a [PathBuf],
     owner: Owner,
     overwrite: bool,
@@ -454,7 +466,7 @@ impl ConfigPlan {
             .iter()
             .find(|entry| entry.kind == Kind::Config)
             .context("run has no config snapshot record")?;
-        let temp = restic::runtime_temp_dir("holo-config-restore-")?;
+        let temp = WritableTempDir::new("holo-config-restore-")?;
         restic.restore_host(
             current,
             &repo.restic_arg(),
@@ -463,7 +475,7 @@ impl ConfigPlan {
             !repo.is_remote(),
             interrupt,
         )?;
-        let modes = validate_restored_tree(temp.path(), manifest.stacks.len())?;
+        let (modes, times) = validate_restored_tree(temp.path(), manifest.stacks.len())?;
         let time = manifest::now()?;
         let Destinations {
             data,
@@ -475,6 +487,7 @@ impl ConfigPlan {
             manifest,
             temp: temp.path(),
             modes: &modes,
+            times: &times,
             skipped: &archive.skipped,
             owner,
             overwrite,
@@ -482,7 +495,7 @@ impl ConfigPlan {
         })?;
         protect_destinations(&writes, &data, repo.local_path(), &services)?;
         Ok(Self {
-            temp,
+            _temp: temp,
             data,
             services,
             stacks,
@@ -537,27 +550,36 @@ impl ConfigPlan {
 /// Validates that the restored `kind:config` snapshot contains ONLY
 /// `manifest.toml`, `config/config.toml`, `config/env.toml`, and
 /// `stacks/<index>/...` without unexpected paths or symlink escapes, and
-/// records original directory modes before making staging folders writable.
-fn validate_restored_tree(root: &Path, stacks: usize) -> Result<DirectoryModes> {
+/// records original directory modes and entry timestamps before staging reads
+/// any files or makes read-only folders writable.
+fn validate_restored_tree(root: &Path, stacks: usize) -> Result<(DirectoryModes, EntryTimes)> {
     let mut modes = BTreeMap::new();
-    validate_dir(root, root, stacks, &mut modes)?;
-    Ok(modes)
+    let mut times = BTreeMap::new();
+    validate_dir(root, root, stacks, &mut modes, &mut times)?;
+    Ok((modes, times))
 }
 
-fn validate_dir(root: &Path, dir: &Path, stacks: usize, modes: &mut DirectoryModes) -> Result<()> {
+fn validate_dir(
+    root: &Path,
+    dir: &Path,
+    stacks: usize,
+    modes: &mut DirectoryModes,
+    times: &mut EntryTimes,
+) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
         let rel = path.strip_prefix(root)?;
         let meta = fs::symlink_metadata(&path)?;
         check_allowed_member(rel, &meta, stacks)?;
+        times.insert(rel.to_path_buf(), metadata_times(&meta));
         if meta.is_dir() {
             let mode = meta.permissions().mode();
             modes.insert(rel.to_path_buf(), mode);
             if mode & 0o700 != 0o700 {
                 fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))?;
             }
-            validate_dir(root, &path, stacks, modes)?;
+            validate_dir(root, &path, stacks, modes, times)?;
         }
     }
     Ok(())
@@ -787,6 +809,15 @@ fn plan_stacks(
                     .map(|relative| (relative.to_path_buf(), *mode))
             })
             .collect();
+        write.times = input
+            .times
+            .iter()
+            .filter_map(|(path, ts)| {
+                path.strip_prefix(&prefix)
+                    .ok()
+                    .map(|relative| (relative.to_path_buf(), ts.clone()))
+            })
+            .collect();
         writes.push(write);
     }
     Ok(services)
@@ -893,6 +924,7 @@ impl<'a> Planner<'a> {
             target,
             action,
             modes: BTreeMap::new(),
+            times: BTreeMap::new(),
         })
     }
 }
@@ -923,7 +955,7 @@ impl WritePlan {
         fs::create_dir_all(parent)?;
         if self.source.is_dir() {
             let stage = Stage::directory(private_dir_in(parent)?);
-            copy_tree(&self.source, stage.path())?;
+            copy_tree(&self.source, stage.path(), &self.times)?;
             apply_directory_modes(stage.path(), &self.modes)?;
             Ok(stage)
         } else {
@@ -1199,17 +1231,22 @@ fn hash(path: &Path) -> Result<(String, u64)> {
     helper::hash_copy(open_nonblocking(path)?, io::sink(), |_| {})
 }
 
-fn copy_tree(root: &Path, target: &Path) -> Result<()> {
+fn copy_tree(root: &Path, target: &Path, saved_times: &EntryTimes) -> Result<()> {
     let mut dir_times: Vec<(PathBuf, Timestamps)> = Vec::new();
     for entry in stack_walk(root) {
         let entry = entry?;
         let path = entry.path();
-        let dst = target.join(path.strip_prefix(root)?);
+        let rel = path.strip_prefix(root)?;
+        let dst = target.join(rel);
         let meta = fs::symlink_metadata(path)?;
+        let times = saved_times
+            .get(rel)
+            .cloned()
+            .unwrap_or_else(|| metadata_times(&meta));
         if meta.is_dir() {
-            dir_times.push((dst.clone(), metadata_times(&meta)));
+            dir_times.push((dst.clone(), times.clone()));
         }
-        copy_entry(path, &dst, &meta, entry.depth())?;
+        copy_entry(path, &dst, &meta, &times, entry.depth())?;
     }
     dir_times.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (dir, times) in dir_times {
@@ -1240,7 +1277,13 @@ fn stack_walk(root: &Path) -> ignore::Walk {
         .build()
 }
 
-fn copy_entry(src: &Path, target: &Path, meta: &Metadata, depth: usize) -> Result<()> {
+fn copy_entry(
+    src: &Path,
+    target: &Path,
+    meta: &Metadata,
+    times: &Timestamps,
+    depth: usize,
+) -> Result<()> {
     if depth == 0 {
         return Ok(());
     }
@@ -1248,17 +1291,12 @@ fn copy_entry(src: &Path, target: &Path, meta: &Metadata, depth: usize) -> Resul
         fs::create_dir(target)?;
     } else if meta.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(src)?, target)?;
-        let _ = utimensat(
-            CWD,
-            target,
-            &metadata_times(meta),
-            AtFlags::SYMLINK_NOFOLLOW,
-        );
+        let _ = utimensat(CWD, target, times, AtFlags::SYMLINK_NOFOLLOW);
     } else {
         ensure!(meta.is_file(), "unsupported stack member {}", src.display());
         fs::copy(src, target)?;
         let file = File::open(target)?;
-        let _ = futimens(&file, &metadata_times(meta));
+        let _ = futimens(&file, times);
         fs::set_permissions(
             target,
             fs::Permissions::from_mode(meta.permissions().mode() & 0o7777),

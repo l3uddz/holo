@@ -116,6 +116,7 @@ impl Create<'_> {
         preview(
             self.config,
             self.version,
+            restic.password(),
             &target,
             base.as_deref(),
             &local_groups,
@@ -206,7 +207,7 @@ impl Create<'_> {
             interrupt.finish("backup", crate::remote::ensure_rclone_on_path())?;
         }
         let chunk_size = if self.config.get(Key::BackupRemote).is_some() {
-            interrupt.finish("backup", rclone::drive_chunk_size(interrupt))?
+            interrupt.finish("backup", rclone::drive_chunk_size(self.config, interrupt))?
         } else {
             None
         };
@@ -531,6 +532,7 @@ fn ensure_unique_run_time(existing: &[GroupedRun], host: &str, time: &str) -> Re
 fn preview(
     config: &Config,
     version: &str,
+    password: &str,
     target: &RepoTarget,
     base: Option<&Path>,
     local_groups: &[GroupedRun],
@@ -555,12 +557,18 @@ fn preview(
     {
         return Ok(preview_status(&manifest));
     }
-    preview_apps(config, &resolved.apps, host, live)?;
+    preview_apps(config, password, &resolved.apps, host, live)?;
     preview_retention(config, target, local_groups, &manifest)?;
     Ok(preview_status(&manifest))
 }
 
-fn preview_apps(config: &Config, apps: &[crate::apps::App], host: &Host, live: bool) -> Result<()> {
+fn preview_apps(
+    config: &Config,
+    password: &str,
+    apps: &[crate::apps::App],
+    host: &Host,
+    live: bool,
+) -> Result<()> {
     let snapshot = !apps.is_empty() && preview_mode(host, live);
     let jobs = apps
         .iter()
@@ -584,8 +592,8 @@ fn preview_apps(config: &Config, apps: &[crate::apps::App], host: &Host, live: b
         for rule in &app.rules.exclude {
             detail!(
                 "exclude {} from {}",
-                config.mask_stored_values(&rule.pattern),
-                config.mask_stored_values(&rule.source)
+                crate::restic::sanitize(config, None, password, &rule.pattern),
+                crate::restic::sanitize(config, None, password, &rule.source)
             );
         }
         if let Some(containers) = containers.as_ref().filter(|_| mode.stops()) {

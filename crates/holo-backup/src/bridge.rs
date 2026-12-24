@@ -201,14 +201,23 @@ fn record_stderr_text(
     for line in &masked_lines {
         debug!("rclone serve restic stderr: {line}");
     }
+    let is_error = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error")
+            || lower.contains("critical")
+            || lower.contains("failed")
+            || lower.contains("fatal")
+    };
+    let is_benign = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains(" notice") || lower.contains(" info ") || lower.contains(" debug ")
+    };
     let chosen = masked_lines
         .iter()
-        .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("error") || lower.contains("critical") || lower.contains("failed")
-        })
-        .unwrap_or(&masked_lines[0]);
-    if let Ok(mut guard) = bridge_error.lock()
+        .find(|line| is_error(line))
+        .or_else(|| masked_lines.iter().find(|line| !is_benign(line)));
+    if let Some(chosen) = chosen
+        && let Ok(mut guard) = bridge_error.lock()
         && guard.is_none()
     {
         *guard = Some(chosen.clone());
@@ -343,5 +352,13 @@ mod tests {
         assert!(captured.contains("ERROR"), "{captured}");
         assert!(captured.contains("********"), "{captured}");
         assert!(!captured.contains("secret-tok"), "{captured}");
+
+        let benign_only = Mutex::new(None);
+        record_stderr_text(
+            "2026/01/01 NOTICE: Config file not found - using defaults\n",
+            str::to_owned,
+            &benign_only,
+        );
+        assert!(benign_only.into_inner().unwrap().is_none());
     }
 }
