@@ -1132,25 +1132,28 @@ mod tests {
     #[test]
     fn startable_hint_omits_disabled_services_and_disabled_stacks() {
         let dir = tempfile::tempdir().unwrap();
-        let active_stack = dir.path().join("apps");
+        let active_apps = dir.path().join("apps");
+        let active_media = dir.path().join("media");
         let disabled_stack = dir.path().join("paused");
         for svc in [
-            active_stack.join("alpha"),
-            active_stack.join("beta"),
+            active_apps.join("alpha"),
+            active_apps.join("beta"),
+            active_media.join("delta"),
             disabled_stack.join("gamma"),
         ] {
             fs::create_dir_all(&svc).unwrap();
             fs::write(svc.join("compose.yml"), "services: {}\n").unwrap();
         }
-        fs::write(active_stack.join("beta/.disabled"), "").unwrap();
+        fs::write(active_apps.join("beta/.disabled"), "").unwrap();
         fs::write(disabled_stack.join(".disabled"), "").unwrap();
 
         let config_path = dir.path().join("config.toml");
         fs::write(
             &config_path,
             format!(
-                "[stacks]\napps = {:?}\npaused = {:?}\n",
-                active_stack.display().to_string(),
+                "[stacks]\napps = {:?}\nmedia = {:?}\npaused = {:?}\n",
+                active_apps.display().to_string(),
+                active_media.display().to_string(),
                 disabled_stack.display().to_string(),
             ),
         )
@@ -1168,9 +1171,17 @@ mod tests {
         assert_eq!(
             startable_stacks_and_apps(
                 &config,
-                &["gamma".to_owned(), "alpha".to_owned(), "beta".to_owned()]
+                &[
+                    "gamma".to_owned(),
+                    "delta".to_owned(),
+                    "alpha".to_owned(),
+                    "beta".to_owned(),
+                ]
             ),
-            (vec!["apps".to_owned()], vec!["alpha".to_owned()])
+            (
+                vec!["apps".to_owned(), "media".to_owned()],
+                vec!["delta".to_owned(), "alpha".to_owned()]
+            )
         );
     }
 }
