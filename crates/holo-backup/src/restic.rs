@@ -533,7 +533,9 @@ fn derived_url_secret_variants(secret: &str) -> Vec<String> {
 fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
     let lower_all = text.to_ascii_lowercase();
     if !lower_all.contains("could not parse line:")
+        && !lower_all.contains("couldn't parse config item")
         && !lower_all.contains("failed to load config file")
+        && !lower_all.contains("failed to create file system")
         && !lower_all.contains("failed to parse sas url:")
         && !lower_all.contains("failed to get bearer token using")
         && !lower_all.contains("authorization:")
@@ -552,7 +554,7 @@ fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
     let mut i = 0usize;
     while i < chunks.len() {
         let line = chunks[i].strip_suffix('\n').unwrap_or(chunks[i]);
-        let (span, next_i) = earliest_diagnostic_span(&chunks, &line_starts, i, line);
+        let (span, next_i) = earliest_diagnostic_span(text, &chunks, &line_starts, i, line);
         if let Some(span) = span {
             spans.push(span);
         }
@@ -561,6 +563,7 @@ fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
 }
 
 fn earliest_diagnostic_span(
+    full_text: &str,
     chunks: &[&str],
     line_starts: &[usize],
     index: usize,
@@ -578,14 +581,31 @@ fn earliest_diagnostic_span(
             best = Some((trigger_pos, span, next_index));
         }
     };
+    if let Some((start, span, next_i)) =
+        rclone_init_diagnostic_span(full_text, chunks, line_starts, index, line, &lower)
+    {
+        consider(start, span, next_i);
+    }
     if let Some(idx) = lower.find("failed to get bearer token using") {
-        let (end, next_i) = bearer_continuation_end(chunks, line_starts, index, line);
+        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
         consider(
             idx,
             RedactionSpan {
                 start: line_start + idx,
                 end,
                 replacement: "failed to get bearer token using configured command (output redacted)",
+            },
+            next_i,
+        );
+    }
+    if let Some(idx) = lower.find("couldn't parse config item") {
+        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        consider(
+            idx,
+            RedactionSpan {
+                start: line_start + idx,
+                end,
+                replacement: "couldn't parse config item (redacted)",
             },
             next_i,
         );
@@ -620,31 +640,106 @@ fn earliest_diagnostic_span(
             );
         }
     }
-    let load_needle = "failed to load config file";
-    if let Some(start) = lower.find(load_needle)
-        && let Some(rel_colon) = lower[start + load_needle.len()..].find(": ")
-    {
-        let prefix_end = start + load_needle.len() + rel_colon + 2;
-        let reason = lower[prefix_end..].trim();
-        if !is_safe_rclone_config_reason(reason) && !reason.starts_with("could not parse line:") {
-            consider(
-                start,
-                RedactionSpan {
-                    start: line_start + prefix_end,
-                    end: line_end,
-                    replacement: "invalid configuration (content redacted)",
-                },
-                index + 1,
-            );
-        }
-    }
     match best {
         Some((_, span, next_i)) => (Some(span), next_i),
         None => (None, index + 1),
     }
 }
 
-fn bearer_continuation_end(
+fn rclone_init_diagnostic_span(
+    full_text: &str,
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+    lower: &str,
+) -> Option<(usize, RedactionSpan, usize)> {
+    let line_start = line_starts[index];
+    let fs_needle = "failed to create file system";
+    if let Some(start) = lower.find(fs_needle)
+        && let Some(rel_colon) = lower[start + fs_needle.len()..].find(": ")
+    {
+        let prefix_end = start + fs_needle.len() + rel_colon + 2;
+        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        let detail_lower = full_text[line_start + prefix_end..end].to_ascii_lowercase();
+        let replacement = classify_rclone_fs_error(&detail_lower);
+        return Some((
+            start,
+            RedactionSpan {
+                start: line_start + prefix_end,
+                end,
+                replacement,
+            },
+            next_i,
+        ));
+    }
+    let load_needle = "failed to load config file";
+    if let Some(start) = lower.find(load_needle)
+        && let Some(rel_colon) = lower[start + load_needle.len()..].find(": ")
+    {
+        let prefix_end = start + load_needle.len() + rel_colon + 2;
+        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        let reason = full_text[line_start + prefix_end..end]
+            .trim()
+            .to_ascii_lowercase();
+        if !is_safe_rclone_config_reason(&reason) {
+            let replacement = if reason.starts_with("could not parse line:") {
+                "could not parse line: <redacted>"
+            } else {
+                "invalid configuration (content redacted)"
+            };
+            return Some((
+                start,
+                RedactionSpan {
+                    start: line_start + prefix_end,
+                    end,
+                    replacement,
+                },
+                next_i,
+            ));
+        }
+    }
+    None
+}
+
+fn classify_rclone_fs_error(lower_detail: &str) -> &'static str {
+    if lower_detail.contains("failed to get bearer token using") {
+        "failed to get bearer token using configured command (output redacted)"
+    } else if lower_detail.contains("didn't find section in config file") {
+        "remote section not found in rclone.conf"
+    } else if lower_detail.contains("couldn't parse config item")
+        || lower_detail.contains("could not parse line:")
+        || lower_detail.contains("failed to parse")
+        || lower_detail.contains("parse \"")
+        || lower_detail.contains("parse \\\"")
+    {
+        "invalid remote configuration (details redacted; run `rclone config` to check)"
+    } else if lower_detail.contains("connection refused") {
+        "connection refused"
+    } else if lower_detail.contains("no such host") {
+        "host lookup failed"
+    } else if lower_detail.contains("i/o timeout") || lower_detail.contains("deadline exceeded") {
+        "connection timed out"
+    } else if lower_detail.contains("certificate")
+        || lower_detail.contains("x509:")
+        || lower_detail.contains("tls:")
+    {
+        "TLS certificate or handshake error"
+    } else if lower_detail.contains("401")
+        || lower_detail.contains("unauthorized")
+        || lower_detail.contains("403")
+        || lower_detail.contains("forbidden")
+        || lower_detail.contains("access denied")
+        || lower_detail.contains("invalidaccesskeyid")
+        || lower_detail.contains("signaturedoesnotmatch")
+    {
+        "authentication or permission denied"
+    } else {
+        "remote initialization failed (details redacted; run `rclone lsd` to diagnose)"
+    }
+}
+
+fn rclone_continuation_end(
     chunks: &[&str],
     line_starts: &[usize],
     index: usize,
@@ -673,6 +768,7 @@ fn bearer_continuation_end(
 }
 
 fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
+    collect_http_target_spans(text, spans);
     if !text.contains("://") {
         return;
     }
@@ -687,6 +783,46 @@ fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
         // Advance past `://` (not `body_len`) so nested URLs inside a quoted
         // string are also redacted.
         cursor = after_scheme;
+    }
+}
+
+/// Redacts malformed or scheme-relative quoted HTTP request targets (such as
+/// `Propfind "https:/user:pass@host/tok"` or `Propfind "//host/tok"`) that lack
+/// `://` and therefore would not be visited by the scheme scanner.
+fn collect_http_target_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
+    const VERBS: &[&str] = &[
+        "get \"",
+        "put \"",
+        "post \"",
+        "head \"",
+        "delete \"",
+        "propfind \"",
+        "mkcol \"",
+        "options \"",
+        "patch \"",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for &verb in VERBS {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(verb) {
+            let start = offset + rel;
+            let at_boundary = start == 0
+                || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    && lower.as_bytes()[start - 1] != b'_';
+            let target_start = start + verb.len();
+            if at_boundary {
+                let target_len = find_double_quoted_end(&text.as_bytes()[target_start..]);
+                let target = &text[target_start..target_start + target_len];
+                if !target.contains("://") && !target.is_empty() {
+                    spans.push(RedactionSpan {
+                        start: target_start,
+                        end: target_start + target_len,
+                        replacement: "<url redacted>",
+                    });
+                }
+            }
+            offset = target_start;
+        }
     }
 }
 
@@ -2245,7 +2381,7 @@ mod tests {
         let scrubbed_sas = sanitize(&config, None, "", sas_err);
         assert!(!scrubbed_sas.contains("MYSECRET_SAS"), "{scrubbed_sas}");
         assert!(
-            scrubbed_sas.ends_with("failed to parse SAS URL: <redacted>"),
+            scrubbed_sas.contains("invalid remote configuration"),
             "{scrubbed_sas}"
         );
 
@@ -2262,11 +2398,37 @@ mod tests {
             sanitize(&config, None, "", ipv6_and_delims),
             "Propfind \"https://[::1]:1/<redacted>\": dial tcp [::1]:1"
         );
+    }
+
+    #[test]
+    fn sanitize_redacts_malformed_http_targets_and_rclone_fs_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let malformed_propfind = "Propfind \"https:/user:FAKEPASS@127.0.0.1:1/dav/TOKEN123\": unsupported protocol scheme";
+        assert_eq!(
+            sanitize(&config, None, "", malformed_propfind),
+            "Propfind \"<url redacted>\": unsupported protocol scheme"
+        );
+
+        let scheme_rel = "Propfind \"//127.0.0.1:1/dav/SCHEMEREL456\": dial tcp";
+        assert_eq!(
+            sanitize(&config, None, "", scheme_rel),
+            "Propfind \"<url redacted>\": dial tcp"
+        );
 
         let parse_err = "Failed to create file system: parse \"https://user:SECa/SECb@127.0.0.1:1/dav/\": invalid port \":SECa\"";
         assert_eq!(
             sanitize(&config, None, "", parse_err),
-            "Failed to create file system: parse <url redacted>"
+            "Failed to create file system: invalid remote configuration (details redacted; run `rclone config` to check)"
+        );
+
+        let config_item_err = "CRITICAL: Failed to create file system for \"copy:foo\": couldn't parse config item \"headers\" = \"Authorization: Bearer HDRSECRET\"";
+        let scrubbed_ci = sanitize(&config, None, "", config_item_err);
+        assert!(!scrubbed_ci.contains("HDRSECRET"), "{scrubbed_ci}");
+        assert!(
+            scrubbed_ci.contains("invalid remote configuration"),
+            "{scrubbed_ci}"
         );
     }
 

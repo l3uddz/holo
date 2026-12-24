@@ -189,7 +189,8 @@ fn record_stderr_text(
     mask: impl Fn(&str) -> String,
     bridge_error: &Mutex<Option<String>>,
 ) {
-    let masked = mask(raw);
+    let trimmed_raw = truncate_after_fatal_rclone_line(raw);
+    let masked = mask(trimmed_raw);
     let masked_lines: Vec<String> = masked
         .lines()
         .map(str::trim)
@@ -223,6 +224,26 @@ fn record_stderr_text(
     {
         *guard = Some(chosen.clone());
     }
+}
+
+/// Drops all trailing continuation lines in raw `rclone serve restic` stderr
+/// after a fatal config, backend-init, or `bearer_token_command` line (which
+/// can otherwise include JSON `{...}`, `Warning:`, or `Fatal:` output lines).
+fn truncate_after_fatal_rclone_line(raw: &str) -> &str {
+    let mut offset = 0usize;
+    for chunk in raw.split_inclusive('\n') {
+        let lower = chunk.to_ascii_lowercase();
+        let is_fatal_sensitive = lower.contains("failed to get bearer token using")
+            || lower.contains("failed to create file system")
+            || lower.contains("failed to load config file")
+            || lower.contains("could not parse line:")
+            || lower.contains("couldn't parse config item");
+        offset += chunk.len();
+        if is_fatal_sensitive {
+            return &raw[..offset];
+        }
+    }
+    raw
 }
 
 pub(crate) fn build_serve_command(
@@ -361,5 +382,27 @@ mod tests {
             &benign_only,
         );
         assert!(benign_only.into_inner().unwrap().is_none());
+    }
+
+    #[test]
+    fn truncate_after_fatal_rclone_line_drops_json_and_diagnostic_continuations() {
+        let raw = concat!(
+            "2026/12/24 NOTICE: starting\n",
+            "2026/12/24 CRITICAL: Failed to create file system for \"copy:foo\": failed to get bearer token using \"/tmp/tok\": LINE1\n",
+            "{\"access_token\":\"TOKEN-JSON\"}\n",
+            "Warning: TOKEN-WARN\n",
+            "Fatal: TOKEN-FATAL\n",
+            "TOKEN-LAST: exit status 1\n",
+        );
+        let kept = truncate_after_fatal_rclone_line(raw);
+        assert!(kept.contains("NOTICE: starting"), "{kept}");
+        assert!(kept.contains("failed to get bearer token using"), "{kept}");
+        assert!(
+            !kept.contains("TOKEN-JSON")
+                && !kept.contains("TOKEN-WARN")
+                && !kept.contains("TOKEN-FATAL")
+                && !kept.contains("TOKEN-LAST"),
+            "{kept}"
+        );
     }
 }

@@ -281,7 +281,10 @@ fn read_diagnostics(
             let raw_msg = diagnostics.message(line);
             let lower = raw_msg.to_ascii_lowercase();
             if lower.contains("failed to get bearer token using")
+                || lower.contains("failed to create file system")
+                || lower.contains("failed to load config file")
                 || lower.contains("could not parse line:")
+                || lower.contains("couldn't parse config item")
             {
                 suppress_rest = true;
             }

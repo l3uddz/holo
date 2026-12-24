@@ -5024,6 +5024,40 @@ fn malformed_rclone_config_never_leaks_credentials_in_diagnostics() {
         !sas_err.contains(sas_sig),
         "Azure SAS signature leaked in diagnostics: {sas_err}"
     );
+    assert_rclone_config_item_parse_errors_redacted(&fx);
+}
+
+fn assert_rclone_config_item_parse_errors_redacted(fx: &Fixture) {
+    // Malformed `bearer_token_command` and `headers` items (`couldn't parse config item`)
+    // must not expose raw values in default or `-v` modes.
+    for (cfg, secret) in [
+        (
+            "[copy]\ntype = webdav\nurl = https://127.0.0.1:1/dav\nbearer_token_command = \"UNCLOSED-CMD-SECRET-11\n",
+            "UNCLOSED-CMD-SECRET-11",
+        ),
+        (
+            "[copy]\ntype = webdav\nurl = https://127.0.0.1:1/dav\nheaders = \"Authorization: Bearer UNCLOSED-HDR-SECRET-22\n",
+            "UNCLOSED-HDR-SECRET-22",
+        ),
+    ] {
+        fx.write("rclone.conf", cfg);
+        for args in [
+            &["backup", "ls", "--remote"][..],
+            &["-v", "backup", "ls", "--remote"][..],
+        ] {
+            let out = fx.remote().args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(
+                err.contains("Failed to create file system"),
+                "expected rclone init error ({args:?}): {err}"
+            );
+            assert!(
+                !err.contains(secret),
+                "config item secret `{secret}` leaked ({args:?}): {err}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5124,6 +5158,11 @@ fn rclone_backend_url_errors_redact_credentials_and_stored_url_secrets() {
             "https://me%40x.example:FAKEPW@127.0.0.1:1/dav/ENCPATH77?wait=true",
             &["FAKEPW", "me@x.example", "ENCPATH77"][..],
         ),
+        (
+            "https:/user:FAKEPASS88@127.0.0.1:1/dav/MALFORMED88",
+            &["FAKEPASS88", "MALFORMED88"][..],
+        ),
+        ("//127.0.0.1:1/dav/SCHEMEREL99", &["SCHEMEREL99"][..]),
     ];
     for (url, forbidden) in norm_cases {
         assert_webdav_url_redacted(&fx, url, forbidden);
@@ -5161,6 +5200,73 @@ fn bearer_token_command_failure_redacts_command_and_multiline_output() {
                 && !err.contains("SYNTHETIC-BEARER-LINE2")
                 && !err.contains("token-command"),
             "bearer_token_command leaked ({args:?}): {err}"
+        );
+    }
+
+    // Bridge path (`backup_keep_local = 0` with `-v`): JSON `{...}`, `Warning:`,
+    // `Fatal:`, and trailing lines from a failing `bearer_token_command` must
+    // never leak through `bridge::record_stderr_text` debug logs.
+    let fx_bridge = Fixture::new();
+    fx_bridge.app("alpha");
+    let bridge_tok = fx_bridge.path("bridge-tok");
+    common::write_executable(
+        &bridge_tok,
+        "#!/bin/sh\n\
+         echo BRIDGE-LINE1\n\
+         echo '{\"access_token\":\"BRIDGE-JSON-TOK\"}'\n\
+         echo 'Warning: refresh BRIDGE-WARN-TOK rejected'\n\
+         echo 'Fatal: BRIDGE-FATAL-TOK'\n\
+         echo 'BRIDGE-LAST-TOK'\n\
+         exit 1\n",
+    );
+    let bad_conf = fx_bridge.path("bad-bridge-rclone.conf");
+    fs::write(
+        &bad_conf,
+        format!(
+            "[copy]\ntype = webdav\nurl = https://127.0.0.1:1/dav\nbearer_token_command = {}\n",
+            bridge_tok.display()
+        ),
+    )
+    .unwrap();
+    // Host preflight passes `--b2-hard-delete` (5+ args to `rclone serve restic`),
+    // while `bridge::with_bridge` passes exact 4 args (`serve restic --stdio <repo>`).
+    common::write_executable(
+        &fx_bridge.path("bin/rclone"),
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = serve ] && [ \"$2\" = restic ] && [ \"$#\" -eq 4 ]; then\n\
+               exec \"{}\" --config \"{}\" serve restic --stdio copy:foo\n\
+             fi\n\
+             exec \"{}\" \"$@\"\n",
+            rclone_bin().display(),
+            bad_conf.display(),
+            rclone_bin().display()
+        ),
+    );
+    let bridge_out = fx_bridge
+        .remote_create_at(FIRST_RUN)
+        .args(["-v", "--live"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .output()
+        .unwrap();
+    let bridge_err = String::from_utf8_lossy(&bridge_out.stderr);
+    assert_eq!(bridge_out.status.code(), Some(1), "{bridge_err}");
+    assert!(
+        bridge_err
+            .contains("failed to get bearer token using configured command (output redacted)"),
+        "expected redacted bridge bearer error: {bridge_err}"
+    );
+    for secret in [
+        "BRIDGE-LINE1",
+        "BRIDGE-JSON-TOK",
+        "BRIDGE-WARN-TOK",
+        "BRIDGE-FATAL-TOK",
+        "BRIDGE-LAST-TOK",
+        "bridge-tok",
+    ] {
+        assert!(
+            !bridge_err.contains(secret),
+            "bridge bearer secret `{secret}` leaked in `-v`: {bridge_err}"
         );
     }
 }
