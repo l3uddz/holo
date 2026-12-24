@@ -6065,6 +6065,12 @@ fn expected_backup_target_env_never_leaks_to_subprocesses() {
     let fx = Fixture::new();
     fx.app("alpha");
     fx.remote_create_at(FIRST_RUN).assert().success();
+    let btrfs_state = fx.path("btrfs-state");
+    fs::write(
+        &btrfs_state,
+        format!("root {}\n", fx.path("apps").display()),
+    )
+    .unwrap();
     let leak_log = fx.path("env-leaks.log");
     let seen_log = fx.path("seen-bins.log");
     let matching_remote = ExpectedBackupTarget::Remote(Some("copy:servers/host/repo".into()))
@@ -6079,7 +6085,7 @@ fn expected_backup_target_env_never_leaks_to_subprocesses() {
             &fx.path(&format!("bin/{name}")),
             format!(
                 "#!/bin/sh\n\
-                 echo \"{name}\" >> \"{}\"\n\
+                 echo \"{name} $1\" >> \"{}\"\n\
                  if [ -n \"${{{EXPECTED_TARGET_ENV}+x}}\" ]; then\n\
                    echo \"{name} $*\" >> \"{}\"\n\
                  fi\n\
@@ -6091,9 +6097,13 @@ fn expected_backup_target_env_never_leaks_to_subprocesses() {
         );
     }
 
+    // Non-dry-run bound restore on simulated btrfs exercises `docker compose`
+    // and `docker context` via `holo-docker-core::exec` as well as `rclone`
+    // and `restic`.
     fx.remote()
         .env(EXPECTED_TARGET_ENV, &matching_remote)
-        .args(["restore", "--remote", "--dry-run", FIRST_RUN])
+        .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
+        .args(["restore", "--remote", FIRST_RUN, "alpha"])
         .assert()
         .success();
     fx.remote()
@@ -6102,10 +6112,10 @@ fn expected_backup_target_env_never_leaks_to_subprocesses() {
         .assert()
         .success();
     let seen = fs::read_to_string(&seen_log).unwrap();
-    for name in ["restic", "rclone", "docker"] {
+    for expected_call in ["restic version", "rclone config", "docker compose"] {
         assert!(
-            seen.lines().any(|line| line == name),
-            "expected `{name}` to be exercised during bound actions:\n{seen}"
+            seen.lines().any(|line| line == expected_call),
+            "expected `{expected_call}` to be exercised during bound actions:\n{seen}"
         );
     }
     assert!(

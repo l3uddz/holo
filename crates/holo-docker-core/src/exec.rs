@@ -346,6 +346,7 @@ impl Cmd {
             command.stdin(Stdio::null());
         }
         command
+            .env_remove(crate::EXPECTED_BACKUP_TARGET_ENV)
             .args(self.args.iter().map(Arg::value))
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .current_dir(dir);

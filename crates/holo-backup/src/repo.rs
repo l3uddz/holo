@@ -19,10 +19,7 @@ use crate::restic::{Restic, Snapshot, ensure_private_dir};
 use crate::retention::{RepoRun, RunHealth};
 use crate::signals::Interrupt;
 
-/// Internal environment variable set by `holo tui` on child backup/restore
-/// commands so the child validates the bound repository identity against the
-/// `Config` it actually loads before reading or modifying any repository.
-pub const EXPECTED_TARGET_ENV: &str = "HOLO_EXPECTED_BACKUP_TARGET";
+pub use holo_docker_core::EXPECTED_BACKUP_TARGET_ENV as EXPECTED_TARGET_ENV;
 
 pub(crate) const LOCAL_REPO_SUBDIR: &str = "repo";
 pub(crate) const TAG_HOLO: &str = "holo";
@@ -260,21 +257,20 @@ pub(crate) fn select_active(
 ) -> Result<(RepoTarget, Option<PathBuf>)> {
     let keep_local = keep_local_count(config)?;
     let use_remote = remote_flag || host_flag || keep_local == 0;
-    let (target, leftover) = if use_remote {
-        let target = remote_repo(config, host)?;
-        let leftover = if !remote_flag && !host_flag && keep_local == 0 {
-            config
-                .backup_dir()
-                .map(|dir| dir.join(LOCAL_REPO_SUBDIR))
-                .filter(|path| path.exists())
-        } else {
-            None
-        };
-        (target, leftover)
+    let target = if use_remote {
+        remote_repo(config, host)?
     } else {
-        (RepoTarget::Local(local_repo_path(config)?), None)
+        RepoTarget::Local(local_repo_path(config)?)
     };
     verify_env_matches(&target, host)?;
+    let leftover = if use_remote && !remote_flag && !host_flag && keep_local == 0 {
+        config
+            .backup_dir()
+            .map(|dir| dir.join(LOCAL_REPO_SUBDIR))
+            .filter(|path| path.exists())
+    } else {
+        None
+    };
     Ok((target, leftover))
 }
 
