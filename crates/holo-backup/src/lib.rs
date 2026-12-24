@@ -38,6 +38,7 @@ use clap::{Args, Subcommand};
 use holo_config::Config;
 
 pub use crate::nocow::{NocowRequest, run_nocow};
+pub use crate::restic::{MIN_VERSION as MIN_RESTIC_VERSION, parse_version as parse_restic_version};
 pub use crate::restore::RestoreArgs;
 pub use crate::run::Skipped;
 pub use crate::signals::Interrupted;

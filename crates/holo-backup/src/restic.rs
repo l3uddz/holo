@@ -24,7 +24,7 @@ use crate::signals::{Interrupt, Ticket};
 
 /// Minimum supported `restic` release (`--exclude-xattr`, exit codes 10/11/12,
 /// and `RESTIC_FEATURES=device-id-for-hardlinks=true`).
-pub(crate) const MIN_VERSION: (u32, u32, u32) = (0, 18, 0);
+pub const MIN_VERSION: (u32, u32, u32) = (0, 18, 0);
 
 pub(crate) const EXIT_INCOMPLETE_BACKUP: i32 = 3;
 pub(crate) const EXIT_REPO_MISSING: i32 = 10;
@@ -237,7 +237,8 @@ fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
 }
 
 /// Parses `restic X.Y.Z ...` version output into `(major, minor, patch)`.
-pub(crate) fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
+#[must_use]
+pub fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
     let token = output.split_whitespace().nth(1)?;
     let core = token.split(['-', '+']).next()?;
     let mut parts = core.split('.');

@@ -1,9 +1,9 @@
 //! `holo system doctor`: read-only host diagnostic checks.
 //!
 //! Checks Docker, Compose, configuration, `env.toml` permissions, `data_dir`,
-//! btrfs status, registered stacks, `rclone` (when `backup_remote` is set),
-//! and credential presence without printing any secret values or modifying the
-//! host.
+//! btrfs status, registered stacks, `restic` (when backups are configured),
+//! `rclone` (when `backup_remote` is set), and credential presence without
+//! printing any secret values or modifying the host.
 
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write};
@@ -22,12 +22,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_POLL: Duration = Duration::from_millis(10);
 const PROBE_OUTPUT_LIMIT: u64 = 1024 * 1024;
 
-const CREDENTIAL_NAMES: [&str; 7] = [
+const CREDENTIAL_NAMES: [&str; 8] = [
     "GHCR_TOKEN",
     "CLOUDFLARE_API_TOKEN",
     "TUNNEL_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "RESTIC_PASSWORD",
     "PUSHOVER_APP_TOKEN",
     "PUSHOVER_USER_KEY",
 ];
@@ -94,6 +95,7 @@ pub(crate) fn run(config: &Config, out: &mut impl Write, json: bool) -> Result<E
         check_btrfs(config),
         crate::doctor_nocow::check(config, docker_reachable),
         check_stacks(config),
+        check_restic(config),
         check_rclone(config),
         check_credentials(|name| has_credential(config, name)),
     ];
@@ -341,6 +343,60 @@ fn check_stacks(config: &Config) -> Check {
         );
     }
     Check::new(Status::Ok, "stacks", format!("{total} registered"))
+}
+
+fn backups_configured(config: &Config) -> bool {
+    config.get(Key::BackupRemote).is_some()
+        || has_credential(config, "RESTIC_PASSWORD")
+        || config
+            .backup_dir()
+            .is_some_and(|dir| dir.join("repo").exists())
+}
+
+fn check_restic(config: &Config) -> Check {
+    if !backups_configured(config) {
+        return Check::new(Status::Skip, "restic", "backups not configured");
+    }
+    evaluate_restic_probe(run_probe("restic", &["version"]))
+}
+
+fn evaluate_restic_probe(probe: Probe) -> Check {
+    let (min_maj, min_min, min_pat) = holo_backup::MIN_RESTIC_VERSION;
+    match probe {
+        Probe::Ok(output) => match holo_backup::parse_restic_version(&output) {
+            Some(version @ (maj, min, pat)) if version >= holo_backup::MIN_RESTIC_VERSION => {
+                Check::new(Status::Ok, "restic", format!("restic {maj}.{min}.{pat}"))
+            }
+            Some((maj, min, pat)) => Check::new(
+                Status::Warn,
+                "restic",
+                format!(
+                    "restic {maj}.{min}.{pat} is older than {min_maj}.{min_min}.{min_pat}; \
+                     upgrade to static restic {min_maj}.{min_min}.{min_pat} or newer"
+                ),
+            ),
+            None => Check::new(
+                Status::Fail,
+                "restic",
+                "could not parse `restic version` output",
+            ),
+        },
+        Probe::NotFound => Check::new(
+            Status::Warn,
+            "restic",
+            format!(
+                "`restic` not found on PATH; install static restic \
+                 {min_maj}.{min_min}.{min_pat} or newer"
+            ),
+        ),
+        Probe::TimedOut => Check::new(Status::Fail, "restic", "timed out running `restic version`"),
+        Probe::Failed => Check::new(Status::Fail, "restic", "`restic version` failed"),
+        Probe::Error(err) => Check::new(
+            Status::Fail,
+            "restic",
+            format!("failed to run restic: {err}"),
+        ),
+    }
 }
 
 fn check_rclone(config: &Config) -> Check {
@@ -602,5 +658,64 @@ mod tests {
         assert!(has_credential_with(&config, "CLOUDFLARE_API_TOKEN", |_| {
             true
         }));
+    }
+
+    #[test]
+    fn restic_check_skips_only_when_no_backup_config_or_repo_exists() {
+        let tmp = TempDir::new().unwrap();
+        let backups = tmp.path().join("backups");
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config
+            .set(Key::BackupDir, backups.to_str().unwrap())
+            .unwrap();
+        assert!(!backups_configured(&config));
+        assert_eq!(
+            check_restic(&config),
+            Check::new(Status::Skip, "restic", "backups not configured")
+        );
+
+        fs::create_dir_all(backups.join("repo")).unwrap();
+        assert!(backups_configured(&config));
+    }
+
+    #[test]
+    fn restic_probe_classifies_versions_missing_and_errors() {
+        let cases = [
+            (
+                Probe::Ok("restic 0.18.0 compiled with go1.24.0 on linux/amd64\n".into()),
+                Status::Ok,
+                "restic 0.18.0",
+            ),
+            (
+                Probe::Ok("restic 0.17.3 compiled with go1.23.0 on linux/amd64\n".into()),
+                Status::Warn,
+                "0.18.0",
+            ),
+            (Probe::NotFound, Status::Warn, "0.18.0"),
+            (Probe::TimedOut, Status::Fail, "timed out"),
+            (Probe::Failed, Status::Fail, "failed"),
+            (Probe::Ok("unexpected".into()), Status::Fail, "parse"),
+        ];
+        for (probe, status, needle) in cases {
+            let check = evaluate_restic_probe(probe);
+            assert_eq!(check.status, status, "{}", check.detail);
+            assert!(check.detail.contains(needle), "{}", check.detail);
+        }
+    }
+
+    #[test]
+    fn restic_password_is_recognized_without_exposing_value() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config
+            .set_variable("RESTIC_PASSWORD", "super-secret-restic-pass")
+            .unwrap();
+        assert!(has_credential_with(&config, "RESTIC_PASSWORD", |_| false));
+        let check = check_credentials(|name| has_credential_with(&config, name, |_| false));
+        assert_eq!(
+            check,
+            Check::new(Status::Ok, "credentials", "set: RESTIC_PASSWORD")
+        );
+        assert!(!check.detail.contains("super-secret"));
     }
 }
