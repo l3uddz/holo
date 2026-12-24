@@ -117,6 +117,22 @@ pub fn local_repo_dir(config: &Config) -> Option<std::path::PathBuf> {
     repo::local_repo_path(config).ok()
 }
 
+/// Returns the effective host name used to filter backup snapshots.
+#[must_use]
+pub fn effective_host(config: &Config) -> Option<String> {
+    manifest::host_name(config).ok()
+}
+
+/// Returns the effective remote repository location (`<backup_remote>/<host>/repo`)
+/// when `backup_remote` is configured.
+#[must_use]
+pub fn remote_location(config: &Config) -> Option<String> {
+    config.get(Key::BackupRemote)?;
+    let host = manifest::host_name(config).ok()?;
+    let target = repo::remote_repo(config, &host).ok()?;
+    target.rclone_path().map(str::to_owned)
+}
+
 /// Returns the modification time of `<backup_dir>/repo/snapshots` when
 /// available so periodic TUI ticks can skip redundant `restic snapshots` calls.
 #[must_use]

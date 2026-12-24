@@ -712,7 +712,7 @@ mod tests {
             BackupFacts {
                 local_enabled: true,
                 folder: Some("/srv/backups/repo".into()),
-                remote_key: (None, None),
+                remote_location: Some("example:backups/host/repo".into()),
                 local: Ok(runs.into()),
                 schedule: Ok(ScheduleStatus::Off),
             },
@@ -1343,7 +1343,7 @@ mod tests {
             backups: Some(BackupFacts {
                 local_enabled: true,
                 folder: Some("/srv/backups/repo".into()),
-                remote_key: (None, None),
+                remote_location: Some("example:backups/host/repo".into()),
                 local: Ok(vec![LocalRun {
                     name: "20261204T030000Z".into(),
                     state: LocalRunState::Complete,

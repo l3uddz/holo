@@ -267,7 +267,7 @@ mod tests {
         BackupFacts {
             local_enabled: true,
             folder: Some("/srv/backups/repo".into()),
-            remote_key: (None, None),
+            remote_location: Some("example:backups/host/repo".into()),
             local: Ok(runs),
             schedule: Ok(ScheduleStatus::Off),
         }
@@ -304,13 +304,15 @@ mod tests {
     #[test]
     fn backups_shows_pending_unset_failed_disabled_and_finished_summaries() {
         type List = fn() -> anyhow::Result<Option<RemoteList>>;
-        let cases: [(List, &str); 3] = [
-            (|| Ok(None), "Remote  not set"),
+        let cases: [(Option<&str>, List, &str); 3] = [
+            (None, || Ok(None), "Remote  not set"),
             (
+                Some("example:backups/host/repo"),
                 || anyhow::bail!("permission denied"),
                 "Remote  cannot list · permission denied",
             ),
             (
+                Some("example:backups/host/repo"),
                 || {
                     Ok(Some(RemoteList {
                         location: "example:backups/host/repo".into(),
@@ -320,15 +322,14 @@ mod tests {
                 "Remote  1 run · 2.0 KiB · listed just now · example:backups/host/repo",
             ),
         ];
-        for (list, expected) in cases {
+        for (loc, list, expected) in cases {
             let mut app = App {
                 backups: Backups::new(list),
                 ..example()
             };
-            app.backups.refresh(
-                backup_facts(vec![local_run(NEWEST_RUN, LocalRunState::Complete)]),
-                None,
-            );
+            let mut facts = backup_facts(vec![local_run(NEWEST_RUN, LocalRunState::Complete)]);
+            facts.remote_location = loc.map(str::to_owned);
+            app.backups.refresh(facts, None);
             toggle_backups(&mut app);
             let pending = screen_text(&render(&mut app, 100, 24, Theme::plain()));
             assert!(pending.contains("Remote  listing…"), "{pending}");
@@ -359,7 +360,7 @@ mod tests {
             BackupFacts {
                 local_enabled: false,
                 folder: Some("/srv/backups/repo".into()),
-                remote_key: (None, None),
+                remote_location: Some("example:backups/host/repo".into()),
                 local: Ok(Vec::new()),
                 schedule: Ok(ScheduleStatus::Off),
             },
@@ -1445,7 +1446,7 @@ mod tests {
         app.backups.facts = Some(BackupFacts {
             local_enabled: true,
             folder: None,
-            remote_key: (None, None),
+            remote_location: None,
             local: Err("local failed\nline two".into()),
             schedule: Err("systemd failed\r\nsecond\x1b[31m line".into()),
         });

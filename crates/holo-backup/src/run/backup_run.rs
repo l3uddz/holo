@@ -308,21 +308,12 @@ impl BackupRun<'_> {
                 return Ok(res);
             }
             (Ok(out), Err(start_err)) => {
-                if let Err(forget_err) = self
-                    .forget_partial_app(out.result.snapshot_id.as_deref())
-                    .and_then(|()| self.forget_stray_app_snapshots(host_name, run_time, app))
-                {
-                    warn!(
-                        "could not forget uncommitted snapshot for {} after restart failure: {}",
-                        restic::sanitize(self.config, None, self.restic.password(), &app.name),
-                        restic::sanitize(
-                            self.config,
-                            None,
-                            self.restic.password(),
-                            &format!("{forget_err:#}")
-                        )
-                    );
-                }
+                self.cleanup_uncommitted_app_after_restart_failure(
+                    host_name,
+                    run_time,
+                    app,
+                    out.result.snapshot_id.as_deref(),
+                );
                 record_app_failure(
                     self.config,
                     self.restic.password(),
@@ -343,7 +334,7 @@ impl BackupRun<'_> {
                         &format!("{err:#}")
                     )
                 );
-                let _ = self.forget_stray_app_snapshots(host_name, run_time, app);
+                self.cleanup_uncommitted_app_after_restart_failure(host_name, run_time, app, None);
                 record_app_failure(
                     self.config,
                     self.restic.password(),
@@ -480,7 +471,9 @@ impl BackupRun<'_> {
             {
                 Ok(rewrote) => rewrote,
                 Err(failure) => {
-                    return self.handle_rewrite_failure(app, &snap_id, archive, failure);
+                    return self.handle_rewrite_failure(
+                        app, host_name, run_time, &snap_id, archive, failure,
+                    );
                 }
             }
         };
@@ -496,11 +489,21 @@ impl BackupRun<'_> {
     fn handle_rewrite_failure(
         &self,
         app: &App,
+        host_name: &str,
+        run_time: &str,
         orig_snap_id: &str,
         archive: &mut Archive,
         failure: RewriteFailure,
     ) -> Result<bool> {
-        self.interrupt.check()?;
+        if self.interrupt.cancelled() {
+            let target_id = match &failure {
+                RewriteFailure::BeforeRewrite(_) => Some(orig_snap_id),
+                RewriteFailure::RemainingExcludes { snap_id, .. } => Some(snap_id.as_str()),
+                RewriteFailure::AfterRewrite(_) => None,
+            };
+            self.cleanup_uncommitted_app_after_restart_failure(host_name, run_time, app, target_id);
+            self.interrupt.check()?;
+        }
         let mask = |err: &anyhow::Error| {
             restic::sanitize(
                 self.config,
@@ -672,6 +675,62 @@ impl BackupRun<'_> {
         Ok(())
     }
 
+    fn cleanup_uncommitted_app_after_restart_failure(
+        &self,
+        host_name: &str,
+        run_time: &str,
+        app: &App,
+        snap_id: Option<&str>,
+    ) {
+        let forget_id_res = snap_id.map_or(Ok(()), |id| {
+            self.restic.forget_cleanup(
+                self.config,
+                &self.target.restic_arg(),
+                &[id.to_owned()],
+                self.interrupt,
+            )
+        });
+        let stray_res = self.forget_stray_app_snapshots_cleanup(host_name, run_time, app);
+        if let Err(err) = forget_id_res.and(stray_res) {
+            warn!(
+                "could not forget uncommitted snapshot for {}: {}",
+                restic::sanitize(self.config, None, self.restic.password(), &app.name),
+                restic::sanitize(
+                    self.config,
+                    None,
+                    self.restic.password(),
+                    &format!("{err:#}")
+                )
+            );
+        }
+    }
+
+    fn forget_stray_app_snapshots_cleanup(
+        &self,
+        host_name: &str,
+        run_time: &str,
+        app: &App,
+    ) -> Result<()> {
+        let Some(snaps) = self.restic.snapshots_cleanup(
+            self.config,
+            &self.target.restic_arg(),
+            self.interrupt,
+        )?
+        else {
+            return Ok(());
+        };
+        let stray_ids = matching_app_snapshot_ids(snaps, host_name, run_time, app);
+        if !stray_ids.is_empty() {
+            self.restic.forget_cleanup(
+                self.config,
+                &self.target.restic_arg(),
+                &stray_ids,
+                self.interrupt,
+            )?;
+        }
+        Ok(())
+    }
+
     fn forget_stray_app_snapshots(&self, host_name: &str, run_time: &str, app: &App) -> Result<()> {
         let Some(snaps) = self.restic.snapshots(
             self.config,
@@ -682,13 +741,7 @@ impl BackupRun<'_> {
         else {
             return Ok(());
         };
-        let stray_ids: Vec<String> = repo::group_snapshots(snaps)
-            .into_iter()
-            .filter(|g| g.host == host_name && g.time == run_time)
-            .flat_map(|g| g.apps)
-            .filter(|a| a.app == app.name && a.stack == app.stack)
-            .map(|a| a.snapshot.id)
-            .collect();
+        let stray_ids = matching_app_snapshot_ids(snaps, host_name, run_time, app);
         if !stray_ids.is_empty() {
             self.restic.forget(
                 self.config,
@@ -719,6 +772,21 @@ enum RewriteFailure {
     BeforeRewrite(anyhow::Error),
     RemainingExcludes { snap_id: String, err: anyhow::Error },
     AfterRewrite(anyhow::Error),
+}
+
+fn matching_app_snapshot_ids(
+    snaps: Vec<restic::Snapshot>,
+    host_name: &str,
+    run_time: &str,
+    app: &App,
+) -> Vec<String> {
+    repo::group_snapshots(snaps)
+        .into_iter()
+        .filter(|g| g.host == host_name && g.time == run_time)
+        .flat_map(|g| g.apps)
+        .filter(|a| a.app == app.name && a.stack == app.stack)
+        .map(|a| a.snapshot.id)
+        .collect()
 }
 
 fn handle_helper_error(

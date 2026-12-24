@@ -1196,6 +1196,13 @@ impl Restic {
         cmd.output().context("run restic")
     }
 
+    fn run_captured_cleanup(cmd: &mut Command, interrupt: &Interrupt) -> Result<Output> {
+        let (child, ticket) = interrupt.spawn_restic_cleanup(cmd)?;
+        let output = collect_child(child, ticket)?;
+        interrupt.check_forced()?;
+        Ok(output)
+    }
+
     fn check_status(&self, config: &Config, operation: &str, output: &Output) -> Result<()> {
         self.check_status_with_stdout(config, operation, output, &output.stdout)
     }
@@ -1308,10 +1315,34 @@ impl Restic {
         let mut cmd = self.base_command(repo, &pass);
         cmd.args(["snapshots", "--no-lock", "--json"]);
         let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        self.parse_snapshots_output(config, &output)
+    }
+
+    /// Like [`Self::snapshots`], but permitted during post-signal cleanup
+    /// after a first caught signal (aborted on a second signal).
+    pub(crate) fn snapshots_cleanup(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: &Interrupt,
+    ) -> Result<Option<Vec<Snapshot>>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["snapshots", "--no-lock", "--json"]);
+        let output = Self::run_captured_cleanup(&mut cmd, interrupt)?;
+        self.parse_snapshots_output(config, &output)
+    }
+
+    fn parse_snapshots_output(
+        &self,
+        config: &Config,
+        output: &Output,
+    ) -> Result<Option<Vec<Snapshot>>> {
         if output.status.code() == Some(EXIT_REPO_MISSING) {
             return Ok(None);
         }
-        self.check_status(config, "snapshots", &output)?;
+        self.check_status(config, "snapshots", output)?;
         let snaps: Option<Vec<Snapshot>> =
             serde_json::from_slice(&output.stdout).context("parse restic snapshots JSON")?;
         Ok(Some(snaps.unwrap_or_default()))
@@ -1602,6 +1633,41 @@ impl Restic {
         prune_max_unused: Option<&str>,
         interrupt: &Interrupt,
     ) -> Result<String> {
+        let (pass_dir, mut cmd) = self.build_forget_cmd(repo, snap_ids, prune_max_unused)?;
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        drop(pass_dir);
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "forget", &output)?;
+        Ok(sanitize(
+            config,
+            None,
+            &self.password,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
+    }
+
+    /// Like [`Self::forget`], but permitted during post-signal cleanup after
+    /// a first caught signal (aborted on a second signal). Never prunes.
+    pub(crate) fn forget_cleanup(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_ids: &[String],
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let (pass_dir, mut cmd) = self.build_forget_cmd(repo, snap_ids, None)?;
+        let output = Self::run_captured_cleanup(&mut cmd, interrupt)?;
+        drop(pass_dir);
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "forget", &output)
+    }
+
+    fn build_forget_cmd(
+        &self,
+        repo: &str,
+        snap_ids: &[String],
+        prune_max_unused: Option<&str>,
+    ) -> Result<(PasswordDir, Command)> {
         ensure!(
             !snap_ids.is_empty(),
             "refuse to run restic forget with no snapshot IDs"
@@ -1622,15 +1688,7 @@ impl Restic {
             ]);
         }
         cmd.args(snap_ids);
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
-        log_verbose_lines(config, &self.password, &output.stdout);
-        self.check_status(config, "forget", &output)?;
-        Ok(sanitize(
-            config,
-            None,
-            &self.password,
-            &String::from_utf8_lossy(&output.stdout),
-        ))
+        Ok((pass_dir, cmd))
     }
 
     /// Runs `restic prune` against `repo`.

@@ -101,6 +101,7 @@ struct TrackedHelper {
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
+    forced: AtomicBool,
     dropping: AtomicBool,
     children: Mutex<BTreeMap<String, TrackedHelper>>,
     cancel_worker: Mutex<Option<JoinHandle<()>>>,
@@ -135,6 +136,7 @@ impl Interrupt {
             for signal in signals.forever() {
                 if let Some(first) = first_signal {
                     if should_escalate(first, signal) {
+                        thread_state.forced.store(true, Ordering::Release);
                         force_stop(&env, &thread_state, signal, &journal);
                     }
                     continue;
@@ -167,6 +169,13 @@ impl Interrupt {
 
     pub(crate) fn check(&self) -> Result<()> {
         if self.cancelled() {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_forced(&self) -> Result<()> {
+        if self.state.forced.load(Ordering::Acquire) {
             return Err(Cancelled.into());
         }
         Ok(())
@@ -239,12 +248,35 @@ impl Interrupt {
     /// signals only the `restic` PID first, allowing Restic to release its
     /// repository lock cleanly while its `rclone` child stays alive.
     pub(crate) fn spawn_restic(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
+        self.spawn_restic_inner(command, false)
+    }
+
+    /// Spawns a host-side `restic` cleanup process (such as forgetting an
+    /// uncommitted app snapshot after a first signal during restart). Runs
+    /// after the first caught signal while still refusing or force-killing on
+    /// a second signal.
+    pub(crate) fn spawn_restic_cleanup(
+        &self,
+        command: &mut Command,
+    ) -> Result<(Child, Ticket<'_>)> {
+        self.spawn_restic_inner(command, true)
+    }
+
+    fn spawn_restic_inner(
+        &self,
+        command: &mut Command,
+        allow_after_first_signal: bool,
+    ) -> Result<(Child, Ticket<'_>)> {
         let mut tracked = self
             .state
             .host_restic
             .lock()
             .map_err(|_| anyhow::anyhow!("restic tracker failed"))?;
-        self.check()?;
+        if allow_after_first_signal {
+            self.check_forced()?;
+        } else {
+            self.check()?;
+        }
         let child = command.spawn().context("run restic")?;
         *tracked = Some(Pid::from_child(&child));
         Ok((

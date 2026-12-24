@@ -94,14 +94,17 @@ impl Backups {
     }
 
     pub(crate) fn refresh(&mut self, facts: BackupFacts, filter: Option<&str>) {
-        let remote_changed = self
+        let prev_changed = self
             .facts
             .as_ref()
-            .is_some_and(|prev| prev.remote_key != facts.remote_key);
+            .is_some_and(|prev| prev.remote_location != facts.remote_location);
+        let report_mismatched = self.last_remote.as_ref().is_some_and(|report| {
+            !report_matches_location(report, facts.remote_location.as_deref())
+        });
         self.facts = Some(facts);
-        if remote_changed {
-            // Discard cached and in-flight remote runs from the previous host
-            // or backup_remote so they can never merge with the new host's runs.
+        if prev_changed || report_mismatched {
+            // Discard cached and in-flight remote runs from another host or
+            // backup_remote so they can never merge with the active host's runs.
             self.stop();
             self.last_remote = None;
             self.rebuild_rows(filter);
@@ -217,6 +220,16 @@ impl Backups {
         {
             let _ = worker.join();
         }
+        let mismatched = self.facts.as_ref().is_some_and(|facts| {
+            !report_matches_location(&report, facts.remote_location.as_deref())
+        });
+        if mismatched {
+            self.last_remote = None;
+            self.rebuild_rows(filter);
+            self.rerun = false;
+            self.request_remote();
+            return;
+        }
         self.last_remote = Some(report);
         self.rebuild_rows(filter);
         if std::mem::take(&mut self.rerun) {
@@ -231,9 +244,16 @@ impl Backups {
             .as_ref()
             .filter(|facts| facts.local_enabled)
             .and_then(|facts| facts.local.as_deref().ok());
+        let expected_location = self
+            .facts
+            .as_ref()
+            .map(|facts| facts.remote_location.as_deref());
         let remote = self
             .last_remote
             .as_ref()
+            .filter(|last| {
+                expected_location.is_none_or(|expected| report_matches_location(last, expected))
+            })
             .and_then(|last| last.list.as_ref().ok()?.as_ref())
             .map_or(&[][..], |list| list.runs.as_slice());
         self.rows = merge(local, remote);
@@ -305,6 +325,14 @@ impl RunPlace {
             Self::Remote => "remote",
             Self::Both => "both",
         }
+    }
+}
+
+fn report_matches_location(report: &RemoteReport, expected: Option<&str>) -> bool {
+    match &report.list {
+        Ok(Some(list)) => expected == Some(list.location.as_str()),
+        Ok(None) => expected.is_none(),
+        Err(_) => true,
     }
 }
 
@@ -489,18 +517,21 @@ mod tests {
         let counter = Arc::clone(&calls);
         let mut backups = Backups::new(move || {
             let n = counter.fetch_add(1, Ordering::Relaxed);
-            let runs = if n == 0 {
-                vec![RemoteRun {
-                    name: "20261205T030000Z".into(),
-                    state: LocalRunState::Complete,
-                    apps: 2,
-                    bytes: 4096,
-                }]
+            let (location, runs) = if n == 0 {
+                (
+                    "example:backups/host-a/repo",
+                    vec![RemoteRun {
+                        name: "20261205T030000Z".into(),
+                        state: LocalRunState::Complete,
+                        apps: 2,
+                        bytes: 4096,
+                    }],
+                )
             } else {
-                Vec::new()
+                ("example:backups/host-b/repo", Vec::new())
             };
             Ok(Some(RemoteList {
-                location: format!("example:backups/host-{n}"),
+                location: location.into(),
                 runs,
             }))
         });
@@ -508,7 +539,7 @@ mod tests {
         let make_facts = |host: &str, local_state: LocalRunState| BackupFacts {
             local_enabled: true,
             folder: Some("/srv/backups/repo".into()),
-            remote_key: (Some(host.into()), Some("example:backups".into())),
+            remote_location: Some(format!("example:backups/{host}/repo")),
             local: Ok(vec![LocalRun {
                 name: "20261205T030000Z".into(),
                 state: local_state,
@@ -519,14 +550,10 @@ mod tests {
             schedule: Ok(ScheduleStatus::Off),
         };
 
-        backups.refresh(make_facts("host-a", LocalRunState::Incomplete), None);
+        // Initial remote listing for host-a arrives BEFORE the first facts for
+        // host-b: host-a's remote run must be rejected rather than merged.
         backups.open(Instant::now());
         backups.wait_for_remote();
-        assert_eq!(backups.rows[0].place.label(), "both");
-        assert!(backups.rows[0].read.is_ok());
-
-        // Switching hostname must drop host-a's remote cache immediately so
-        // host-b's incomplete local run is never paired with host-a's remote run.
         backups.refresh(make_facts("host-b", LocalRunState::Incomplete), None);
         assert!(backups.last_remote.is_none());
         assert_eq!(backups.rows[0].place.label(), "local");

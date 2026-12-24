@@ -128,10 +128,12 @@ query on open, on `r`, after commands, or when `<backup_dir>/repo/snapshots`
 changes (reusing cached local runs on unchanged three-second ticks), plus the
 schedule. When you open the view, holo lists the remote with `--no-lock` if
 the last list failed, is missing, or is more than five minutes old. It also
-lists the remote when you press `r` in this view, and when a command ends
-while the view is open. A command that ends in the stacks view makes the next
-opening of the view list the remote. If you request another list while one
-runs, holo lists the remote once more when it finishes.
+lists the remote when you press `r` in this view, when a command ends while
+the view is open, and when the effective hostname or `backup_remote` changes
+while the view is open (discarding results from the previous host or remote).
+A command that ends in the stacks view makes the next opening of the view
+list the remote. If you request another list while one runs, holo lists the
+remote once more when it finishes.
 
 ## Keys
 

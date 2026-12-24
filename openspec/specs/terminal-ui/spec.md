@@ -551,7 +551,7 @@ While the backups view shows, holo SHALL refresh `<backup_dir>/repo` (when `back
 
 ### Requirement: When the remote is listed
 
-The screen SHALL list the remote Restic repository with `--no-lock` only when the view opens and the last list is missing, failed, or older than five minutes, when the user presses `r` in the view, and when a command ends while the view shows. A command that ends in the stacks view SHALL make the next opening of the view list the remote.
+The screen SHALL list the remote Restic repository with `--no-lock` only when the view opens and the last list is missing, failed, or older than five minutes, when the user presses `r` in the view, when a command ends while the view shows, and when the effective hostname or `backup_remote` changes while the view shows (discarding cached and in-flight listings from the previous host or remote). A command that ends in the stacks view SHALL make the next opening of the view list the remote.
 
 #### Scenario: Command in the stacks view
 

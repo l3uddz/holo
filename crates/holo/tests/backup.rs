@@ -2455,6 +2455,7 @@ fn rejects_v1_repo_enforces_private_dir_strips_conflicting_env_and_handles_newli
         "exclude = [\"*.tmp\", \"a*b\"]\n",
     );
     fx.create_at(FIRST_RUN)
+        .env("HOLO_TEST_SNAPSHOT", "1")
         .env("RESTIC_PACK_SIZE", "invalid")
         .assert()
         .success();
@@ -5689,8 +5690,8 @@ fn mutable_backup_fails_closed_on_newline_exclusion_and_restart_failure_forgets_
     );
 
     // 2. When container restart fails after Restic wrote an app snapshot, holo
-    // must forget that uncommitted app snapshot from the repository so neither
-    // the app snapshot nor any raced excluded entry stays recoverable.
+    // must forget that uncommitted app snapshot reference (including when
+    // SIGTERM arrives during the failing restart, exiting 130).
     let fx2 = stop_fixture();
     fx2.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
     fx2.create_at(FIRST_RUN)
@@ -5706,6 +5707,26 @@ fn mutable_backup_fails_closed_on_newline_exclusion_and_restart_failure_forgets_
     assert!(
         snaps2.is_empty(),
         "restart failure must forget uncommitted app snapshot: {snaps2:?}"
+    );
+
+    // 3. Same restart failure with SIGTERM arriving during `docker start`:
+    // cleanup forget must still run after the first caught signal before exit 130.
+    let fx3 = stop_fixture();
+    fx3.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    fx3.create_at(FIRST_RUN)
+        .env("HOLO_TEST_RACE_FILE", "omit.tmp:raced-secret")
+        .env("FAKE_START_FAIL", "aa")
+        .env("FAKE_TERM_ON_START", "aa")
+        .assert()
+        .code(130);
+    let snaps3: Vec<serde_json::Value> = serde_json::from_str(&fx3.restic_raw(
+        &fx3.local_repo(),
+        &["snapshots", "--json", "--tag", "kind:app"],
+    ))
+    .unwrap();
+    assert!(
+        snaps3.is_empty(),
+        "interrupted restart failure must forget uncommitted app snapshot: {snaps3:?}"
     );
 }
 
