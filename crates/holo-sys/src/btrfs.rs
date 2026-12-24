@@ -1148,7 +1148,11 @@ mod tests {
         let state = root.join("state");
         fs::write(
             &state,
-            format!("root {}\nnonbtrfs {}\n", root.display(), non_btrfs.display()),
+            format!(
+                "root {}\nnonbtrfs {}\n",
+                root.display(),
+                non_btrfs.display()
+            ),
         )
         .unwrap();
 

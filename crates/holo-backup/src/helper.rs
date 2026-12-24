@@ -687,11 +687,8 @@ impl<'a> Helper<'a> {
             true,
         )?);
         if let Some(seed_dir) = req.seed_list_dir {
-            cmd.arg("--mount").arg(mount_mapped(
-                seed_dir,
-                Path::new(CONTAINER_SEED_DIR),
-                true,
-            )?);
+            cmd.arg("--mount")
+                .arg(mount_mapped(seed_dir, Path::new(CONTAINER_SEED_DIR), true)?);
         }
         if let Some(repo) = req.local_repo {
             cmd.arg("--mount")

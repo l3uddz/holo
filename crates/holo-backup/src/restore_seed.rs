@@ -75,7 +75,8 @@ fn matches_nocow_dir(raw_rel: &[u8], dir_bytes: &[u8]) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    raw_rel == trimmed || (raw_rel.starts_with(trimmed) && raw_rel.get(trimmed.len()) == Some(&b'/'))
+    raw_rel == trimmed
+        || (raw_rel.starts_with(trimmed) && raw_rel.get(trimmed.len()) == Some(&b'/'))
 }
 
 fn strip_trailing_slashes(mut bytes: &[u8]) -> &[u8] {
@@ -123,19 +124,24 @@ fn is_seed_candidate(node: &RawLsNode, nocow_dirs: &[PathBuf]) -> bool {
         && !is_under_nocow(&node.raw_rel, nocow_dirs)
 }
 
+/// Inputs for [`seed_from_live`].
+pub(crate) struct SeedRequest<'a> {
+    pub live_root: &'a Path,
+    pub wrap_dir: &'a Path,
+    pub app_name: &'a str,
+    pub list_path: &'a Path,
+    pub nocow_dirs: &'a [PathBuf],
+}
+
 /// Seeds `<wrap_dir>/apps/<app_name>` from `live_root` using btrfs reflinks
 /// for snapshot-listed non-empty regular files.
 ///
 /// Creates `<wrap_dir>/apps/<app_name>` and parent directories lazily only
 /// when at least one eligible live regular file is ready to clone.
 pub(crate) fn seed_from_live(
-    live_root: &Path,
-    wrap_dir: &Path,
-    app_name: &str,
-    list_path: &Path,
-    nocow_dirs: &[PathBuf],
+    req: &SeedRequest<'_>,
     interrupted: &AtomicBool,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<SeedOutcome> {
     if interrupted.load(Ordering::Acquire) {
         return Ok(SeedOutcome {
@@ -143,23 +149,24 @@ pub(crate) fn seed_from_live(
             ..SeedOutcome::default()
         });
     }
-    let Some((live_fd, wrap_fd)) = open_same_btrfs_roots(live_root, wrap_dir)? else {
+    let Some((live_fd, wrap_fd)) = open_same_btrfs_roots(req.live_root, req.wrap_dir)? else {
         return Ok(SeedOutcome::default());
     };
-    let list = File::open(list_path)
-        .with_context(|| format!("open seed file list {}", list_path.display()))?;
+    let list = File::open(req.list_path)
+        .with_context(|| format!("open seed file list {}", req.list_path.display()))?;
     let mut ctx = SeedCtx {
         live: LiveDirCache::new(live_fd),
-        stage: StageDirCache::new(wrap_fd, OsString::from(app_name)),
-        nocow_dirs,
+        stage: StageDirCache::new(wrap_fd, OsString::from(req.app_name)),
+        nocow_dirs: req.nocow_dirs,
         interrupted,
         outcome: SeedOutcome::default(),
         last_progress: Instant::now(),
         last_reported_files: 0,
+        on_progress,
     };
-    ctx.run(BufReader::new(list), &mut on_progress)?;
+    ctx.run(BufReader::new(list))?;
     if ctx.outcome.seeded_files > ctx.last_reported_files {
-        on_progress(ctx.outcome.seeded_bytes, ctx.outcome.seeded_files);
+        (ctx.on_progress)(ctx.outcome.seeded_bytes, ctx.outcome.seeded_files);
     }
     Ok(ctx.outcome)
 }
@@ -188,7 +195,7 @@ fn open_same_btrfs_roots(live_root: &Path, wrap_dir: &Path) -> Result<Option<(Ow
     Ok(Some((live_fd, wrap_fd)))
 }
 
-struct SeedCtx<'a> {
+struct SeedCtx<'a, F> {
     live: LiveDirCache,
     stage: StageDirCache,
     nocow_dirs: &'a [PathBuf],
@@ -196,14 +203,11 @@ struct SeedCtx<'a> {
     outcome: SeedOutcome,
     last_progress: Instant,
     last_reported_files: u64,
+    on_progress: F,
 }
 
-impl SeedCtx<'_> {
-    fn run(
-        &mut self,
-        mut reader: BufReader<File>,
-        on_progress: &mut impl FnMut(u64, u64),
-    ) -> Result<()> {
+impl<F: FnMut(u64, u64)> SeedCtx<'_, F> {
+    fn run(&mut self, mut reader: BufReader<File>) -> Result<()> {
         let mut raw = Vec::new();
         loop {
             if self.interrupted.load(Ordering::Acquire) {
@@ -211,18 +215,20 @@ impl SeedCtx<'_> {
                 return Ok(());
             }
             raw.clear();
-            let read = reader.read_until(0, &mut raw).context("read seed file list")?;
+            let read = reader
+                .read_until(0, &mut raw)
+                .context("read seed file list")?;
             if read == 0 {
                 return Ok(());
             }
             if raw.last() == Some(&0) {
                 raw.pop();
             }
-            self.seed_one(&raw, on_progress)?;
+            self.seed_one(&raw)?;
         }
     }
 
-    fn seed_one(&mut self, raw_rel: &[u8], on_progress: &mut impl FnMut(u64, u64)) -> Result<()> {
+    fn seed_one(&mut self, raw_rel: &[u8]) -> Result<()> {
         if raw_rel.is_empty() || is_under_nocow(raw_rel, self.nocow_dirs) {
             self.outcome.skipped_files += 1;
             return Ok(());
@@ -235,7 +241,7 @@ impl SeedCtx<'_> {
             self.outcome.skipped_files += 1;
             return Ok(());
         };
-        self.clone_into_stage(&parents, file_name, src_fd.as_fd(), size, on_progress)
+        self.clone_into_stage(&parents, file_name, src_fd.as_fd(), size)
     }
 
     fn clone_into_stage(
@@ -244,7 +250,6 @@ impl SeedCtx<'_> {
         file_name: &[u8],
         src_fd: BorrowedFd<'_>,
         size: u64,
-        on_progress: &mut impl FnMut(u64, u64),
     ) -> Result<()> {
         let stage_parent = self.stage.ensure_parent(parents)?;
         let name = OsStr::from_bytes(file_name);
@@ -270,18 +275,20 @@ impl SeedCtx<'_> {
             Ok(()) => {
                 self.outcome.seeded_files += 1;
                 self.outcome.seeded_bytes = self.outcome.seeded_bytes.saturating_add(size);
-                self.maybe_report_progress(on_progress);
+                self.maybe_report_progress();
                 Ok(())
             }
-            Err(err) => handle_clone_error(stage_parent, name, err, &mut self.outcome.skipped_files),
+            Err(err) => {
+                handle_clone_error(stage_parent, name, err, &mut self.outcome.skipped_files)
+            }
         }
     }
 
-    fn maybe_report_progress(&mut self, on_progress: &mut impl FnMut(u64, u64)) {
+    fn maybe_report_progress(&mut self) {
         if self.last_progress.elapsed() >= PROGRESS_INTERVAL
             && self.outcome.seeded_files > self.last_reported_files
         {
-            on_progress(self.outcome.seeded_bytes, self.outcome.seeded_files);
+            (self.on_progress)(self.outcome.seeded_bytes, self.outcome.seeded_files);
             self.last_reported_files = self.outcome.seeded_files;
             self.last_progress = Instant::now();
         }
@@ -522,7 +529,8 @@ fn is_fatal_clone_error(err: &io::Error) -> bool {
         return false;
     };
     let errno = Errno::from_raw_os_error(code);
-    matches!(errno, Errno::NOSPC | Errno::DQUOT | Errno::ROFS) || is_resource_exhaustion_errno(errno)
+    matches!(errno, Errno::NOSPC | Errno::DQUOT | Errno::ROFS)
+        || is_resource_exhaustion_errno(errno)
 }
 
 fn is_miss_clone_error(err: &io::Error) -> bool {
@@ -605,7 +613,9 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
-    fn build_seed_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, UnixListener) {
+    fn build_seed_fixture(
+        root: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, UnixListener) {
         let live = root.join("plex");
         let wrap = root.join(".plex.restore-1");
         let list_dir = root.join("list");
@@ -671,7 +681,14 @@ mod tests {
             file_node(b"missing.bin", 10),
         ];
         write_seed_file_list(&list_dir, &nodes, &[PathBuf::from("db")]).unwrap();
-        (live, wrap, non_btrfs, list_dir.join(SEED_LIST_FILE), state, sock)
+        (
+            live,
+            wrap,
+            non_btrfs,
+            list_dir.join(SEED_LIST_FILE),
+            state,
+            sock,
+        )
     }
 
     #[cfg(debug_assertions)]
@@ -682,7 +699,10 @@ mod tests {
             (b"raw\xff.bin", b"non-utf8"),
         ];
         for (rel, body) in expected {
-            assert_eq!(fs::read(staged_app.join(OsStr::from_bytes(rel))).unwrap(), body);
+            assert_eq!(
+                fs::read(staged_app.join(OsStr::from_bytes(rel))).unwrap(),
+                body
+            );
         }
         for omitted in [
             "empty-live.bin",
@@ -713,11 +733,13 @@ mod tests {
         let mut progress_calls = Vec::new();
         let outcome = holo_sys::btrfs::with_test_state(&state, || {
             seed_from_live(
-                &live,
-                &wrap,
-                "plex",
-                &list_path,
-                &nocow,
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &wrap,
+                    app_name: "plex",
+                    list_path: &list_path,
+                    nocow_dirs: &nocow,
+                },
                 &interrupted,
                 |bytes, files| progress_calls.push((bytes, files)),
             )
@@ -731,11 +753,13 @@ mod tests {
         // Non-btrfs wrapper skips seeding without creating `<wrap>/apps/plex`.
         let non_btrfs_outcome = holo_sys::btrfs::with_test_state(&state, || {
             seed_from_live(
-                &live,
-                &non_btrfs,
-                "plex",
-                &list_path,
-                &nocow,
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &non_btrfs,
+                    app_name: "plex",
+                    list_path: &list_path,
+                    nocow_dirs: &nocow,
+                },
                 &interrupted,
                 |_, _| {},
             )
@@ -779,11 +803,13 @@ mod tests {
         let interrupted = AtomicBool::new(false);
         let empty_outcome = holo_sys::btrfs::with_test_state(&state, || {
             seed_from_live(
-                &live,
-                &empty_wrap,
-                "plex",
-                &empty_list_dir.join(SEED_LIST_FILE),
-                &[],
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &empty_wrap,
+                    app_name: "plex",
+                    list_path: &empty_list_dir.join(SEED_LIST_FILE),
+                    nocow_dirs: &[],
+                },
                 &interrupted,
                 |_, _| {},
             )
@@ -797,11 +823,13 @@ mod tests {
         let list_path = list_dir.join(SEED_LIST_FILE);
         let err = holo_sys::btrfs::with_test_state(&state, || {
             seed_from_live(
-                &live,
-                &enospc_wrap,
-                "plex",
-                &list_path,
-                &[],
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &enospc_wrap,
+                    app_name: "plex",
+                    list_path: &list_path,
+                    nocow_dirs: &[],
+                },
                 &interrupted,
                 |_, _| {},
             )
@@ -820,11 +848,13 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let cancel_outcome = holo_sys::btrfs::with_test_state(&state, || {
             seed_from_live(
-                &live,
-                &cancel_wrap,
-                "plex",
-                &list_path,
-                &[],
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &cancel_wrap,
+                    app_name: "plex",
+                    list_path: &list_path,
+                    nocow_dirs: &[],
+                },
                 &cancelled,
                 |_, _| {},
             )

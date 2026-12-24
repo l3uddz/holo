@@ -9365,17 +9365,31 @@ fn restore_help_keeps_existing_cli_flags_without_adding_options() {
     let out = fx.holo().args(["restore", "--help"]).output().unwrap();
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
-    for flag in [
-        "--remote",
-        "--host",
-        "--repo",
+    let actual: std::collections::BTreeSet<&str> = help
+        .lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find(|tok| tok.starts_with("--"))
+                .map(|tok| tok.trim_end_matches([',', ':']))
+        })
+        .collect();
+    let expected: std::collections::BTreeSet<&str> = [
         "--apps",
         "--config",
-        "--overwrite-config",
         "--discard-old",
         "--dry-run",
-    ] {
-        assert!(help.contains(flag), "missing `{flag}` in:\n{help}");
-    }
-    assert!(!help.contains("--in-place"), "unexpected --in-place:\n{help}");
+        "--help",
+        "--host",
+        "--overwrite-config",
+        "--quiet...",
+        "--remote",
+        "--repo",
+        "--verbose...",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        actual, expected,
+        "unexpected `holo restore --help` flags:\n{help}"
+    );
 }

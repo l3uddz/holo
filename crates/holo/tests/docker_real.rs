@@ -2360,8 +2360,11 @@ fn seed_real_btrfs_reflink_tree(app_dir: &Path) -> RealReflinkHashes {
 
     let big_bytes = 240 * 1024 * 1024;
     let big = write_incompressible_file(&app_dir.join("big.bin"), big_bytes, 0x9e37_79b9_7f4a_7c15);
-    let corrupt =
-        write_incompressible_file(&app_dir.join("corrupt.bin"), 64 * 1024, 0x1234_5678_9abc_def0);
+    let corrupt = write_incompressible_file(
+        &app_dir.join("corrupt.bin"),
+        64 * 1024,
+        0x1234_5678_9abc_def0,
+    );
     let db = write_incompressible_file(
         &app_dir.join("config/Databases/library.db"),
         64 * 1024,
@@ -2402,7 +2405,11 @@ fn mutate_real_btrfs_reflink_tree(
     use rustix::fs::{AtFlags, Timespec, Timestamps};
     use std::os::unix::net::UnixListener;
 
-    let _ = write_incompressible_file(&app_dir.join("corrupt.bin"), 64 * 1024, 0xdead_beef_cafe_0001);
+    let _ = write_incompressible_file(
+        &app_dir.join("corrupt.bin"),
+        64 * 1024,
+        0xdead_beef_cafe_0001,
+    );
     let fixed_time = Timespec {
         tv_sec: fixed_sec,
         tv_nsec: 0,
@@ -2507,7 +2514,11 @@ fn setup_real_btrfs_reflink_stack(fx: &Fixture, data: &Path) -> String {
         &image,
         "    labels:\n      holo.btrfs.nocow: /config/Databases\n    volumes:\n      - ${HOLO_DATA_DIR}/app/config:/config\n",
     );
-    fs::write(stack_dir.join("app/backup.toml"), "exclude = [\"cache/\"]\n").unwrap();
+    fs::write(
+        stack_dir.join("app/backup.toml"),
+        "exclude = [\"cache/\"]\n",
+    )
+    .unwrap();
     fx.add("config.toml", &stack_dir);
     let stack = format!("{}-reflink", fx.prefix);
     fx.up(&stack);

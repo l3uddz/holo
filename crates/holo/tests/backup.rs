@@ -6777,8 +6777,8 @@ fn assert_seeded_restore_tree(
 
     let u_meta = fs::symlink_metadata(app.join("unchanged.bin")).unwrap();
     let mut xbuf = [0_u8; 32];
-    let xlen = rustix::fs::lgetxattr(app.join("unchanged.bin"), "user.holo_test", &mut xbuf)
-        .unwrap();
+    let xlen =
+        rustix::fs::lgetxattr(app.join("unchanged.bin"), "user.holo_test", &mut xbuf).unwrap();
     assert_eq!(
         (u_meta.mode() & 0o777, u_meta.mtime(), &xbuf[..xlen]),
         (0o640, expected_mtime, &b"xattr-ok"[..])
@@ -7080,7 +7080,13 @@ fn strip_app_root_from_snapshot(repo: &Path, app: &str) {
         .env("RESTIC_PASSWORD", RESTIC_PASS)
         .args(["-r"])
         .arg(repo)
-        .args(["rewrite", "--forget", "--exclude", &format!("/apps/{app}"), snap_id])
+        .args([
+            "rewrite",
+            "--forget",
+            "--exclude",
+            &format!("/apps/{app}"),
+            snap_id,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -7128,7 +7134,10 @@ fn btrfs_reflink_rejects_missing_app_root_and_preserves_failed_app_dry_run_statu
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}:\n{stderr}");
         assert!(stderr.contains("does not contain /apps/alpha"), "{stderr}");
-        assert_eq!(fs::read(fx.path("apps/alpha/data.bin")).unwrap(), live_before);
+        assert_eq!(
+            fs::read(fx.path("apps/alpha/data.bin")).unwrap(),
+            live_before
+        );
     }
 
     assert_deferred_dry_run_preserves_failed_app_exit_code(&fx, &state);
@@ -7155,8 +7164,7 @@ fn assert_deferred_dry_run_preserves_failed_app_exit_code(fx: &Fixture, state: &
     let dry_err = String::from_utf8_lossy(&dry_failed.stderr);
     assert_eq!(dry_failed.status.code(), Some(1), "{dry_err}");
     assert!(
-        dry_err.contains("skipping app beta")
-            && dry_err.contains("space unconfirmed for alpha"),
+        dry_err.contains("skipping app beta") && dry_err.contains("space unconfirmed for alpha"),
         "{dry_err}"
     );
 }

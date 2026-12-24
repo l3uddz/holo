@@ -148,7 +148,11 @@ impl HelperPaths {
                 "HOLO_TEST_MOUNT_SEED_DIR",
                 restore_seed::SEED_LIST_FILE,
             ),
-            (&mut paths.bridge_sock, "HOLO_TEST_MOUNT_BRIDGE", "rclone.sock"),
+            (
+                &mut paths.bridge_sock,
+                "HOLO_TEST_MOUNT_BRIDGE",
+                "rclone.sock",
+            ),
         ] {
             if let Some(p) = env_path(key) {
                 *slot = p.join(child);
@@ -303,11 +307,13 @@ fn maybe_seed_stage(
     emit_stdout_json(r#"{"holo_event":"phase","phase":"seed"}"#)?;
     test_pause_if_requested("seed", signals.flag())?;
     let outcome = restore_seed::seed_from_live(
-        &seed.live_dir,
-        &payload.wrap_dir,
-        &payload.app_name,
-        &paths.seed_list,
-        &payload.nocow_dirs,
+        &restore_seed::SeedRequest {
+            live_root: &seed.live_dir,
+            wrap_dir: &payload.wrap_dir,
+            app_name: &payload.app_name,
+            list_path: &paths.seed_list,
+            nocow_dirs: &payload.nocow_dirs,
+        },
         signals.flag(),
         |bytes, files| {
             let _ = emit_stdout_json(&format!(
@@ -685,7 +691,10 @@ impl RestoreSignals {
         status
     }
 
-    fn spawn_dry_run_restic(&self, cmd: &mut Command) -> Result<(ExitStatus, Option<RestoreSummary>)> {
+    fn spawn_dry_run_restic(
+        &self,
+        cmd: &mut Command,
+    ) -> Result<(ExitStatus, Option<RestoreSummary>)> {
         cmd.stdout(Stdio::piped());
         let mut child = cmd
             .spawn()

@@ -1964,7 +1964,8 @@ fn announce_restore_phase(phase: RestoreMeterPhase) {
     match phase {
         RestoreMeterPhase::Seed => detail!("seeding unchanged files from live folder…"),
         RestoreMeterPhase::Check => detail!("checking space needed after reusing live files…"),
-        RestoreMeterPhase::Verify | RestoreMeterPhase::Restore => {}
+        RestoreMeterPhase::Verify => detail!("verifying seeded files…"),
+        RestoreMeterPhase::Restore => detail!("restoring changed files…"),
     }
 }
 
