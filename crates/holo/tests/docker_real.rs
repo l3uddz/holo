@@ -2263,3 +2263,391 @@ fn real_restic_backup_bridge_copy_metadata_and_sigint_contract() {
     );
     assert!(running(&container(&stack, "app")));
 }
+
+fn write_incompressible_file(path: &Path, len: usize, mut seed: u64) -> String {
+    let mut file = fs::File::create(path).unwrap();
+    let mut sha = Sha256::new();
+    let mut chunk = vec![0_u8; 256 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        for byte in &mut chunk[..take] {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = (seed & 0xff) as u8;
+        }
+        file.write_all(&chunk[..take]).unwrap();
+        sha.update(&chunk[..take]);
+        remaining -= take;
+    }
+    file.sync_all().unwrap();
+    let mut digest = String::with_capacity(64);
+    for byte in sha.finalize() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
+fn sha256_file(path: &Path) -> String {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).unwrap();
+    let mut sha = Sha256::new();
+    let mut buf = vec![0_u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    let mut digest = String::with_capacity(64);
+    for byte in sha.finalize() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
+fn btrfs_free_bytes(path: &Path) -> u64 {
+    let stat = rustix::fs::statvfs(path).unwrap();
+    stat.f_bavail.saturating_mul(stat.f_frsize)
+}
+
+fn btrfs_shared_bytes(a: &Path, b: &Path) -> u64 {
+    let out = run(
+        "btrfs",
+        &[
+            "filesystem",
+            "du",
+            "--raw",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "btrfs filesystem du failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let target_a = a.to_string_lossy();
+    let target_b = b.to_string_lossy();
+    let shared: Vec<u64> = text
+        .lines()
+        .skip(1)
+        .filter(|line| line.ends_with(target_a.as_ref()) || line.ends_with(target_b.as_ref()))
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let _total = cols.next()?.parse::<u64>().ok()?;
+            let _exclusive = cols.next()?.parse::<u64>().ok()?;
+            cols.next()?.parse::<u64>().ok()
+        })
+        .collect();
+    assert_eq!(shared.len(), 2, "unexpected btrfs du output:\n{text}");
+    shared[0].min(shared[1])
+}
+
+struct RealReflinkHashes {
+    big: String,
+    corrupt: String,
+    db: String,
+    fixed_sec: i64,
+}
+
+fn seed_real_btrfs_reflink_tree(app_dir: &Path) -> RealReflinkHashes {
+    use rustix::fs::{AtFlags, Timespec, Timestamps};
+    use std::os::unix::fs::symlink;
+
+    let big_bytes = 240 * 1024 * 1024;
+    let big = write_incompressible_file(&app_dir.join("big.bin"), big_bytes, 0x9e37_79b9_7f4a_7c15);
+    let corrupt =
+        write_incompressible_file(&app_dir.join("corrupt.bin"), 64 * 1024, 0x1234_5678_9abc_def0);
+    let db = write_incompressible_file(
+        &app_dir.join("config/Databases/library.db"),
+        64 * 1024,
+        0xfedc_ba98_7654_3210,
+    );
+    let fixed_time = Timespec {
+        tv_sec: 1_735_787_045,
+        tv_nsec: 0,
+    };
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        app_dir.join("corrupt.bin"),
+        &Timestamps {
+            last_access: fixed_time,
+            last_modification: fixed_time,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+    fs::create_dir_all(app_dir.join("become-dir")).unwrap();
+    fs::write(app_dir.join("become-dir/inside.txt"), b"from-dir").unwrap();
+    symlink("big.bin", app_dir.join("become-link")).unwrap();
+    fs::write(app_dir.join("become-sock"), b"was-regular").unwrap();
+    let _ = write_incompressible_file(&app_dir.join("hl1.bin"), 64 * 1024, 0x5555_aaaa_3333_cccc);
+    fs::hard_link(app_dir.join("hl1.bin"), app_dir.join("hl2.bin")).unwrap();
+    RealReflinkHashes {
+        big,
+        corrupt,
+        db,
+        fixed_sec: fixed_time.tv_sec,
+    }
+}
+
+fn mutate_real_btrfs_reflink_tree(
+    app_dir: &Path,
+    fixed_sec: i64,
+) -> std::os::unix::net::UnixListener {
+    use rustix::fs::{AtFlags, Timespec, Timestamps};
+    use std::os::unix::net::UnixListener;
+
+    let _ = write_incompressible_file(&app_dir.join("corrupt.bin"), 64 * 1024, 0xdead_beef_cafe_0001);
+    let fixed_time = Timespec {
+        tv_sec: fixed_sec,
+        tv_nsec: 0,
+    };
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        app_dir.join("corrupt.bin"),
+        &Timestamps {
+            last_access: fixed_time,
+            last_modification: fixed_time,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+    let _ = write_incompressible_file(
+        &app_dir.join("config/Databases/library.db"),
+        64 * 1024,
+        0x0bad_f00d_1111_2222,
+    );
+    fs::remove_dir_all(app_dir.join("become-dir")).unwrap();
+    fs::write(app_dir.join("become-dir"), b"live-file").unwrap();
+    fs::remove_file(app_dir.join("become-link")).unwrap();
+    fs::create_dir_all(app_dir.join("become-link")).unwrap();
+    fs::write(app_dir.join("become-link/stale"), b"stale").unwrap();
+    fs::remove_file(app_dir.join("become-sock")).unwrap();
+    let sock = UnixListener::bind(app_dir.join("become-sock")).unwrap();
+    fs::create_dir_all(app_dir.join("cache")).unwrap();
+    fs::write(app_dir.join("cache/drop.bin"), b"excluded").unwrap();
+    sock
+}
+
+fn assert_real_btrfs_reflink_result(
+    data: &Path,
+    app_dir: &Path,
+    hashes: &RealReflinkHashes,
+) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let replaced = fs::read_dir(data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".app.replaced-"))
+        })
+        .unwrap();
+
+    for (rel, expected) in [
+        ("big.bin", hashes.big.as_str()),
+        ("corrupt.bin", hashes.corrupt.as_str()),
+        ("config/Databases/library.db", hashes.db.as_str()),
+    ] {
+        assert_eq!(sha256_file(&app_dir.join(rel)), expected, "sha256 {rel}");
+    }
+    assert_eq!(
+        (
+            fs::read(app_dir.join("become-dir/inside.txt")).unwrap(),
+            fs::symlink_metadata(app_dir.join("become-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            fs::read(app_dir.join("become-sock")).unwrap(),
+            app_dir.join("cache/drop.bin").exists(),
+        ),
+        (b"from-dir".to_vec(), true, b"was-regular".to_vec(), false)
+    );
+    let hl1 = fs::symlink_metadata(app_dir.join("hl1.bin")).unwrap();
+    let hl2 = fs::symlink_metadata(app_dir.join("hl2.bin")).unwrap();
+    assert_eq!((hl1.ino(), hl1.nlink()), (hl2.ino(), 2));
+    assert_real_btrfs_extent_sharing(app_dir, &replaced);
+    replaced
+}
+
+fn assert_real_btrfs_extent_sharing(app_dir: &Path, replaced: &Path) {
+    let shared_big = btrfs_shared_bytes(&app_dir.join("big.bin"), &replaced.join("big.bin"));
+    assert!(
+        shared_big >= 200 * 1024 * 1024,
+        "expected >= 200 MiB shared extents on real btrfs, got {shared_big}"
+    );
+    let db_live = app_dir.join("config/Databases/library.db");
+    let db_old = replaced.join("config/Databases/library.db");
+    assert_real_nocow(&db_live, true);
+    assert_eq!(
+        btrfs_shared_bytes(&db_live, &db_old),
+        0,
+        "+C database must never share extents with live/replaced copy"
+    );
+}
+
+fn setup_real_btrfs_reflink_stack(fx: &Fixture, data: &Path) -> String {
+    fs::create_dir_all(data).unwrap();
+    fx.holo("config.toml")
+        .args(["config", "set", "data_dir", data.to_str().unwrap()])
+        .assert()
+        .success();
+    let image = fx.image("reflink-app", "v1");
+    fx.publish("reflink-app", "v1");
+    let stack_dir = fx.stack_dir("stacks", "reflink");
+    Fixture::service(
+        &stack_dir,
+        "app",
+        &image,
+        "    labels:\n      holo.btrfs.nocow: /config/Databases\n    volumes:\n      - ${HOLO_DATA_DIR}/app/config:/config\n",
+    );
+    fs::write(stack_dir.join("app/backup.toml"), "exclude = [\"cache/\"]\n").unwrap();
+    fx.add("config.toml", &stack_dir);
+    let stack = format!("{}-reflink", fx.prefix);
+    fx.up(&stack);
+    stack
+}
+
+fn verify_real_btrfs_low_space_refusal(
+    fx: &Fixture,
+    stack: &str,
+    data: &Path,
+    backups: &Path,
+    password: &str,
+    replaced: &Path,
+) {
+    let app_dir = data.join("app");
+    fs::remove_dir_all(replaced).unwrap();
+    let mutated_hash = write_incompressible_file(
+        &app_dir.join("big.bin"),
+        240 * 1024 * 1024,
+        0x7777_8888_9999_aaaa,
+    );
+    assert!(
+        btrfs_free_bytes(data) < 240 * 1024 * 1024,
+        "expected free space below 240 MiB before refusal check"
+    );
+    let cname = container(stack, "app");
+    let started_before = docker(&["inspect", "--format", "{{.State.StartedAt}}", &cname]);
+
+    let refused = static_holo(fx, "config.toml")
+        .env("HOLO_BACKUP_DIR", backups)
+        .env("RESTIC_PASSWORD", password)
+        .args(["restore", "latest", "app"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("app needs") && stderr.contains("reserve") && stderr.contains("free"),
+        "{stderr}"
+    );
+    assert_eq!(
+        docker(&["inspect", "--format", "{{.State.StartedAt}}", &cname]),
+        started_before,
+        "deferred space refusal must not stop or restart container"
+    );
+    assert!(!fs::read_dir(data).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".restore-")
+    }));
+    assert_eq!(sha256_file(&app_dir.join("big.bin")), mutated_hash);
+}
+
+/// Exercises real kernel `FICLONE` reflink-seeded restore inside
+/// `holo-helper:empty` on CI's 512 MiB loop-mounted btrfs image:
+/// restores a ~240 MiB incompressible app when free space is strictly smaller
+/// than the app, verifies physical extent sharing via `btrfs filesystem du`,
+/// verifies `+C` DB non-sharing, same-size/same-mtime repair, type transitions,
+/// hardlinks, exclusions, helper-free `--dry-run`, and real low-space refusal.
+#[test]
+#[ignore = "needs a real Docker daemon and HOLO_TEST_REAL_BTRFS_DIR; run `mise run test:docker`"]
+fn real_btrfs_reflink_restore_contract() {
+    let fx = Fixture::new();
+    let btrfs_root = std::env::var("HOLO_TEST_REAL_BTRFS_DIR").unwrap_or_default();
+    assert!(
+        !btrfs_root.is_empty(),
+        "HOLO_TEST_REAL_BTRFS_DIR must be set to a mounted btrfs directory"
+    );
+    assert!(
+        docker(&["ps", "-q", "--filter", "label=holo.helper=1"])
+            .trim()
+            .is_empty(),
+        "refusing to run while holo.helper=1 containers are running"
+    );
+
+    let btrfs_work = tempfile::Builder::new()
+        .prefix(&format!("{}-reflink-", fx.prefix))
+        .tempdir_in(&btrfs_root)
+        .unwrap();
+    let _cleanup = RootCleanupGuard {
+        prefix: fx.prefix.clone(),
+        dir: btrfs_work.path().to_path_buf(),
+    };
+    let data = btrfs_work.path().join("appdata");
+    let backups_tmp = TempDir::new().unwrap();
+    let backups = backups_tmp.path().join("backups");
+    let password = "btrfs-reflink-real-docker-pass";
+    let stack = setup_real_btrfs_reflink_stack(&fx, &data);
+
+    let app_dir = data.join("app");
+    let hashes = seed_real_btrfs_reflink_tree(&app_dir);
+    assert!(
+        btrfs_free_bytes(&data) < 240 * 1024 * 1024,
+        "expected free space strictly below 240 MiB app size on 512 MiB btrfs image"
+    );
+
+    let backup = static_holo(&fx, "config.toml")
+        .env("HOLO_BACKUP_DIR", &backups)
+        .env("RESTIC_PASSWORD", password)
+        .args(["backup", "create"])
+        .output()
+        .unwrap();
+    assert!(
+        backup.status.success(),
+        "backup failed:\n{}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+
+    let _sock = mutate_real_btrfs_reflink_tree(&app_dir, hashes.fixed_sec);
+
+    let dry = static_holo(&fx, "config.toml")
+        .env("HOLO_BACKUP_DIR", &backups)
+        .env("RESTIC_PASSWORD", password)
+        .args(["restore", "latest", "app", "--dry-run"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry.status.success() && dry_err.contains("space unconfirmed for app"),
+        "{dry_err}"
+    );
+
+    let restored = static_holo(&fx, "config.toml")
+        .env("HOLO_BACKUP_DIR", &backups)
+        .env("RESTIC_PASSWORD", password)
+        .args(["restore", "latest", "app"])
+        .output()
+        .unwrap();
+    let restore_err = String::from_utf8_lossy(&restored.stderr);
+    assert!(
+        restored.status.success()
+            && restore_err.contains("seeding unchanged files from live folder")
+            && restore_err.contains("space check passed:")
+            && restore_err.contains("reused "),
+        "{restore_err}"
+    );
+    assert!(running(&container(&stack, "app")));
+
+    let replaced = assert_real_btrfs_reflink_result(&data, &app_dir, &hashes);
+    verify_real_btrfs_low_space_refusal(&fx, &stack, &data, &backups, password, &replaced);
+}
