@@ -108,7 +108,7 @@ fn footer_keys(app: &App, width: u16) -> &'static str {
         )
     } else if app.show_backups {
         (
-            " ↑↓ move  tab pane  b stacks  / filter  c create  u upload  i details  v verify  d download  x rm  : commands  ? help  q quit",
+            " ↑↓ move  tab pane  b stacks  / filter  c create  u upload  p prune  i details  v verify  x rm  : commands  ? help  q quit",
             " ↑↓ move  tab pane  b stacks  : commands  ? help  q quit",
         )
     } else {
@@ -265,7 +265,8 @@ mod tests {
 
     fn backup_facts(runs: Vec<LocalRun>) -> BackupFacts {
         BackupFacts {
-            folder: Some("/srv/backups".into()),
+            local_enabled: true,
+            folder: Some("/srv/backups/repo".into()),
             local: Ok(runs),
             schedule: Ok(ScheduleStatus::Off),
         }
@@ -290,16 +291,17 @@ mod tests {
         }
     }
 
-    fn remote_run(name: &str, uploaded: bool) -> RemoteRun {
+    fn remote_run(name: &str, state: LocalRunState) -> RemoteRun {
         RemoteRun {
             name: name.into(),
-            uploaded,
+            state,
+            apps: 2,
             bytes: 2048,
         }
     }
 
     #[test]
-    fn backups_shows_pending_unset_failed_and_finished_remote_summaries() {
+    fn backups_shows_pending_unset_failed_disabled_and_finished_summaries() {
         type List = fn() -> anyhow::Result<Option<RemoteList>>;
         let cases: [(List, &str); 3] = [
             (|| Ok(None), "Remote  not set"),
@@ -310,11 +312,11 @@ mod tests {
             (
                 || {
                     Ok(Some(RemoteList {
-                        location: "example:backups/host".into(),
-                        runs: vec![remote_run(OLDEST_RUN, true)],
+                        location: "example:backups/host/repo".into(),
+                        runs: vec![remote_run(OLDEST_RUN, LocalRunState::Complete)],
                     }))
                 },
-                "Remote  1 run · 2.0 KiB · listed just now · example:backups/host",
+                "Remote  1 run · 2.0 KiB · listed just now · example:backups/host/repo",
             ),
         ];
         for (list, expected) in cases {
@@ -332,7 +334,7 @@ mod tests {
             app.backups.wait_for_remote();
             let screen = screen_text(&render(&mut app, 100, 24, Theme::plain()));
             for text in [
-                "Local  1 run · 1.5 KiB · /srv/backups",
+                "Local  1 run · 1.5 KiB · /srv/backups/repo",
                 expected,
                 "Schedule  off",
                 NEWEST_RUN,
@@ -341,6 +343,34 @@ mod tests {
                 assert!(screen.contains(text), "{text}\n{screen}");
             }
         }
+
+        // Direct-to-remote (`backup_keep_local = 0`) displays disabled local repo.
+        let mut direct = App {
+            backups: Backups::new(|| {
+                Ok(Some(RemoteList {
+                    location: "example:backups/host/repo".into(),
+                    runs: vec![remote_run(OLDEST_RUN, LocalRunState::Complete)],
+                }))
+            }),
+            ..example()
+        };
+        direct.backups.refresh(
+            BackupFacts {
+                local_enabled: false,
+                folder: Some("/srv/backups/repo".into()),
+                local: Ok(Vec::new()),
+                schedule: Ok(ScheduleStatus::Off),
+            },
+            None,
+        );
+        toggle_backups(&mut direct);
+        direct.backups.wait_for_remote();
+        let screen = screen_text(&render(&mut direct, 100, 24, Theme::plain()));
+        assert!(
+            screen.contains("Local  disabled (backup_keep_local = 0)"),
+            "{screen}"
+        );
+        assert!(screen.contains(OLDEST_RUN), "{screen}");
     }
 
     #[test]
@@ -348,11 +378,11 @@ mod tests {
         let mut app = App {
             backups: Backups::new(|| {
                 Ok(Some(RemoteList {
-                    location: "example:backups/host".into(),
+                    location: "example:backups/host/repo".into(),
                     runs: vec![
-                        remote_run(NEWEST_RUN, false),
-                        remote_run(SHARED_RUN, true),
-                        remote_run(OLDEST_RUN, true),
+                        remote_run(NEWEST_RUN, LocalRunState::Incomplete),
+                        remote_run(SHARED_RUN, LocalRunState::Failed(1)),
+                        remote_run(OLDEST_RUN, LocalRunState::Complete),
                     ],
                 }))
             }),
@@ -390,7 +420,7 @@ mod tests {
                 vec!["RUN", "STATE", "APPS", "SIZE", "WHERE"],
                 vec![NEWEST_RUN, "complete", "2", "1.5", "KiB", "local"],
                 vec![SHARED_RUN, "failed:", "1", "2", "1.5", "KiB", "both"],
-                vec![OLDEST_RUN, "uploaded", "–", "2.0", "KiB", "remote"],
+                vec![OLDEST_RUN, "complete", "2", "2.0", "KiB", "remote"],
             ],
             "{narrow}"
         );
@@ -747,7 +777,7 @@ mod tests {
             "holo update --check",
             "b Switch view",
             "/ Filter",
-            "Backups: c Create u Upload i Show v Verify d Get x Rm",
+            "Backups: c Create u Upload p Prune i Show v Verify x Rm",
             "Enter No change",
             "Wheel   Scroll under pointer",
             "Click   Focus or select",
@@ -1370,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn footers_fit_at_minimum_width_and_label_backups_download_clearly() {
+    fn footers_fit_at_minimum_width_and_label_backups_prune_clearly() {
         let mut app = example();
         for (show_backups, focus, filtered) in [
             (false, Pane::Stacks, false),
@@ -1394,11 +1424,11 @@ mod tests {
         app.filter = None;
         let wide = screen_text(&render(&mut app, 130, 24, Theme::plain()));
         let last = wide.lines().last().unwrap_or_default();
+        assert!(last.contains("p prune"), "{last}");
         assert!(last.contains("i details"), "{last}");
-        assert!(last.contains("d download"), "{last}");
         assert!(last.contains("x rm"), "{last}");
         assert!(last.contains("q quit"), "{last}");
-        assert!(!last.contains("d down "), "{last}");
+        assert!(!last.contains("d download"), "{last}");
     }
 
     #[test]
@@ -1411,6 +1441,7 @@ mod tests {
         app.show_backups = true;
         app.focus = Pane::Backups;
         app.backups.facts = Some(BackupFacts {
+            local_enabled: true,
             folder: None,
             local: Err("local failed\nline two".into()),
             schedule: Err("systemd failed\r\nsecond\x1b[31m line".into()),

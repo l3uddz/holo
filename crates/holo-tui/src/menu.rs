@@ -3,7 +3,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
 
 use crate::action::Action;
-use crate::backups::RunRow;
+use crate::backups::{RunPlace, RunRow};
 
 pub(crate) struct Menu {
     pub(crate) title: String,
@@ -31,26 +31,30 @@ pub(crate) enum RunAction {
     Verify,
     RestoreDryRun,
     Restore,
-    Download,
     Remove,
 }
 
 impl RunAction {
     pub(crate) fn action(self, row: &RunRow) -> Result<Action, &'static str> {
-        match self {
-            Self::Download => row.download?,
-            Self::Remove => row.remove_local?,
-            Self::Show | Self::Verify | Self::RestoreDryRun | Self::Restore => row.read_local?,
+        if !matches!(self, Self::Remove) {
+            row.read?;
         }
-        let (path, options) = match self {
-            Self::Show => ("backup show", vec![]),
+        let remote = row.place == RunPlace::Remote;
+        let mut options = Vec::new();
+        if remote {
+            options.push("--remote".into());
+        }
+        let (path, positionals) = match self {
+            Self::Show => ("backup show", vec![row.name.clone()]),
             Self::Verify => ("backup verify", vec![]),
-            Self::RestoreDryRun => ("restore", vec!["--dry-run".into()]),
-            Self::Restore => ("restore", vec![]),
-            Self::Download => ("backup download", vec![]),
-            Self::Remove => ("backup rm", vec![]),
+            Self::RestoreDryRun => {
+                options.push("--dry-run".into());
+                ("restore", vec![row.name.clone()])
+            }
+            Self::Restore => ("restore", vec![row.name.clone()]),
+            Self::Remove => ("backup rm", vec![row.name.clone()]),
         };
-        Ok(Action::builtin(path, options, vec![row.name.clone()]))
+        Ok(Action::builtin(path, options, positionals))
     }
 }
 
@@ -104,13 +108,17 @@ impl Menu {
     }
 
     pub(crate) fn for_run(row: &RunRow, anchor: Position) -> Self {
+        let remove_label = if row.place == RunPlace::Remote {
+            "Remove remote"
+        } else {
+            "Remove local"
+        };
         let items = [
             ("Details", Some("i"), RunAction::Show),
             ("Verify", Some("v"), RunAction::Verify),
             ("Restore dry run", None, RunAction::RestoreDryRun),
             ("Restore", None, RunAction::Restore),
-            ("Download", Some("d"), RunAction::Download),
-            ("Remove local", Some("x"), RunAction::Remove),
+            (remove_label, Some("x"), RunAction::Remove),
         ]
         .into_iter()
         .filter_map(|(name, key, command)| {

@@ -403,11 +403,72 @@ fn find_arg<'a>(command: &'a Command, path: &str, id: &str) -> Option<&'a Arg> {
 pub(crate) mod tests {
     use super::*;
 
+    fn backup_fixture() -> Command {
+        let flag = |name, long| Arg::new(name).long(long).action(ArgAction::SetTrue);
+        let at = || Arg::new("at").long("at").default_value("03:00");
+        Command::new("backup")
+            .subcommand(
+                Command::new("create")
+                    .arg(Arg::new("addresses").action(ArgAction::Append))
+                    .arg(flag("dry_run", "dry-run")),
+            )
+            .subcommand(
+                Command::new("ls")
+                    .arg(flag("remote", "remote"))
+                    .arg(Arg::new("host").long("host").requires("remote")),
+            )
+            .subcommand(Command::new("upload"))
+            .subcommand(
+                Command::new("prune")
+                    .arg(flag("remote", "remote"))
+                    .arg(
+                        Arg::new("max_unused")
+                            .long("max-unused")
+                            .default_value("5%"),
+                    )
+                    .arg(flag("dry_run", "dry-run")),
+            )
+            .subcommand(
+                Command::new("verify")
+                    .arg(flag("remote", "remote"))
+                    .arg(Arg::new("host").long("host"))
+                    .arg(flag("read_data", "read-data"))
+                    .arg(Arg::new("read_data_subset").long("read-data-subset")),
+            )
+            .subcommand(
+                Command::new("show")
+                    .arg(Arg::new("run").default_value("latest"))
+                    .arg(flag("remote", "remote"))
+                    .arg(Arg::new("host").long("host"))
+                    .arg(flag("json", "json")),
+            )
+            .subcommand(
+                Command::new("rm")
+                    .arg(Arg::new("run").required(true))
+                    .arg(flag("remote", "remote")),
+            )
+            .subcommand(
+                Command::new("schedule")
+                    .subcommand(Command::new("daily").arg(at()))
+                    .subcommand(
+                        Command::new("weekly")
+                            .arg(
+                                Arg::new("day")
+                                    .long("day")
+                                    .value_parser(["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
+                                    .default_value("sun"),
+                            )
+                            .arg(at()),
+                    )
+                    .subcommand(Command::new("off"))
+                    .subcommand(Command::new("show")),
+            )
+    }
+
     pub(crate) fn fixture() -> Catalog {
         let stacks = |name| Command::new(name).arg(Arg::new("stacks").action(ArgAction::Append));
         let service = |name| Command::new(name).arg(Arg::new("service").required(true));
         let flag = |name, long| Arg::new(name).long(long).action(ArgAction::SetTrue);
-        let at = || Arg::new("at").long("at").default_value("03:00");
         let mut cli = Command::new("holo")
             .version("1.2.3")
             .arg(
@@ -456,43 +517,7 @@ pub(crate) mod tests {
                 ),
             )
             .subcommand(Command::new("update").arg(flag("check", "check")))
-            .subcommand(
-                Command::new("backup")
-                    .subcommand(
-                        Command::new("create")
-                            .arg(Arg::new("addresses").action(ArgAction::Append))
-                            .arg(flag("dry_run", "dry-run")),
-                    )
-                    .subcommand(
-                        Command::new("ls")
-                            .arg(flag("remote", "remote"))
-                            .arg(Arg::new("host").long("host").requires("remote")),
-                    )
-                    .subcommand(Command::new("upload"))
-                    .subcommand(
-                        Command::new("download")
-                            .arg(Arg::new("run").required(true))
-                            .arg(Arg::new("host").long("host")),
-                    )
-                    .subcommand(
-                        Command::new("schedule")
-                            .subcommand(Command::new("daily").arg(at()))
-                            .subcommand(
-                                Command::new("weekly")
-                                    .arg(
-                                        Arg::new("day")
-                                            .long("day")
-                                            .value_parser([
-                                                "mon", "tue", "wed", "thu", "fri", "sat", "sun",
-                                            ])
-                                            .default_value("sun"),
-                                    )
-                                    .arg(at()),
-                            )
-                            .subcommand(Command::new("off"))
-                            .subcommand(Command::new("show")),
-                    ),
-            )
+            .subcommand(backup_fixture())
             .subcommand(
                 Command::new("restore")
                     .alias("recover")
@@ -590,7 +615,13 @@ pub(crate) mod tests {
         for (path, fields) in [
             ("backup ls", &["--remote", "--host"][..]),
             ("backup upload", &[]),
-            ("backup download", &["run", "--host"]),
+            ("backup prune", &["--remote", "--max-unused", "--dry-run"]),
+            (
+                "backup verify",
+                &["--remote", "--host", "--read-data", "--read-data-subset"],
+            ),
+            ("backup show", &["run", "--remote", "--host", "--json"]),
+            ("backup rm", &["run", "--remote"]),
             ("backup schedule daily", &["--at"]),
             ("backup schedule weekly", &["--day", "--at"]),
             ("backup schedule off", &[]),

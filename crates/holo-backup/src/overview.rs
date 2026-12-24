@@ -15,8 +15,8 @@ use crate::repo::{self, GroupedRun, RunState};
 use crate::restic::Restic;
 use crate::schedule;
 
-/// The state of a run in the local Restic repository.
-#[derive(Debug)]
+/// The state of a run in a Restic repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalRunState {
     /// The run finished and every app snapshot succeeded.
     Complete,
@@ -25,7 +25,7 @@ pub enum LocalRunState {
     /// The run has app snapshots without a promoted `kind:config` snapshot.
     Incomplete,
     /// The run's summary tags could not be parsed.
-    Unreadable(anyhow::Error),
+    Unreadable(String),
 }
 
 impl fmt::Display for LocalRunState {
@@ -40,7 +40,7 @@ impl fmt::Display for LocalRunState {
 }
 
 /// A run in the local Restic repository (`<backup_dir>/repo`).
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRun {
     /// Run timestamp (`YYYYMMDDTHHMMSSZ`).
     pub name: String,
@@ -54,46 +54,27 @@ pub struct LocalRun {
     pub modes: String,
 }
 
-impl LocalRun {
-    /// Run timestamp name.
-    #[must_use]
-    pub fn base_name(&self) -> &str {
-        &self.name
-    }
-
-    /// Whether this entry is an unfinished copy of `name`.
-    #[must_use]
-    pub fn is_partial_of(&self, name: &str) -> bool {
-        self.name == name && matches!(self.state, LocalRunState::Incomplete)
-    }
-}
-
-/// Whether `local` holds an incomplete run for `name`.
-#[must_use]
-pub fn has_partial_copy(local: &[LocalRun], name: &str) -> bool {
-    local.iter().any(|run| run.is_partial_of(name))
-}
-
 /// A run in the host repository on the backup remote.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRun {
     /// Run timestamp (`YYYYMMDDTHHMMSSZ`).
     pub name: String,
-    /// Whether the remote holds a published `kind:config` snapshot for the run.
-    pub uploaded: bool,
+    /// State of the run on the remote repository.
+    pub state: LocalRunState,
+    /// Number of apps recorded in the run.
+    pub apps: usize,
     /// Logical bytes recorded for the run.
     pub bytes: u64,
 }
 
 impl RemoteRun {
-    /// Display label for the state of the remote copy.
+    /// Whether the remote holds a published `kind:config` snapshot for the run.
     #[must_use]
-    pub const fn state(&self) -> &'static str {
-        if self.uploaded {
-            "uploaded"
-        } else {
-            "incomplete"
-        }
+    pub const fn is_published(&self) -> bool {
+        matches!(
+            self.state,
+            LocalRunState::Complete | LocalRunState::Failed(_)
+        )
     }
 }
 
@@ -128,6 +109,12 @@ pub enum ScheduleStatus {
 #[must_use]
 pub fn local_enabled(config: &Config) -> bool {
     repo::keep_local_count(config).unwrap_or(1) >= 1
+}
+
+/// Returns the local repository folder (`<backup_dir>/repo`) when configured.
+#[must_use]
+pub fn local_repo_dir(config: &Config) -> Option<std::path::PathBuf> {
+    repo::local_repo_path(config).ok()
 }
 
 /// Returns the modification time of `<backup_dir>/repo/snapshots` when
@@ -177,23 +164,24 @@ fn local_runs_with(config: &Config, cancel: Option<&CancelHandle>) -> Result<Vec
     Ok(groups_to_local(repo::group_snapshots(snaps), &host))
 }
 
+fn group_state(group: &GroupedRun) -> LocalRunState {
+    if group.has_unreadable_config() {
+        LocalRunState::Unreadable(format!("read run {}: invalid summary metadata", group.time))
+    } else {
+        match group.state() {
+            RunState::Complete => LocalRunState::Complete,
+            RunState::Failed(count) => LocalRunState::Failed(count),
+            RunState::Incomplete => LocalRunState::Incomplete,
+        }
+    }
+}
+
 fn groups_to_local(groups: Vec<GroupedRun>, host: &str) -> Vec<LocalRun> {
     groups
         .into_iter()
         .filter(|g| g.host == host)
         .map(|g| {
-            let state = if g.has_unreadable_config() {
-                LocalRunState::Unreadable(anyhow::anyhow!(
-                    "read run {}: invalid summary metadata",
-                    g.time
-                ))
-            } else {
-                match g.state() {
-                    RunState::Complete => LocalRunState::Complete,
-                    RunState::Failed(count) => LocalRunState::Failed(count),
-                    RunState::Incomplete => LocalRunState::Incomplete,
-                }
-            };
+            let state = group_state(&g);
             let apps = g.app_count();
             let bytes = g.logical_bytes();
             let modes = g.modes().join(",");
@@ -245,10 +233,16 @@ fn remote_runs_with(config: &Config, cancel: Option<&CancelHandle>) -> Result<Op
     let runs = repo::group_snapshots(snaps)
         .into_iter()
         .filter(|g| g.host == host)
-        .map(|g| RemoteRun {
-            uploaded: g.is_published(),
-            bytes: g.logical_bytes(),
-            name: g.time,
+        .map(|g| {
+            let state = group_state(&g);
+            let apps = g.app_count();
+            let bytes = g.logical_bytes();
+            RemoteRun {
+                name: g.time,
+                state,
+                apps,
+                bytes,
+            }
         })
         .collect();
     let location = remote_target.rclone_path().unwrap_or_default().to_owned();

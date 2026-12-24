@@ -51,7 +51,7 @@ const TERMINAL_COMMANDS: &[&str] = &[
     "docker override",
     "backup create",
     "backup upload",
-    "backup download",
+    "backup prune",
     "backup schedule daily",
     "backup schedule weekly",
     "backup schedule off",
@@ -78,7 +78,12 @@ const DRY_RUN: &str = "--dry-run";
 /// A template can ask questions, so `docker new` needs the terminal then.
 const NEW: &str = "docker new";
 const TEMPLATE: &str = "--template";
-const DRY_RUN_COMMANDS: &[&str] = &["backup create", "restore", "system btrfs nocow"];
+const DRY_RUN_COMMANDS: &[&str] = &[
+    "backup create",
+    "backup prune",
+    "restore",
+    "system btrfs nocow",
+];
 
 pub(crate) fn routed_paths() -> impl Iterator<Item = &'static str> {
     PANE_COMMANDS
@@ -235,10 +240,12 @@ mod tests {
             ("backup create", &[], Terminal, true),
             ("backup create", &["--dry-run"], Terminal, false),
             ("backup upload", &[], Terminal, true),
-            ("backup download", &[], Terminal, false),
+            ("backup prune", &[], Terminal, true),
+            ("backup prune", &["--dry-run"], Terminal, false),
             ("backup ls", &["--remote"], Pane, false),
             ("backup ls", &["--all"], Pane, false),
             ("backup show", &[], Pane, false),
+            ("backup verify", &[], Pane, false),
             ("backup rm", &[], Pane, true),
             ("backup schedule daily", &["--at=02:30"], Terminal, false),
             ("backup schedule weekly", &["--day=sat"], Terminal, false),

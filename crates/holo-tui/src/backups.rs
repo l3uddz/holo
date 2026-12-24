@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use holo_backup::overview::{
-    LocalRun, LocalRunState, RemoteList, RemoteRun, has_partial_copy, remote_runs_cancellable,
+    LocalRun, LocalRunState, RemoteList, RemoteRun, remote_runs_cancellable,
 };
 use holo_config::Config;
 use holo_sys::process::CancelHandle;
@@ -216,6 +216,7 @@ impl Backups {
         let local = self
             .facts
             .as_ref()
+            .filter(|facts| facts.local_enabled)
             .and_then(|facts| facts.local.as_deref().ok());
         let remote = self
             .last_remote
@@ -233,9 +234,7 @@ pub(crate) struct RunRow {
     pub(crate) apps: Option<usize>,
     pub(crate) bytes: u64,
     pub(crate) place: RunPlace,
-    pub(crate) read_local: Result<(), &'static str>,
-    pub(crate) remove_local: Result<(), &'static str>,
-    pub(crate) download: Result<(), &'static str>,
+    pub(crate) read: Result<(), &'static str>,
 }
 
 impl RunRow {
@@ -245,6 +244,14 @@ impl RunRow {
             || self.place.label().contains(needle)
     }
 
+    fn read_state(state: &LocalRunState) -> Result<(), &'static str> {
+        match state {
+            LocalRunState::Complete | LocalRunState::Failed(_) => Ok(()),
+            LocalRunState::Incomplete => Err("This run is incomplete."),
+            LocalRunState::Unreadable(_) => Err("This run cannot be read."),
+        }
+    }
+
     fn local(run: &LocalRun) -> Self {
         Self {
             name: run.name.clone(),
@@ -252,44 +259,23 @@ impl RunRow {
             apps: Some(run.apps),
             bytes: run.bytes,
             place: RunPlace::Local,
-            read_local: match run.state {
-                LocalRunState::Complete | LocalRunState::Failed(_) => Ok(()),
-                LocalRunState::Incomplete => Err("This run is incomplete."),
-                LocalRunState::Unreadable(_) => Err("This run cannot be read."),
-            },
-            remove_local: Ok(()),
-            download: Err("This run is already in backup_dir."),
+            read: Self::read_state(&run.state),
         }
     }
 
-    fn remote(run: &RemoteRun, local_listed: bool) -> Self {
-        let (read_local, remove_local, download) = if local_listed {
-            let not_local = Err("This run is not in backup_dir.");
-            (
-                not_local,
-                not_local,
-                run.uploaded
-                    .then_some(())
-                    .ok_or("This run is not uploaded."),
-            )
-        } else {
-            let unavailable = Err("Cannot check backup_dir. Press r to refresh.");
-            (unavailable, unavailable, unavailable)
-        };
+    fn remote(run: &RemoteRun) -> Self {
         Self {
             name: run.name.clone(),
-            state: run.state().into(),
-            apps: None,
+            state: run.state.to_string(),
+            apps: Some(run.apps),
             bytes: run.bytes,
             place: RunPlace::Remote,
-            read_local,
-            remove_local,
-            download,
+            read: Self::read_state(&run.state),
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunPlace {
     Local,
     Remote,
@@ -315,17 +301,11 @@ fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
     for run in remote {
         rows.entry(&run.name)
             .and_modify(|row| {
-                if run.uploaded {
+                if run.is_published() {
                     row.place = RunPlace::Both;
                 }
             })
-            .or_insert_with(|| {
-                let mut row = RunRow::remote(run, local.is_some());
-                if row.download.is_ok() && has_partial_copy(local_runs, &run.name) {
-                    row.download = Err("An unfinished copy is in backup_dir. Remove it first.");
-                }
-                row
-            });
+            .or_insert_with(|| RunRow::remote(run));
     }
     rows.into_values().rev().collect()
 }
@@ -366,31 +346,71 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_copy_blocks_the_download_of_its_run() {
-        let local = [LocalRun {
-            name: "20261201T030000Z.partial".into(),
-            state: LocalRunState::Incomplete,
-            apps: 0,
-            bytes: 10,
-            modes: String::new(),
-        }];
-        let remote = ["20261201T030000Z", "20261202T030000Z"].map(|name| RemoteRun {
-            name: name.into(),
-            uploaded: true,
-            bytes: 10,
-        });
+    fn merges_local_and_remote_runs_preserving_states_and_app_counts() {
+        let local = [
+            LocalRun {
+                name: "20261202T030000Z".into(),
+                state: LocalRunState::Complete,
+                apps: 2,
+                bytes: 2048,
+                modes: "snapshot".into(),
+            },
+            LocalRun {
+                name: "20261201T030000Z".into(),
+                state: LocalRunState::Failed(1),
+                apps: 3,
+                bytes: 4096,
+                modes: "snapshot".into(),
+            },
+        ];
+        let remote = [
+            RemoteRun {
+                name: "20261201T030000Z".into(),
+                state: LocalRunState::Failed(1),
+                apps: 3,
+                bytes: 4096,
+            },
+            RemoteRun {
+                name: "20261130T030000Z".into(),
+                state: LocalRunState::Complete,
+                apps: 2,
+                bytes: 1024,
+            },
+            RemoteRun {
+                name: "20261129T030000Z".into(),
+                state: LocalRunState::Incomplete,
+                apps: 1,
+                bytes: 512,
+            },
+        ];
         let rows = merge(Some(&local), &remote);
-        let download = |name: &str| {
-            rows.iter()
-                .find(|row| row.name == name)
-                .map(|row| row.download)
-                .unwrap()
-        };
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.state.as_str(),
+                    r.apps,
+                    r.place.label(),
+                    r.read,
+                )
+            })
+            .collect();
         assert_eq!(
-            download("20261201T030000Z"),
-            Err("An unfinished copy is in backup_dir. Remove it first.")
+            summary,
+            vec![
+                ("20261202T030000Z", "complete", Some(2), "local", Ok(())),
+                ("20261201T030000Z", "failed: 1", Some(3), "both", Ok(())),
+                ("20261130T030000Z", "complete", Some(2), "remote", Ok(())),
+                (
+                    "20261129T030000Z",
+                    "incomplete",
+                    Some(1),
+                    "remote",
+                    Err("This run is incomplete."),
+                ),
+            ]
         );
-        assert_eq!(download("20261202T030000Z"), Ok(()));
     }
 
     #[test]

@@ -186,7 +186,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme, version: &str) {
             "Space   holo docker enable/disable <stack>/<service>",
             "c holo docker config <stack>   v holo update --check",
             "u/d     holo docker up/down <stack> (confirm)",
-            "Backups: c Create u Upload i Show v Verify d Get x Rm",
+            "Backups: c Create u Upload p Prune i Show v Verify x Rm",
             "y Confirm    n/Esc Cancel    Enter No change",
             "Esc/Ctrl-C   Close a dialog    q   Quit when idle",
             "On the main screen, Ctrl-C interrupts or quits when idle",

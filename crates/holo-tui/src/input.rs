@@ -433,7 +433,7 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
             app.clear_filter();
         }
         KeyCode::Enter if key.kind == KeyEventKind::Press => return open_selected_menu(app),
-        KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'v' | 'i' | 'x'))
+        KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'p' | 'v' | 'i' | 'x'))
             if key.kind == KeyEventKind::Press =>
         {
             return request_shortcut(app, code);
@@ -664,22 +664,25 @@ mod tests {
     const LOCAL: &str = "20261203T030000Z";
     const BOTH: &str = "20261202T030000Z";
     const REMOTE: &str = "20261201T030000Z";
-    const PARTIAL: &str = "20261130T030000Z.partial";
+    const INCOMPLETE_LOCAL: &str = "20261130T030000Z";
     const UNREADABLE: &str = "20261129T030000Z";
-    const NOT_UPLOADED: &str = "20261128T030000Z";
+    const INCOMPLETE_REMOTE: &str = "20261128T030000Z";
 
     fn backup_example() -> App {
         let backups = Backups::new(|| {
-            let runs =
-                [(BOTH, true), (REMOTE, true), (NOT_UPLOADED, false)].map(|(name, uploaded)| {
-                    RemoteRun {
-                        name: name.into(),
-                        uploaded,
-                        bytes: 1024,
-                    }
-                });
+            let runs = [
+                (BOTH, LocalRunState::Failed(1)),
+                (REMOTE, LocalRunState::Complete),
+                (INCOMPLETE_REMOTE, LocalRunState::Incomplete),
+            ]
+            .map(|(name, state)| RemoteRun {
+                name: name.into(),
+                state,
+                apps: 2,
+                bytes: 1024,
+            });
             Ok(Some(RemoteList {
-                location: "example:backups/host".into(),
+                location: "example:backups/host/repo".into(),
                 runs: runs.into(),
             }))
         });
@@ -692,10 +695,10 @@ mod tests {
         let runs = [
             (LOCAL, LocalRunState::Complete),
             (BOTH, LocalRunState::Failed(1)),
-            (PARTIAL, LocalRunState::Incomplete),
+            (INCOMPLETE_LOCAL, LocalRunState::Incomplete),
             (
                 UNREADABLE,
-                LocalRunState::Unreadable(anyhow::anyhow!("invalid run manifest")),
+                LocalRunState::Unreadable("invalid run metadata".into()),
             ),
         ]
         .map(|(name, state)| LocalRun {
@@ -707,7 +710,8 @@ mod tests {
         });
         app.backups.refresh(
             BackupFacts {
-                folder: Some("/srv/backups".into()),
+                local_enabled: true,
+                folder: Some("/srv/backups/repo".into()),
                 local: Ok(runs.into()),
                 schedule: Ok(ScheduleStatus::Off),
             },
@@ -744,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn create_and_upload_ask_first_from_either_pane() {
+    fn create_upload_and_prune_ask_first_and_prune_passes_remote_when_local_disabled() {
         let mut app = backup_example();
         for (name, focus) in [
             (LOCAL, Pane::Backups),
@@ -753,7 +757,7 @@ mod tests {
         ] {
             select_run(&mut app, name);
             app.focus = focus;
-            for (code, command) in [('c', "create"), ('u', "upload")] {
+            for (code, command) in [('c', "create"), ('u', "upload"), ('p', "prune")] {
                 send(&mut app, KeyCode::Char(code));
                 assert_eq!(
                     app.pending(),
@@ -777,12 +781,27 @@ mod tests {
                 );
             }
         }
+        // When `backup_keep_local == 0`, `p` passes `--remote`.
+        app.backups.facts.as_mut().unwrap().local_enabled = false;
+        send(&mut app, KeyCode::Char('p'));
+        assert_eq!(
+            app.pending(),
+            Some(&expected_action(
+                &["backup", "prune", "--remote"],
+                Destination::Terminal,
+                true
+            ))
+        );
     }
 
     #[test]
-    fn verify_and_download_run_only_when_the_selected_run_applies() {
+    fn verify_targets_active_repo_for_local_and_remote_runs() {
         let mut app = backup_example();
-        for name in [LOCAL, BOTH] {
+        for (name, expected_args) in [
+            (LOCAL, &["backup", "verify"][..]),
+            (BOTH, &["backup", "verify"][..]),
+            (REMOTE, &["backup", "verify", "--remote"][..]),
+        ] {
             select_run(&mut app, name);
             let verify = key(
                 &mut app,
@@ -790,38 +809,25 @@ mod tests {
             );
             assert_eq!(
                 verify,
-                Effect::Run(expected_action(
-                    &["backup", "verify", name],
-                    Destination::Pane,
-                    false
-                ))
+                Effect::Run(expected_action(expected_args, Destination::Pane, false))
             );
         }
+        // `d` no longer runs `backup download` in the Backups view.
         select_run(&mut app, REMOTE);
-        let download = key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-        );
-        assert_eq!(
-            download,
-            Effect::Handoff(expected_action(
-                &["backup", "download", REMOTE],
-                Destination::Terminal,
-                false
-            ))
-        );
+        send(&mut app, KeyCode::Char('d'));
+        assert!(app.pending().is_none());
     }
 
     #[test]
     fn unavailable_run_keys_explain_why_and_run_nothing() {
         let mut app = backup_example();
         for (name, code, hint) in [
-            (LOCAL, 'd', "This run is already in backup_dir."),
-            (BOTH, 'd', "This run is already in backup_dir."),
-            (REMOTE, 'v', "This run is not in backup_dir."),
-            (PARTIAL, 'v', "This run is incomplete."),
+            (INCOMPLETE_LOCAL, 'i', "This run is incomplete."),
+            (INCOMPLETE_LOCAL, 'v', "This run is incomplete."),
+            (INCOMPLETE_REMOTE, 'i', "This run is incomplete."),
+            (INCOMPLETE_REMOTE, 'v', "This run is incomplete."),
+            (UNREADABLE, 'i', "This run cannot be read."),
             (UNREADABLE, 'v', "This run cannot be read."),
-            (NOT_UPLOADED, 'd', "This run is not uploaded."),
         ] {
             select_run(&mut app, name);
             send(&mut app, KeyCode::Char(code));
@@ -841,7 +847,7 @@ mod tests {
                 name,
                 vec![
                     ("Details", Some("i"), &format!("holo backup show {name}")),
-                    ("Verify", Some("v"), &format!("holo backup verify {name}")),
+                    ("Verify", Some("v"), "holo backup verify"),
                     (
                         "Restore dry run",
                         None,
@@ -852,15 +858,15 @@ mod tests {
                 ],
             );
         }
-        select_run(&mut app, PARTIAL);
+        select_run(&mut app, INCOMPLETE_LOCAL);
         send(&mut app, KeyCode::Enter);
         assert_open_menu(
             &mut app,
-            PARTIAL,
+            INCOMPLETE_LOCAL,
             vec![(
                 "Remove local",
                 Some("x"),
-                &format!("holo backup rm {PARTIAL}"),
+                &format!("holo backup rm {INCOMPLETE_LOCAL}"),
             )],
         );
         select_run(&mut app, REMOTE);
@@ -868,10 +874,35 @@ mod tests {
         assert_open_menu(
             &mut app,
             REMOTE,
+            vec![
+                (
+                    "Details",
+                    Some("i"),
+                    &format!("holo backup show --remote {REMOTE}"),
+                ),
+                ("Verify", Some("v"), "holo backup verify --remote"),
+                (
+                    "Restore dry run",
+                    None,
+                    &format!("holo restore --remote --dry-run {REMOTE}"),
+                ),
+                ("Restore", None, &format!("holo restore --remote {REMOTE}")),
+                (
+                    "Remove remote",
+                    Some("x"),
+                    &format!("holo backup rm --remote {REMOTE}"),
+                ),
+            ],
+        );
+        select_run(&mut app, INCOMPLETE_REMOTE);
+        send(&mut app, KeyCode::Enter);
+        assert_open_menu(
+            &mut app,
+            INCOMPLETE_REMOTE,
             vec![(
-                "Download",
-                Some("d"),
-                &format!("holo backup download {REMOTE}"),
+                "Remove remote",
+                Some("x"),
+                &format!("holo backup rm --remote {INCOMPLETE_REMOTE}"),
             )],
         );
     }
@@ -1131,55 +1162,45 @@ mod tests {
     }
 
     #[test]
-    fn show_and_remove_backup_run_actions_follow_local_eligibility() {
+    fn show_and_remove_backup_run_actions_support_local_and_remote_runs() {
         let mut app = backup_example();
-        for name in [LOCAL, BOTH] {
+        for (name, expected_args) in [
+            (LOCAL, vec!["backup", "show", LOCAL]),
+            (BOTH, vec!["backup", "show", BOTH]),
+            (REMOTE, vec!["backup", "show", "--remote", REMOTE]),
+        ] {
             select_run(&mut app, name);
             assert_eq!(
                 key(
                     &mut app,
                     KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)
                 ),
-                Effect::Run(expected_action(
-                    &["backup", "show", name],
-                    Destination::Pane,
-                    false
-                ))
+                Effect::Run(expected_action(&expected_args, Destination::Pane, false))
             );
         }
-        for name in [LOCAL, PARTIAL, UNREADABLE] {
+        for (name, expected_args) in [
+            (LOCAL, vec!["backup", "rm", LOCAL]),
+            (INCOMPLETE_LOCAL, vec!["backup", "rm", INCOMPLETE_LOCAL]),
+            (UNREADABLE, vec!["backup", "rm", UNREADABLE]),
+            (REMOTE, vec!["backup", "rm", "--remote", REMOTE]),
+            (
+                INCOMPLETE_REMOTE,
+                vec!["backup", "rm", "--remote", INCOMPLETE_REMOTE],
+            ),
+        ] {
             select_run(&mut app, name);
             send(&mut app, KeyCode::Char('x'));
             assert_eq!(
                 app.pending(),
-                Some(&expected_action(
-                    &["backup", "rm", name],
-                    Destination::Pane,
-                    true
-                ))
+                Some(&expected_action(&expected_args, Destination::Pane, true))
             );
             assert_eq!(
                 key(
                     &mut app,
                     KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
                 ),
-                Effect::Run(expected_action(
-                    &["backup", "rm", name],
-                    Destination::Pane,
-                    true
-                ))
+                Effect::Run(expected_action(&expected_args, Destination::Pane, true))
             );
-        }
-        for (name, code, hint) in [
-            (REMOTE, 'i', "This run is not in backup_dir."),
-            (REMOTE, 'x', "This run is not in backup_dir."),
-            (PARTIAL, 'i', "This run is incomplete."),
-            (UNREADABLE, 'i', "This run cannot be read."),
-        ] {
-            select_run(&mut app, name);
-            send(&mut app, KeyCode::Char(code));
-            assert_eq!(app.hint.as_deref(), Some(hint), "{name} {code}");
-            assert!(app.pending().is_none());
         }
     }
 
@@ -1307,17 +1328,18 @@ mod tests {
             .into_iter()
             .map(|row| row.name.as_str())
             .collect();
-        assert_eq!(names, vec![REMOTE, NOT_UPLOADED]);
+        assert_eq!(names, vec![REMOTE, INCOMPLETE_REMOTE]);
         send(&mut backups_app, KeyCode::Down);
         assert_eq!(
             backups_app.selected_backup().map(|r| r.name.as_str()),
-            Some(NOT_UPLOADED)
+            Some(INCOMPLETE_REMOTE)
         );
         // Refreshing while filtered retains the selected run inside the filtered list.
         backups_app.apply_refresh(Ok(Snapshot {
             stacks: view(&["media"]),
             backups: Some(BackupFacts {
-                folder: Some("/srv/backups".into()),
+                local_enabled: true,
+                folder: Some("/srv/backups/repo".into()),
                 local: Ok(vec![LocalRun {
                     name: "20261204T030000Z".into(),
                     state: LocalRunState::Complete,
@@ -1330,7 +1352,7 @@ mod tests {
         }));
         assert_eq!(
             backups_app.selected_backup().map(|r| r.name.as_str()),
-            Some(NOT_UPLOADED)
+            Some(INCOMPLETE_REMOTE)
         );
         assert_eq!(
             key(
