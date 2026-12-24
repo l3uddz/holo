@@ -255,6 +255,24 @@ pub(crate) fn select_active(
     remote_flag: bool,
     host_flag: bool,
 ) -> Result<(RepoTarget, Option<PathBuf>)> {
+    select_active_with(
+        config,
+        host,
+        remote_flag,
+        host_flag,
+        env::var_os(EXPECTED_TARGET_ENV).as_deref(),
+        Path::exists,
+    )
+}
+
+fn select_active_with(
+    config: &Config,
+    host: &str,
+    remote_flag: bool,
+    host_flag: bool,
+    expected_env: Option<&OsStr>,
+    leftover_exists: impl FnOnce(&Path) -> bool,
+) -> Result<(RepoTarget, Option<PathBuf>)> {
     let keep_local = keep_local_count(config)?;
     let use_remote = remote_flag || host_flag || keep_local == 0;
     let target = if use_remote {
@@ -262,12 +280,12 @@ pub(crate) fn select_active(
     } else {
         RepoTarget::Local(local_repo_path(config)?)
     };
-    verify_env_matches(&target, host)?;
+    verify_target_env(expected_env, &target, host)?;
     let leftover = if use_remote && !remote_flag && !host_flag && keep_local == 0 {
         config
             .backup_dir()
             .map(|dir| dir.join(LOCAL_REPO_SUBDIR))
-            .filter(|path| path.exists())
+            .filter(|path| leftover_exists(path))
     } else {
         None
     };
@@ -1005,5 +1023,71 @@ mod tests {
         assert!(verify_target_env(Some(OsStr::new("not-json")), &remote_a, "host-a").is_err());
         let unset = ExpectedBackupTarget::Remote(None).encode().unwrap();
         assert!(verify_target_env(Some(OsStr::new(&unset)), &remote_a, "host-a").is_err());
+    }
+
+    #[test]
+    fn select_active_validates_expected_target_before_probing_leftover_local_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup_dir = dir.path().join("backups");
+        let repo_dir = backup_dir.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "backup_dir = \"{}\"\nbackup_remote = \"r2:bucket\"\nbackup_keep_local = \"0\"\n",
+                backup_dir.display()
+            ),
+        )
+        .unwrap();
+        let config = Config::load_from(cfg_path, |_| None).unwrap();
+
+        // Mismatched local-bound target under backup_keep_local = 0 must fail
+        // before probing `<backup_dir>/repo` for leftover detection.
+        let local_expected = ExpectedBackupTarget::Local {
+            folder: Some(repo_dir.clone()),
+            host: Some("nuc".into()),
+        }
+        .encode()
+        .unwrap();
+        let mut probed = false;
+        let err = select_active_with(
+            &config,
+            "nuc",
+            false,
+            false,
+            Some(OsStr::new(&local_expected)),
+            |path| {
+                probed = true;
+                path.exists()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("backup repository changed"), "{err}");
+        assert!(
+            !probed,
+            "select_active must not probe leftover local repo before target validation"
+        );
+
+        // Matching remote-bound target still probes and reports the leftover repo.
+        let remote_expected = ExpectedBackupTarget::Remote(Some("r2:bucket/nuc/repo".into()))
+            .encode()
+            .unwrap();
+        let mut probed_match = false;
+        let (_, leftover) = select_active_with(
+            &config,
+            "nuc",
+            false,
+            false,
+            Some(OsStr::new(&remote_expected)),
+            |path| {
+                probed_match = true;
+                path.exists()
+            },
+        )
+        .unwrap();
+        assert!(probed_match);
+        assert_eq!(leftover, Some(repo_dir));
     }
 }
