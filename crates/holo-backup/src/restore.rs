@@ -18,7 +18,7 @@ use crate::bridge;
 use crate::config_snapshot::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
 use crate::helper::{Helper, ResticRestoreOutcome, ResticRestoreRequest};
-use crate::inspect::load_published_run;
+use crate::inspect::{PublishedRun, load_published_run};
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::remote;
 use crate::repo::{self, GroupedRun, RepoTarget};
@@ -84,6 +84,14 @@ struct AppRestore {
     paths: Paths,
     seed_eligible: bool,
     nodes: Option<Vec<RawLsNode>>,
+}
+
+struct LoadedRun {
+    target: RepoTarget,
+    groups: Vec<GroupedRun>,
+    group: GroupedRun,
+    manifest: Manifest,
+    rejected_runs: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -307,33 +315,33 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         Some(interrupt)
     };
     let restic = prepare_restic(args, config, interrupt.as_ref())?;
-    let (target, group, manifest) = load_restore_run(args, config, &restic, interrupt.as_ref())?;
-    let mut extra_secrets =
-        load_archived_secrets(&restic, config, &target, &group, interrupt.as_ref())?;
+    let loaded = load_restore_run(args, config, &restic, interrupt.as_ref())?;
+    let mut extra_secrets = load_archived_secrets(
+        &restic,
+        config,
+        &loaded.target,
+        &loaded.group,
+        interrupt.as_ref(),
+    )?;
     if !restic.password().is_empty() {
         extra_secrets.push(restic.password().to_owned());
     }
     let _archived_mask = holo_log::mask_secrets(extra_secrets);
     let remap = Remap {
         from: Owner {
-            uid: manifest.uid,
-            gid: manifest.gid,
+            uid: loaded.manifest.uid,
+            gid: loaded.manifest.gid,
         },
         to: Owner::current(config),
     };
     let res = if let Some(interrupt) = interrupt {
-        let result = restore(
-            args, config, &restic, &target, &group, &manifest, remap, &interrupt,
-        );
+        let result = restore(args, config, &restic, &loaded, remap, &interrupt);
         interrupt.finish("restore", result).map(|(status, hint)| {
             print_hint(config, hint);
             status
         })
     } else {
-        Plan::build(
-            args, config, &restic, &target, &group, &manifest, remap, None,
-        )
-        .and_then(|plan| {
+        Plan::build(args, config, &restic, &loaded, remap, None).and_then(|plan| {
             plan.preview(config, args.discard_old)?;
             plan.check_space_dry_run()?;
             Ok(plan.status())
@@ -394,14 +402,25 @@ fn load_restore_run(
     config: &Config,
     restic: &Restic,
     interrupt: Option<&Interrupt>,
-) -> Result<(RepoTarget, GroupedRun, Manifest)> {
-    let load = || -> Result<(RepoTarget, GroupedRun, Manifest)> {
+) -> Result<LoadedRun> {
+    let load = || -> Result<LoadedRun> {
         let (target, host, groups) = select_target_and_groups(args, config, restic, interrupt)?;
         let repo_arg = target.restic_arg();
-        let (group, manifest) = load_published_run(
+        let PublishedRun {
+            group,
+            manifest,
+            rejected_runs,
+        } = load_published_run(
             restic, config, &repo_arg, &groups, &host, &args.run, interrupt,
         )?;
-        Ok((target, group.clone(), manifest))
+        let group = group.clone();
+        Ok(LoadedRun {
+            target,
+            groups,
+            group,
+            manifest,
+            rejected_runs,
+        })
     };
     match interrupt {
         Some(int) => int.finish("restore", load()),
@@ -546,30 +565,20 @@ fn startable_stacks_and_apps(config: &Config, apps: &[String]) -> (Vec<String>, 
     (stacks, ordered_apps)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn restore(
     args: &RestoreArgs,
     config: &Config,
     restic: &Restic,
-    target: &RepoTarget,
-    group: &GroupedRun,
-    manifest: &Manifest,
+    loaded: &LoadedRun,
     remap: Remap,
     interrupt: &Interrupt,
 ) -> Result<(ExitCode, Option<Hint>)> {
-    let plan = Plan::build(
-        args,
-        config,
-        restic,
-        target,
-        group,
-        manifest,
-        remap,
-        Some(interrupt),
-    )?;
+    let mut plan = Plan::build(args, config, restic, loaded, remap, Some(interrupt))?;
     plan.check_space_apply()?;
     let check_delta_space = matches!(plan.space, SpacePlan::DeferredSingleApp { .. });
     let status = plan.status();
+    interrupt.check()?;
+    plan.preload_seed_nodes(config, restic, &loaded.target, interrupt)?;
     interrupt.check()?;
     let mut wrote_config = false;
     let mut post_config = None;
@@ -592,7 +601,7 @@ fn restore(
         config,
         post_config: post_config.as_ref(),
         restic,
-        target,
+        target: &loaded.target,
         data: &plan.data,
         remap,
         discard: args.discard_old,
@@ -720,24 +729,31 @@ struct Plan {
 }
 
 impl Plan {
-    #[allow(clippy::too_many_arguments)]
     fn build(
         args: &RestoreArgs,
         current: &Config,
         restic: &Restic,
-        target: &RepoTarget,
-        group: &GroupedRun,
-        manifest: &Manifest,
+        loaded: &LoadedRun,
         remap: Remap,
         interrupt: Option<&Interrupt>,
     ) -> Result<Self> {
         let (selected, skipped_failed) = if args.scope.config {
             (Vec::new(), false)
         } else {
-            select(manifest, &args.addresses)?
+            select(
+                &loaded.manifest,
+                &args.addresses,
+                &loaded.groups,
+                &MissingHintScope {
+                    host: &loaded.group.host,
+                    run_time: &loaded.manifest.time,
+                    rejected_runs: &loaded.rejected_runs,
+                },
+            )?
         };
         let with_config = args.scope.config || (!args.scope.apps && args.addresses.is_empty());
-        let cfg_snap_id = group
+        let cfg_snap_id = loaded
+            .group
             .config
             .as_ref()
             .context("run has no promoted config snapshot")?
@@ -748,9 +764,9 @@ impl Plan {
                 ConfigPlan::build_from_restic(
                     restic,
                     current,
-                    target,
+                    &loaded.target,
                     cfg_snap_id,
-                    manifest,
+                    &loaded.manifest,
                     remap.to,
                     args.overwrite_config,
                     interrupt,
@@ -774,8 +790,8 @@ impl Plan {
                 .collect();
             plan_apps(
                 restic,
-                target,
-                group,
+                &loaded.target,
+                &loaded.group,
                 &data,
                 &names,
                 selected,
@@ -807,6 +823,30 @@ impl Plan {
     fn check_space_apply(&self) -> Result<()> {
         if let SpacePlan::Shortfall(shortfall) = &self.space {
             return Err(shortfall.format_error(&self.data));
+        }
+        Ok(())
+    }
+
+    fn preload_seed_nodes(
+        &mut self,
+        config: &Config,
+        restic: &Restic,
+        target: &RepoTarget,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        for app in &mut self.apps {
+            if !app.seed_eligible {
+                continue;
+            }
+            interrupt.check()?;
+            app.nodes = Some(load_verified_app_nodes(
+                restic,
+                config,
+                target,
+                &app.name,
+                &app.snap_id,
+                Some(interrupt),
+            )?);
         }
         Ok(())
     }
@@ -847,7 +887,18 @@ impl Plan {
     }
 }
 
-fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a Archive>, bool)> {
+struct MissingHintScope<'a> {
+    host: &'a str,
+    run_time: &'a str,
+    rejected_runs: &'a BTreeSet<String>,
+}
+
+fn select<'a>(
+    manifest: &'a Manifest,
+    addresses: &[String],
+    groups: &[GroupedRun],
+    hint_scope: &MissingHintScope<'_>,
+) -> Result<(Vec<&'a Archive>, bool)> {
     let apps: BTreeMap<_, _> = manifest
         .archives
         .iter()
@@ -865,16 +916,12 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a A
     }
     let mut selected = BTreeMap::new();
     for address in addresses {
-        let (stack, name) = address
-            .split_once('/')
-            .map_or((None, address.as_str()), |(stack, name)| {
-                (Some(stack), name)
-            });
+        let (stack, name) = split_address(address);
         crate::apps::check_name(name)?;
         let app = apps
             .get(name)
             .filter(|app| stack.is_none_or(|stack| app.stack.as_deref() == Some(stack)))
-            .with_context(|| format!("app `{address}` was not in run {}", manifest.time))?;
+            .with_context(|| missing_app_in_run_message(address, groups, hint_scope))?;
         ensure!(
             app.status == Status::Complete,
             "app {name}: snapshot failed in run {}",
@@ -883,6 +930,42 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a A
         selected.insert(name, *app);
     }
     Ok((selected.into_values().collect(), false))
+}
+
+fn split_address(address: &str) -> (Option<&str>, &str) {
+    address
+        .split_once('/')
+        .map_or((None, address), |(stack, name)| (Some(stack), name))
+}
+
+fn missing_app_in_run_message(
+    address: &str,
+    groups: &[GroupedRun],
+    scope: &MissingHintScope<'_>,
+) -> String {
+    let (stack, name) = split_address(address);
+    let newest = groups
+        .iter()
+        .filter(|g| {
+            g.host == scope.host
+                && g.time != scope.run_time
+                && !scope.rejected_runs.contains(&g.time)
+                && g.is_published()
+        })
+        .filter(|g| {
+            g.apps
+                .iter()
+                .any(|app| app.app == name && stack.is_none_or(|s| app.stack == s))
+        })
+        .map(|g| g.time.as_str())
+        .max();
+    match newest {
+        Some(other) => format!(
+            "app `{address}` was not in run {}; newest candidate run tagged with `{address}` is {other}",
+            scope.run_time
+        ),
+        None => format!("app `{address}` was not in run {}", scope.run_time),
+    }
 }
 
 fn registered(config: &Config) -> Result<BTreeSet<String>> {
@@ -939,26 +1022,27 @@ impl PlanContext<'_> {
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
         protect_config(&self.config_paths, name, &paths.live)?;
         paths.check(self.host)?;
+        ensure!(
+            self.restic
+                .has_app_root_dir(
+                    self.current,
+                    &self.target.restic_arg(),
+                    &snap.id,
+                    name,
+                    self.interrupt,
+                )
+                .with_context(|| format!("check snapshot {} for app `{name}`", snap.id))?,
+            "snapshot {} for app `{name}` does not contain /apps/{name}",
+            snap.id
+        );
         let seed_eligible = self.data_is_btrfs && extract::directory(&paths.live)?;
-        let nodes = if seed_eligible {
-            Some(load_verified_app_nodes(
-                self.restic,
-                self.current,
-                self.target,
-                name,
-                &snap.id,
-                self.interrupt,
-            )?)
-        } else {
-            None
-        };
         Ok(AppRestore {
             name: name.clone(),
             snap_id: snap.id.clone(),
             bytes: archive.bytes_read,
             paths,
             seed_eligible,
-            nodes,
+            nodes: None,
         })
     }
 }
@@ -1027,8 +1111,9 @@ fn load_verified_app_nodes(
     interrupt: Option<&Interrupt>,
 ) -> Result<Vec<RawLsNode>> {
     let app_root = format!("/apps/{app_name}");
-    let nodes =
-        restic.ls_exact_app_nodes(config, &target.restic_arg(), snap_id, &app_root, interrupt)?;
+    let nodes = restic
+        .ls_exact_app_nodes(config, &target.restic_arg(), snap_id, &app_root, interrupt)
+        .with_context(|| format!("list snapshot {snap_id} for app `{app_name}`"))?;
     ensure!(
         restore_seed::has_app_root_dir(&nodes),
         "snapshot {snap_id} for app `{app_name}` does not contain {app_root}"
@@ -1275,10 +1360,10 @@ impl RestoreContext<'_> {
         app: &mut AppRestore,
         declared_nocow: &[PathBuf],
     ) -> Result<Option<Vec<RawLsNode>>> {
-        if let Some(cached) = app.nodes.take() {
-            return Ok(Some(cached));
+        if let Some(nodes) = app.nodes.take() {
+            return Ok(Some(nodes));
         }
-        if declared_nocow.is_empty() {
+        if !app.seed_eligible && declared_nocow.is_empty() {
             return Ok(None);
         }
         Ok(Some(load_verified_app_nodes(
@@ -1845,5 +1930,76 @@ mod tests {
         ] {
             assert!(err.contains(needle), "missing `{needle}` in `{err}`");
         }
+    }
+
+    #[test]
+    fn missing_app_in_run_suggests_newest_published_run_for_same_host_and_stack() {
+        use crate::repo::{AppSnapshot, ConfigSummaryTags, RunState};
+        use crate::restic::Snapshot;
+
+        let make_snap = |id: &str, host: &str| Snapshot {
+            id: id.to_owned(),
+            original: None,
+            hostname: host.to_owned(),
+            tags: Vec::new(),
+            summary: None,
+        };
+        let make_group =
+            |host: &str, time: &str, published: bool, apps: &[(&str, &str)]| GroupedRun {
+                host: host.to_owned(),
+                time: time.to_owned(),
+                config: published.then(|| make_snap("cfg", host)),
+                config_tags: published.then(|| ConfigSummaryTags {
+                    state: RunState::Complete,
+                    apps_total: apps.len(),
+                    complete_apps: apps.len(),
+                    logical_bytes: 0,
+                    modes: Vec::new(),
+                }),
+                extra_configs: Vec::new(),
+                pending_configs: Vec::new(),
+                apps: apps
+                    .iter()
+                    .map(|(stack, app)| AppSnapshot {
+                        app: (*app).to_owned(),
+                        stack: (*stack).to_owned(),
+                        mode: "live".to_owned(),
+                        snapshot: make_snap("app", host),
+                    })
+                    .collect(),
+            };
+
+        let groups = vec![
+            make_group("host-a", "20261224T202559Z", true, &[("media", "tautulli")]),
+            make_group("host-a", "20261224T193000Z", true, &[("media", "plex")]),
+            make_group("host-a", "20261224T190000Z", false, &[("media", "plex")]),
+            make_group("host-b", "20261224T180000Z", true, &[("media", "plex")]),
+            make_group("host-a", "20261224T144305Z", true, &[("media", "plex")]),
+            make_group("host-a", "20261224T135637Z", true, &[("media", "plex")]),
+            make_group("host-a", "20261224T120000Z", true, &[("other", "plex")]),
+        ];
+        let rejected: BTreeSet<String> = ["20261224T193000Z".to_owned()].into_iter().collect();
+        let scope = MissingHintScope {
+            host: "host-a",
+            run_time: "20261224T202559Z",
+            rejected_runs: &rejected,
+        };
+
+        assert_eq!(
+            missing_app_in_run_message("plex", &groups, &scope),
+            "app `plex` was not in run 20261224T202559Z; newest candidate run tagged with `plex` is 20261224T144305Z"
+        );
+        assert_eq!(
+            missing_app_in_run_message("other/plex", &groups, &scope),
+            "app `other/plex` was not in run 20261224T202559Z; newest candidate run tagged with `other/plex` is 20261224T120000Z"
+        );
+        assert_eq!(
+            missing_app_in_run_message("missing/plex", &groups, &scope),
+            "app `missing/plex` was not in run 20261224T202559Z"
+        );
+        assert_eq!(
+            missing_app_in_run_message("nope", &groups, &scope),
+            "app `nope` was not in run 20261224T202559Z"
+        );
     }
 }

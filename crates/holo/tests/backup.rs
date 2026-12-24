@@ -7361,3 +7361,229 @@ fn assert_blocked_restic_receives_sigint(
         "{label}: containers must not be stopped:\n{docker_log}"
     );
 }
+
+#[test]
+fn btrfs_restore_dry_run_uses_cat_tree_app_root_and_missing_app_hints_newest_run() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "3"])
+        .assert()
+        .success();
+    let escaped_app = "c\u{FFFD}\u{00A0}d";
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("stack/beta/compose.yml", "services: {}\n");
+    fx.write(
+        &format!("stack/{escaped_app}/compose.yml"),
+        "services: {}\n",
+    );
+    fx.write("apps/alpha/deep/sub/file.bin", &"A".repeat(12 * 1024));
+    fx.write("apps/beta/data.bin", &"B".repeat(4 * 1024));
+    fx.write(&format!("apps/{escaped_app}/file.bin"), "escaped");
+    fx.create_at(FIRST_RUN).assert().success();
+    // Single-app backup leaves `latest` without `alpha`.
+    fx.create_at(SECOND_RUN).arg("beta").assert().success();
+    assert_missing_app_hints(&fx);
+
+    // Dry run and upfront space shortfalls must verify `/apps/<app>` via
+    // `cat tree <snap>:/apps` without running `restic ls` on app snapshots
+    // (even for escaped app names).
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+    assert_shallow_cat_tree_planning(&fx, &state, escaped_app);
+
+    // Real restore preloads seed-eligible listings before applying config or
+    // exchanging earlier apps, and names the app if listing fails.
+    assert_preload_ls_failure_leaves_config_and_apps_untouched(&fx, &state);
+
+    // Planning must also reject missing `/apps/<name>` when no live dir exists
+    // and data_dir is not btrfs.
+    strip_app_root_from_snapshot(&fx.path("backups/repo"), "alpha");
+    fs::remove_dir_all(fx.path("apps/alpha")).unwrap();
+    let missing_root = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let root_err = String::from_utf8_lossy(&missing_root.stderr);
+    assert_eq!(missing_root.status.code(), Some(1), "{root_err}");
+    assert!(
+        root_err.contains("does not contain /apps/alpha"),
+        "{root_err}"
+    );
+
+    // Unreadable /apps tree errors during planning must fail closed (even when
+    // `/` is readable) and still name the app.
+    let fail_cat = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" cat tree \"*\":/apps \"*) echo 'simulated unreadable /apps tree' >&2; exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        restic_bin().display()
+    );
+    fx.write("bin/restic", &fail_cat);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+    let unreadable = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "beta", "--dry-run"])
+        .output()
+        .unwrap();
+    let unreadable_err = String::from_utf8_lossy(&unreadable.stderr);
+    assert_eq!(unreadable.status.code(), Some(1), "{unreadable_err}");
+    assert!(
+        unreadable_err.contains("for app `beta`")
+            && unreadable_err.contains("simulated unreadable /apps tree")
+            && !unreadable_err.contains("does not contain /apps/beta"),
+        "{unreadable_err}"
+    );
+}
+
+fn assert_missing_app_hints(fx: &Fixture) {
+    let missing_in_latest = fx
+        .holo()
+        .args(["restore", "latest", "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let missing_err = String::from_utf8_lossy(&missing_in_latest.stderr);
+    assert_eq!(missing_in_latest.status.code(), Some(1), "{missing_err}");
+    assert!(
+        missing_err.contains(&format!(
+            "app `alpha` was not in run {SECOND_RUN}; newest candidate run tagged with `alpha` is {FIRST_RUN}"
+        )),
+        "{missing_err}"
+    );
+
+    let never_backed_up = fx
+        .holo()
+        .args(["restore", "latest", "nope", "--dry-run"])
+        .output()
+        .unwrap();
+    let nope_err = String::from_utf8_lossy(&never_backed_up.stderr);
+    assert_eq!(never_backed_up.status.code(), Some(1), "{nope_err}");
+    assert!(
+        nope_err.contains(&format!("app `nope` was not in run {SECOND_RUN}"))
+            && !nope_err.contains("newest candidate run"),
+        "{nope_err}"
+    );
+}
+
+fn assert_shallow_cat_tree_planning(fx: &Fixture, state: &Path, escaped_app: &str) {
+    let restic_log = fx.path("restic-argv.log");
+    let wrapper = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        restic_log.display(),
+        restic_bin().display()
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    for app in ["alpha", escaped_app] {
+        let _ = fs::remove_file(&restic_log);
+        let dry = fx
+            .holo()
+            .env("HOLO_TEST_BTRFS_NOCOW", state)
+            .env("HOLO_TEST_FREE_SPACE", "4096")
+            .args(["restore", FIRST_RUN, app, "--dry-run"])
+            .output()
+            .unwrap();
+        let dry_err = String::from_utf8_lossy(&dry.stderr);
+        assert!(dry.status.success(), "{app}:\n{dry_err}");
+        let logged = fs::read_to_string(&restic_log).unwrap();
+        assert_no_app_ls_calls(&logged, app);
+        let cat_tree_calls: Vec<&str> = logged
+            .lines()
+            .filter(|l| l.contains(" cat tree ") && l.ends_with(":/apps"))
+            .collect();
+        assert_eq!(
+            cat_tree_calls.len(),
+            1,
+            "{app}: expected 1 shallow `cat tree <snap>:/apps` call:\n{logged}"
+        );
+    }
+
+    // Upfront space shortfall on a full restore must also skip app `restic ls`.
+    let _ = fs::remove_file(&restic_log);
+    let shortfall = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", FIRST_RUN, "--overwrite-config"])
+        .output()
+        .unwrap();
+    let shortfall_err = String::from_utf8_lossy(&shortfall.stderr);
+    assert_eq!(shortfall.status.code(), Some(1), "{shortfall_err}");
+    assert!(
+        shortfall_err.contains("free") && shortfall_err.contains("restore"),
+        "{shortfall_err}"
+    );
+    let logged = fs::read_to_string(&restic_log).unwrap();
+    assert_no_app_ls_calls(&logged, "upfront space shortfall");
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_no_app_ls_calls(logged: &str, label: &str) {
+    let config_snap = logged
+        .lines()
+        .find_map(|line| {
+            line.strip_suffix(" /manifest.toml")
+                .and_then(|head| head.split_whitespace().last())
+        })
+        .unwrap();
+    let app_ls_calls: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.contains(" ls ") && !l.contains(config_snap))
+        .collect();
+    assert!(
+        app_ls_calls.is_empty(),
+        "{label}: must not run `restic ls` on app snapshot:\n{logged}"
+    );
+}
+
+fn assert_preload_ls_failure_leaves_config_and_apps_untouched(fx: &Fixture, state: &Path) {
+    let snaps_out = Command::new(restic_bin())
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .args([
+            "-r",
+            fx.path("backups/repo").to_str().unwrap(),
+            "snapshots",
+            "--json",
+            "--tag",
+            &format!("app:beta,run:{FIRST_RUN}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(snaps_out.status.success());
+    let snaps: Vec<serde_json::Value> = serde_json::from_slice(&snaps_out.stdout).unwrap();
+    assert_eq!(snaps.len(), 1, "expected 1 beta snapshot in {FIRST_RUN}");
+    let beta_snap = snaps[0]["id"].as_str().unwrap();
+
+    fx.write("stack/alpha/compose.yml", "services: {}\n# live-sentinel\n");
+    fx.write("apps/alpha/deep/sub/file.bin", "LIVE-ALPHA-SENTINEL");
+    let fail_beta_ls = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" ls \"*\" {beta_snap} \"*) echo 'simulated unreadable beta listing' >&2; exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        restic_bin().display()
+    );
+    fx.write("bin/restic", &fail_beta_ls);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .args(["restore", FIRST_RUN, "--overwrite-config"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("for app `beta`") && err.contains("simulated unreadable beta listing"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("stack/alpha/compose.yml")).unwrap(),
+        "services: {}\n# live-sentinel\n",
+        "failed preload listing must not overwrite stacks/config"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("apps/alpha/deep/sub/file.bin")).unwrap(),
+        "LIVE-ALPHA-SENTINEL",
+        "failed preload listing must not exchange earlier apps"
+    );
+    assert!(!has_restore_wrapper(&fx.path("apps")));
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
