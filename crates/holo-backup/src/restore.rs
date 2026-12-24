@@ -79,7 +79,62 @@ struct Scope {
 struct AppRestore {
     name: String,
     snap_id: String,
+    bytes: u64,
     paths: Paths,
+}
+
+struct OversizedApp {
+    name: String,
+    bytes: u64,
+    has_live: bool,
+}
+
+struct SpaceShortfall {
+    needed: u64,
+    free: u64,
+    total_apps: usize,
+    oversized: Vec<OversizedApp>,
+}
+
+impl SpaceShortfall {
+    fn format_error(&self, data: &Path) -> anyhow::Error {
+        let base = format!(
+            "not enough free space in data_dir {}: need {}, {} free",
+            data.display(),
+            size(self.needed),
+            size(self.free),
+        );
+        if self.oversized.is_empty() {
+            return anyhow::anyhow!(
+                "{base}; restore one app at a time with --discard-old, or free space first"
+            );
+        }
+        let names = self
+            .oversized
+            .iter()
+            .map(|app| format!("{} ({})", app.name, size(app.bytes)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let has_live = self.oversized.iter().any(|app| app.has_live);
+        let has_smaller = self.total_apps > self.oversized.len();
+        let hint = match (has_live, has_smaller) {
+            (true, true) => {
+                "restore other apps separately, or verify the backup, stop containers, \
+                 and move or remove the live folder first"
+            }
+            (true, false) => {
+                "verify the backup, stop containers, and move or remove the live folder first"
+            }
+            (false, true) => "restore other apps separately, or free space first",
+            (false, false) => "free space in data_dir first",
+        };
+        let verb = if self.oversized.len() == 1 {
+            "exceeds"
+        } else {
+            "exceed"
+        };
+        anyhow::anyhow!("{base}; {names} {verb} free space — {hint}")
+    }
 }
 
 pub(crate) struct Paths {
@@ -182,6 +237,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         )
         .and_then(|plan| {
             plan.preview(config, args.discard_old)?;
+            plan.check_space()?;
             Ok(plan.status())
         })
     };
@@ -413,6 +469,7 @@ fn restore(
         remap,
         Some(interrupt),
     )?;
+    plan.check_space()?;
     let status = plan.status();
     interrupt.check()?;
     let mut wrote_config = false;
@@ -558,6 +615,7 @@ struct Plan {
     config: Option<ConfigPlan>,
     data: PathBuf,
     apps: Vec<AppRestore>,
+    space_shortfall: Option<SpaceShortfall>,
     skipped_failed: bool,
 }
 
@@ -603,8 +661,8 @@ impl Plan {
             || manifest::existing_prefix(&current.data_dir()),
             |cfg| Ok(cfg.data.clone()),
         )?;
-        let apps = if args.scope.config {
-            Vec::new()
+        let (apps, space_shortfall) = if args.scope.config {
+            (Vec::new(), None)
         } else {
             let names = config
                 .as_ref()
@@ -630,8 +688,16 @@ impl Plan {
             config,
             data,
             apps,
+            space_shortfall,
             skipped_failed,
         })
+    }
+
+    fn check_space(&self) -> Result<()> {
+        if let Some(shortfall) = &self.space_shortfall {
+            return Err(shortfall.format_error(&self.data));
+        }
+        Ok(())
     }
 
     fn status(&self) -> ExitCode {
@@ -744,6 +810,7 @@ impl PlanContext<'_> {
         Ok(AppRestore {
             name: name.clone(),
             snap_id: snap.id.clone(),
+            bytes: archive.bytes_read,
             paths,
         })
     }
@@ -815,13 +882,9 @@ fn plan_apps(
     selected: Vec<&Archive>,
     stacks: &[(&String, &PathBuf)],
     current: &Config,
-) -> Result<Vec<AppRestore>> {
+) -> Result<(Vec<AppRestore>, Option<SpaceShortfall>)> {
     let host = Host::read(data)?;
     let time = manifest::now()?;
-    let needed = selected
-        .iter()
-        .map(|archive| archive.bytes_read)
-        .fold(0_u64, u64::saturating_add);
     let ctx = PlanContext {
         target,
         group,
@@ -832,26 +895,46 @@ fn plan_apps(
         stacks,
         config_paths: active_config_paths(current)?,
     };
-    let apps = selected
+    let apps: Vec<AppRestore> = selected
         .into_iter()
         .map(|archive| ctx.plan_app(archive))
         .collect::<Result<_>>()?;
+    let needed = apps
+        .iter()
+        .map(|app| app.bytes)
+        .fold(0_u64, u64::saturating_add);
     let free = manifest::free_space(data)?;
-    ensure!(
-        free >= needed,
-        "not enough free space in data_dir {}: need {}, {} free",
-        data.display(),
-        size(needed),
-        size(free)
-    );
-    Ok(apps)
+    let shortfall = if free < needed {
+        let mut oversized = Vec::new();
+        for app in apps.iter().filter(|app| app.bytes > free) {
+            oversized.push(OversizedApp {
+                name: app.name.clone(),
+                bytes: app.bytes,
+                has_live: extract::directory(&app.paths.live)?,
+            });
+        }
+        Some(SpaceShortfall {
+            needed,
+            free,
+            total_apps: apps.len(),
+            oversized,
+        })
+    } else {
+        None
+    };
+    Ok((apps, shortfall))
 }
 
 fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
     let containers = Containers::read(config)?;
     for app in apps {
         let paths = &app.paths;
-        note!("restore {} to {}", app.name, paths.live.display());
+        note!(
+            "restore {} ({}) to {}",
+            app.name,
+            size(app.bytes),
+            paths.live.display()
+        );
         if extract::directory(&paths.live)? {
             if discard {
                 detail!("discard the old app folder after containers restart");
@@ -1183,5 +1266,77 @@ mod tests {
                 vec!["delta".to_owned(), "alpha".to_owned()]
             )
         );
+    }
+
+    #[test]
+    fn space_shortfall_hints_match_oversized_and_multi_app_cases() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let data = Path::new("/opt");
+        let plex = |has_live| OversizedApp {
+            name: "plex".to_owned(),
+            bytes: 293 * GIB,
+            has_live,
+        };
+        let cases: [(SpaceShortfall, &[&str], &[&str]); 4] = [
+            (
+                SpaceShortfall {
+                    needed: 120 * GIB,
+                    free: 80 * GIB,
+                    total_apps: 2,
+                    oversized: Vec::new(),
+                },
+                &[
+                    "need 120.0 GiB, 80.0 GiB free",
+                    "restore one app at a time with --discard-old",
+                ],
+                &["live folder"],
+            ),
+            (
+                SpaceShortfall {
+                    needed: 302 * GIB,
+                    free: 158 * GIB,
+                    total_apps: 10,
+                    oversized: vec![plex(true)],
+                },
+                &[
+                    "plex (293.0 GiB) exceeds free space",
+                    "restore other apps separately",
+                    "move or remove the live folder first",
+                ],
+                &[],
+            ),
+            (
+                SpaceShortfall {
+                    needed: 293 * GIB,
+                    free: 158 * GIB,
+                    total_apps: 1,
+                    oversized: vec![plex(true)],
+                },
+                &[
+                    "plex (293.0 GiB) exceeds free space",
+                    "move or remove the live folder first",
+                ],
+                &["restore other apps separately"],
+            ),
+            (
+                SpaceShortfall {
+                    needed: 293 * GIB,
+                    free: 158 * GIB,
+                    total_apps: 1,
+                    oversized: vec![plex(false)],
+                },
+                &["free space in data_dir first"],
+                &["live folder"],
+            ),
+        ];
+        for (shortfall, must_have, must_lack) in cases {
+            let msg = shortfall.format_error(data).to_string();
+            for needle in must_have {
+                assert!(msg.contains(needle), "missing `{needle}` in `{msg}`");
+            }
+            for needle in must_lack {
+                assert!(!msg.contains(needle), "unexpected `{needle}` in `{msg}`");
+            }
+        }
     }
 }

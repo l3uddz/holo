@@ -1828,11 +1828,12 @@ pub(crate) fn stream_backup_json(
         summary: SnapshotSummary::default(),
         errors: Vec::new(),
     };
+    let mut scan_finished = false;
     for line in BufReader::new(reader)
         .lines()
         .map_while(std::result::Result::ok)
     {
-        consume_backup_line(&line, progress, &mut state);
+        consume_backup_line(&line, progress, &mut scan_finished, &mut state);
     }
     state
 }
@@ -1885,14 +1886,19 @@ fn extract_error_record(val: &serde_json::Value) -> BackupErrorRecord {
     BackupErrorRecord { item, message }
 }
 
-fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut BackupResult) {
+fn consume_backup_line(
+    line: &str,
+    progress: Option<&Progress>,
+    scan_finished: &mut bool,
+    state: &mut BackupResult,
+) {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
     };
     match val["message_type"].as_str() {
         Some("status") => {
             if let Some(progress) = progress {
-                update_progress(&val, "bytes_done", "total_bytes", progress);
+                update_backup_progress(&val, scan_finished, progress);
             }
         }
         Some("error") => {
@@ -1908,6 +1914,26 @@ fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut Back
         }
         _ => {}
     }
+}
+
+fn update_backup_progress(val: &serde_json::Value, scan_finished: &mut bool, progress: &Progress) {
+    progress.set_total(backup_progress_total(val, scan_finished));
+    if let Some(done) = val["bytes_done"].as_u64() {
+        progress.set(done);
+    }
+}
+
+fn backup_progress_total(val: &serde_json::Value, scan_finished: &mut bool) -> Total {
+    if val["seconds_remaining"].as_u64().is_some_and(|s| s > 0) {
+        *scan_finished = true;
+    }
+    if !*scan_finished {
+        return Total::Unknown;
+    }
+    val["total_bytes"]
+        .as_u64()
+        .filter(|&bytes| bytes > 0)
+        .map_or(Total::Unknown, Total::Exact)
 }
 
 fn consume_restore_line(line: &str, progress: Option<&Progress>) {
@@ -2827,5 +2853,55 @@ mod tests {
         assert!(primary.ends_with(VERBOSE_HINT_SUFFIX), "{primary}");
         assert!(!primary.contains("NOTICE:"), "{primary}");
         assert_eq!(sanitize(&config, None, "", &primary), primary);
+    }
+
+    #[test]
+    fn backup_progress_latches_total_only_after_scan_finishes() {
+        let exact_bytes = |total: Total| match total {
+            Total::Exact(bytes) => Some(bytes),
+            Total::Estimate(_) | Total::Unknown => None,
+        };
+        let mut scan_finished = false;
+        let cases = [
+            (
+                serde_json::json!({"message_type": "status", "total_bytes": 7_838_315_315_u64}),
+                None,
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "message_type": "status",
+                    "total_bytes": 7_838_315_315_u64,
+                    "seconds_remaining": 0
+                }),
+                None,
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "message_type": "status",
+                    "total_bytes": 314_928_000_000_u64,
+                    "seconds_remaining": 42
+                }),
+                Some(314_928_000_000),
+                true,
+            ),
+            // Once latched, intermittent status lines without `seconds_remaining` keep the total.
+            (
+                serde_json::json!({
+                    "message_type": "status",
+                    "total_bytes": 314_928_000_000_u64
+                }),
+                Some(314_928_000_000),
+                true,
+            ),
+        ];
+        for (status, expected_total, expected_latched) in cases {
+            assert_eq!(
+                exact_bytes(backup_progress_total(&status, &mut scan_finished)),
+                expected_total
+            );
+            assert_eq!(scan_finished, expected_latched);
+        }
     }
 }

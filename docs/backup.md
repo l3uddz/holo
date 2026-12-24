@@ -708,6 +708,12 @@ Each restore lists leftover folders in `data_dir`:
 - If holo reports `backup_dir has <free> free` or `skipped the backup`, free
   space, lower `backup_min_free`, or switch to direct-to-remote mode
   (`backup_keep_local = 0`).
+- If `holo restore` reports `not enough free space in data_dir`, restore
+  smaller apps one at a time with `--discard-old`. If a single app exceeds free
+  space beside its live folder, verify the repository with
+  `holo backup verify --read-data` (adding `--remote` if needed), stop the
+  app's containers, move or remove the live folder in `data_dir`, and run
+  `holo restore` again.
 - If holo reports that an app data folder overlaps a stack or contains the
   active configuration, keep `config.toml`, `env.toml`, `backup-state.toml`,
   `locks/`, and `backup-stopped` outside app folders and stacks.
