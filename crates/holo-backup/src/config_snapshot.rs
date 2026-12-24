@@ -357,6 +357,23 @@ pub(crate) fn commit(
     })
 }
 
+pub(crate) fn expected_summary_tags(manifest: &Manifest) -> repo::ConfigSummaryTags {
+    let (apps_total, complete_apps, failed_apps, logical_bytes, modes) =
+        summarize_for_tags(manifest);
+    let state = if failed_apps == 0 {
+        repo::RunState::Complete
+    } else {
+        repo::RunState::Failed(failed_apps)
+    };
+    repo::ConfigSummaryTags {
+        state,
+        apps_total,
+        complete_apps,
+        logical_bytes,
+        modes,
+    }
+}
+
 fn summarize_for_tags(manifest: &Manifest) -> (usize, usize, usize, u64, Vec<String>) {
     let mut total = 0usize;
     let mut complete = 0usize;

@@ -190,7 +190,7 @@ pub(crate) fn verify_group_manifest(
     let manifest_text =
         std::str::from_utf8(&manifest_bytes).context("manifest.toml is not UTF-8")?;
     let mut manifest = Manifest::parse(manifest_text)?;
-    if !maintenance::run_matches_manifest_apps(group, &manifest, tags.complete_apps) {
+    if !maintenance::run_matches_manifest_apps(group, &manifest, tags) {
         return Ok(None);
     }
     enrich_config_archive(&mut manifest, cfg_snap);

@@ -313,7 +313,7 @@ pub(crate) fn sync_local_to_remote(
         state::mark_prune_pending(config, true)?
     };
 
-    let (copy_failed, uploaded_any, mut protected_local) = copy_pending_runs(
+    let copy_outcome = copy_pending_runs(
         restic,
         config,
         host,
@@ -334,26 +334,51 @@ pub(crate) fn sync_local_to_remote(
         policy,
         &tz,
         was_remote_pending,
-        copy_failed,
+        &copy_outcome,
         confirmed_remote.had_verification_error,
         interrupt,
         summary,
     )?;
-    protected_local.extend(remote_expiry.protect_local);
-
-    Ok(SyncOutcome {
-        failed: copy_failed
-            || remote_expiry.failed
-            || verified_local.had_verification_error
-            || remote_expiry.verification_error,
-        uploaded_any,
-        protected_local: Some(protected_local),
-        unconfirmed_remote: remote_expiry.unconfirmed,
+    Ok(SyncOutcome::completed(
+        copy_outcome,
+        remote_expiry,
         damaged_local,
-        remote_verification_error: remote_expiry.verification_error,
         local_groups,
         verified_local,
-    })
+    ))
+}
+
+impl SyncOutcome {
+    fn completed(
+        copy_outcome: CopyBatchOutcome,
+        remote_expiry: RemoteExpiryOutcome,
+        damaged_local: Vec<String>,
+        local_groups: Vec<GroupedRun>,
+        verified_local: VerifiedRuns,
+    ) -> Self {
+        let mut protected_local = copy_outcome.protected_local;
+        protected_local.extend(remote_expiry.protect_local);
+        Self {
+            failed: copy_outcome.failed
+                || remote_expiry.failed
+                || verified_local.had_verification_error
+                || remote_expiry.verification_error,
+            uploaded_any: copy_outcome.uploaded_any,
+            protected_local: Some(protected_local),
+            unconfirmed_remote: remote_expiry.unconfirmed,
+            damaged_local,
+            remote_verification_error: remote_expiry.verification_error,
+            local_groups,
+            verified_local,
+        }
+    }
+}
+
+struct CopyBatchOutcome {
+    failed: bool,
+    uploaded_any: bool,
+    forgot_remote: bool,
+    protected_local: BTreeSet<String>,
 }
 
 struct RemoteExpiryOutcome {
@@ -374,7 +399,7 @@ fn finalize_remote_expiry(
     policy: RemotePolicy,
     tz: &jiff::tz::TimeZone,
     was_remote_pending: bool,
-    copy_failed: bool,
+    copy_outcome: &CopyBatchOutcome,
     prior_remote_verify_error: bool,
     interrupt: &Interrupt,
     mut summary: Option<&mut Summary>,
@@ -412,7 +437,10 @@ fn finalize_remote_expiry(
 
     let expired = retention::plan_remote_expiry(&verified_remote.runs, host, policy, tz)?;
     let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
-    let needs_remote_prune = was_remote_pending || !expired.is_empty() || copy_failed;
+    let needs_remote_prune = was_remote_pending
+        || !expired.is_empty()
+        || copy_outcome.failed
+        || copy_outcome.forgot_remote;
     let expiry_failed = apply_expiry_and_prune(
         restic,
         config,
@@ -425,7 +453,7 @@ fn finalize_remote_expiry(
         interrupt,
         summary,
     )?;
-    if !expiry_failed && !copy_failed {
+    if !expiry_failed && !copy_outcome.failed {
         state::clear_prune_pending(config, true)?;
     }
     let unconfirmed = verified_remote
@@ -496,9 +524,10 @@ fn copy_pending_runs(
     remote_groups: &mut Vec<GroupedRun>,
     sync_plan: &retention::RemoteSyncPlan,
     interrupt: &Interrupt,
-) -> Result<(bool, bool, BTreeSet<String>)> {
-    let mut copy_failed = false;
+) -> Result<CopyBatchOutcome> {
+    let mut failed = false;
     let mut uploaded_any = false;
+    let mut forgot_remote = false;
     let mut protected_local = sync_plan.protected_local.clone();
     for run_time in &sync_plan.uploads {
         interrupt.check()?;
@@ -515,10 +544,11 @@ fn copy_pending_runs(
         match copy_one_run(
             restic, config, local_arg, remote_arg, local_run, remote_run, interrupt,
         ) {
-            Ok(updated_groups) => {
+            Ok((updated_groups, did_forget)) => {
                 *remote_groups = updated_groups;
                 protected_local.remove(run_time);
                 uploaded_any = true;
+                forgot_remote |= did_forget;
                 done!("uploaded {run_time}");
             }
             Err(err) => {
@@ -532,11 +562,16 @@ fn copy_pending_runs(
                     &format!("{err:#}"),
                     Some(interrupt),
                 )?;
-                copy_failed = true;
+                failed = true;
             }
         }
     }
-    Ok((copy_failed, uploaded_any, protected_local))
+    Ok(CopyBatchOutcome {
+        failed,
+        uploaded_any,
+        forgot_remote,
+        protected_local,
+    })
 }
 
 fn record_sync_summary(
@@ -567,7 +602,7 @@ fn copy_one_run(
     local_run: &GroupedRun,
     remote_run: Option<&GroupedRun>,
     interrupt: &Interrupt,
-) -> Result<Vec<GroupedRun>> {
+) -> Result<(Vec<GroupedRun>, bool)> {
     let cfg = local_run.config.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "local run {} has no promoted config snapshot",
@@ -604,14 +639,38 @@ fn copy_one_run(
             app.app
         );
     }
-    let cfg_already = verified_remote
-        .and_then(|rem| rem.config.as_ref())
-        .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg));
+    let cfg_already = verified_remote.is_some_and(|rem| {
+        rem.extra_configs.is_empty()
+            && rem
+                .config
+                .as_ref()
+                .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg))
+    });
+    let mut forgot_remote = false;
     if !cfg_already {
-        if let Some(stale_ids) = verified_remote.map(GroupedRun::config_snapshot_ids)
-            && !stale_ids.is_empty()
-        {
-            restic.forget(config, remote_arg, &stale_ids, None, interrupt)?;
+        if let Some(rem) = verified_remote {
+            anyhow::ensure!(
+                rem.extra_configs.is_empty(),
+                "remote run {} has conflicting promoted config snapshots",
+                local_run.time
+            );
+            if let Some(rem_cfg) = rem.config.as_ref() {
+                anyhow::ensure!(
+                    rem_cfg.canonical_id() == cfg.canonical_id(),
+                    "remote run {} already has a distinct config snapshot ({}) conflicting with local ({})",
+                    local_run.time,
+                    rem_cfg.canonical_id(),
+                    cfg.canonical_id()
+                );
+                restic.forget(
+                    config,
+                    remote_arg,
+                    std::slice::from_ref(&rem_cfg.id),
+                    None,
+                    interrupt,
+                )?;
+                forgot_remote = true;
+            }
         }
         restic.copy(
             config,
@@ -628,9 +687,13 @@ fn copy_one_run(
     let confirmed = final_groups
         .iter()
         .find(|g| g.host == local_run.host && g.time == local_run.time);
-    let config_ok = confirmed
-        .and_then(|rem| rem.config.as_ref())
-        .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg));
+    let config_ok = confirmed.is_some_and(|rem| {
+        rem.extra_configs.is_empty()
+            && rem
+                .config
+                .as_ref()
+                .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg))
+    });
     let apps_ok = authorized_apps
         .iter()
         .all(|app| confirmed.is_some_and(|rem| repo::app_present_in(app, rem)));
@@ -639,7 +702,7 @@ fn copy_one_run(
         "copied run {} was not confirmed complete on remote",
         local_run.time
     );
-    Ok(final_groups)
+    Ok((final_groups, forgot_remote))
 }
 
 /// Manifest-verified upload status of a local run relative to its remote copy.
@@ -693,7 +756,10 @@ pub(crate) fn inspect_upload_status(
 }
 
 fn has_any_snapshot(run: &GroupedRun) -> bool {
-    run.config.is_some() || !run.pending_configs.is_empty() || !run.apps.is_empty()
+    run.config.is_some()
+        || !run.extra_configs.is_empty()
+        || !run.pending_configs.is_empty()
+        || !run.apps.is_empty()
 }
 
 fn inspect_with_local_config(
@@ -716,7 +782,6 @@ fn inspect_with_local_config(
             had_error: false,
         });
     };
-    let expected = tags.complete_apps;
     match read_manifest_from_repo(
         restic,
         config,
@@ -726,16 +791,17 @@ fn inspect_with_local_config(
         interrupt,
     ) {
         Ok(manifest) => {
-            let local_complete = run_matches_manifest_apps(local_run, &manifest, expected);
+            let local_complete = run_matches_manifest_apps(local_run, &manifest, tags);
             let place = match remote {
                 None => UploadPlace::LocalOnly,
                 Some(rem) => {
                     let cfg_ok = rem.host == local_run.host
+                        && rem.extra_configs.is_empty()
                         && rem
                             .config
                             .as_ref()
                             .is_some_and(|r_cfg| repo::config_matches(l_cfg, r_cfg));
-                    if cfg_ok && run_matches_manifest_apps(rem, &manifest, expected) {
+                    if cfg_ok && run_matches_manifest_apps(rem, &manifest, tags) {
                         UploadPlace::Synced
                     } else {
                         UploadPlace::RemoteIncomplete
@@ -789,7 +855,7 @@ fn inspect_remote_only_with_status(
     let Some(r_cfg) = remote.config.as_ref() else {
         return Ok((UploadPlace::RemoteIncomplete, false));
     };
-    if remote.state() == repo::RunState::Incomplete {
+    if !remote.extra_configs.is_empty() || remote.state() == repo::RunState::Incomplete {
         return Ok((UploadPlace::RemoteIncomplete, false));
     }
     let Some(tags) = remote.config_tags.as_ref() else {
@@ -807,7 +873,7 @@ fn inspect_remote_only_with_status(
         interrupt,
     ) {
         Ok(manifest) => {
-            if run_matches_manifest_apps(remote, &manifest, tags.complete_apps) {
+            if run_matches_manifest_apps(remote, &manifest, tags) {
                 Ok((UploadPlace::Synced, false))
             } else {
                 Ok((UploadPlace::RemoteIncomplete, false))
@@ -850,8 +916,11 @@ enum ManifestAppsCheck {
 fn check_manifest_apps(
     run: &GroupedRun,
     manifest: &Manifest,
-    expected: usize,
+    tags: &repo::ConfigSummaryTags,
 ) -> ManifestAppsCheck {
+    if *tags != crate::config_snapshot::expected_summary_tags(manifest) {
+        return ManifestAppsCheck::MalformedOrCountMismatch;
+    }
     let mut matched = 0usize;
     for archive in manifest
         .archives
@@ -869,7 +938,7 @@ fn check_manifest_apps(
         }
         matched += 1;
     }
-    if matched == expected {
+    if matched == tags.complete_apps {
         ManifestAppsCheck::Complete
     } else {
         ManifestAppsCheck::MalformedOrCountMismatch
@@ -879,10 +948,10 @@ fn check_manifest_apps(
 pub(crate) fn run_matches_manifest_apps(
     run: &GroupedRun,
     manifest: &Manifest,
-    expected: usize,
+    tags: &repo::ConfigSummaryTags,
 ) -> bool {
     matches!(
-        check_manifest_apps(run, manifest, expected),
+        check_manifest_apps(run, manifest, tags),
         ManifestAppsCheck::Complete
     )
 }
@@ -930,7 +999,7 @@ pub(crate) fn verify_repo_runs(
             continue;
         };
         match read_manifest_from_repo(restic, config, repo_arg, &cfg.id, &group.time, interrupt) {
-            Ok(manifest) => match check_manifest_apps(group, &manifest, tags.complete_apps) {
+            Ok(manifest) => match check_manifest_apps(group, &manifest, tags) {
                 ManifestAppsCheck::Complete => {}
                 ManifestAppsCheck::MissingApp(app) => {
                     run.health = RunHealth::Incomplete;

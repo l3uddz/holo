@@ -265,6 +265,10 @@ pub(crate) struct GroupedRun {
     pub config: Option<Snapshot>,
     /// Parsed summary tags from `config` (None if missing or unreadable).
     pub config_tags: Option<ConfigSummaryTags>,
+    /// Any additional promoted `kind:config` snapshots sharing `(host, time)`
+    /// (kept separate from `pending_configs` so routine cleanup never deletes
+    /// conflicting promoted snapshots; only forgotten when the run itself expires).
+    pub extra_configs: Vec<Snapshot>,
     /// Any `state:pending` `kind:config` snapshots for this run (cleaned up
     /// during maintenance/forget; ignored when `config` is present).
     pub pending_configs: Vec<Snapshot>,
@@ -330,12 +334,13 @@ impl GroupedRun {
         modes
     }
 
-    /// All `kind:config` snapshot IDs (promoted + any redundant pending ones)
-    /// to forget in Phase 1 (unpublish first).
+    /// All `kind:config` snapshot IDs (promoted, extra promoted siblings, and
+    /// any redundant pending ones) to forget in Phase 1 (unpublish first).
     pub(crate) fn config_snapshot_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .config
             .iter()
+            .chain(&self.extra_configs)
             .chain(&self.pending_configs)
             .map(|snap| snap.id.clone())
             .collect();
@@ -393,6 +398,7 @@ pub(crate) fn group_snapshots(snapshots: Vec<Snapshot>) -> Vec<GroupedRun> {
             time: run_time.to_owned(),
             config: None,
             config_tags: None,
+            extra_configs: Vec::new(),
             pending_configs: Vec::new(),
             apps: Vec::new(),
         });
@@ -411,7 +417,7 @@ fn insert_snapshot(group: &mut GroupedRun, snap: Snapshot) {
             group.config_tags = parse_config_summary_tags(&snap);
             group.config = Some(snap);
         } else {
-            group.pending_configs.push(snap);
+            group.extra_configs.push(snap);
         }
     } else if snap.has_tag(TAG_KIND_APP)
         && let Some(app_raw) = snap.tag_value("app:")
@@ -512,8 +518,10 @@ pub(crate) fn classify_upload_apps(
     let Some(remote) = remote else {
         return UploadPlace::LocalOnly;
     };
-    let has_any =
-        remote.config.is_some() || !remote.pending_configs.is_empty() || !remote.apps.is_empty();
+    let has_any = remote.config.is_some()
+        || !remote.extra_configs.is_empty()
+        || !remote.pending_configs.is_empty()
+        || !remote.apps.is_empty();
     if !has_any {
         return UploadPlace::LocalOnly;
     }

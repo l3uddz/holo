@@ -4195,6 +4195,48 @@ fn mirrored_create_expiry_dump_error_keeps_older_run_on_remote() {
         .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
         .assert()
         .success();
+
+    // Also verify `backup upload` with a failed remote manifest dump suppresses
+    // local expiry too so FIRST_RUN remains readable locally.
+    assert_upload_remote_dump_error_keeps_local_copy(&fx, &first_remote_cfg);
+}
+
+fn assert_upload_remote_dump_error_keeps_local_copy(fx: &Fixture, first_remote_cfg: &str) {
+    let wrapper = fx.path("bin/restic");
+    let hits2 = fx.path("upload-remote-dump-hits");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {first_remote_cfg} /manifest.toml \"*)\n\
+                 echo x >> \"{}\"\n\
+                 echo 'simulated upload remote dump error' >&2\n\
+                 exit 1 ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            hits2.display(),
+            restic_bin().display()
+        ),
+    );
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "5")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let up_err = String::from_utf8_lossy(&up.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(up.status.code(), Some(1), "{up_err}");
+    assert!(
+        up_err.contains("simulated upload remote dump error"),
+        "{up_err}"
+    );
+    fx.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
 }
 
 #[test]
@@ -4340,6 +4382,207 @@ fn unreadable_prior_manifest_still_allows_new_local_backup() {
         .args(["backup", "show", FIRST_RUN, "--json"])
         .assert()
         .success();
+}
+
+#[test]
+fn tampered_local_state_tag_cannot_overwrite_remote_or_displace_healthy_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .env("FAKE_FAILED_APP", "alpha")
+        .assert()
+        .code(1);
+
+    // Tamper ONLY the newer local config's state tag from failed:1 -> complete.
+    let second_local_cfg = find_run_config_snapshot_id(&fx, &fx.local_repo(), SECOND_RUN);
+    fx.restic_raw(
+        &fx.local_repo(),
+        &[
+            "tag",
+            &second_local_cfg,
+            "--remove",
+            "state:failed:1",
+            "--add",
+            "state:complete",
+        ],
+    );
+
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert_eq!(up.status.code(), Some(1), "{stderr}");
+    fx.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+    let remote_second: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "show", SECOND_RUN, "--remote", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(remote_second["state"], "failed: 1");
+}
+
+#[test]
+fn conflicting_canonical_config_ids_fail_closed_and_keep_both_promoted_siblings() {
+    let fx1 = Fixture::new();
+    fx1.remote_create_at(FIRST_RUN).assert().success();
+    let fx2 = Fixture::new();
+    fx2.create_at(FIRST_RUN).assert().success();
+
+    // Point fx2 at fx1's remote (two distinct config-only runs sharing host + timestamp).
+    fx2.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = alias\nremote = {}/remote\n",
+            fx1.path("").display()
+        ),
+    );
+    let up = fx2.remote().args(["backup", "upload"]).output().unwrap();
+    let up_err = String::from_utf8_lossy(&up.stderr);
+    assert_eq!(up.status.code(), Some(1), "{up_err}");
+    assert!(up_err.contains("conflicting with local"), "{up_err}");
+    fx1.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+    fx2.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+
+    // Combine both distinct promoted configs into fx2's local repo, then create
+    // a newer run with keep_local=5: routine maintenance must keep both siblings.
+    let cfg1 = find_run_config_snapshot_id(&fx1, &fx1.local_repo(), FIRST_RUN);
+    let pass_file = fx2.path("copy-pass");
+    fs::write(&pass_file, format!("{RESTIC_PASS}\n")).unwrap();
+    let copy_out = Command::new(restic_bin())
+        .args([
+            "-r",
+            &fx2.local_repo().display().to_string(),
+            "--password-file",
+            &pass_file.display().to_string(),
+            "copy",
+            "--from-repo",
+            &fx1.local_repo().display().to_string(),
+            "--from-password-file",
+            &pass_file.display().to_string(),
+            &cfg1,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        copy_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy_out.stderr)
+    );
+    fx2.create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "5")
+        .assert()
+        .success();
+    let snaps: serde_json::Value =
+        serde_json::from_str(&fx2.restic_raw(&fx2.local_repo(), &["snapshots", "--json"])).unwrap();
+    let promoted_first_configs = snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == &format!("run:{FIRST_RUN}"))
+                && tags.iter().any(|t| t == "kind:config")
+                && !tags.iter().any(|t| t == "state:pending")
+        })
+        .count();
+    assert_eq!(promoted_first_configs, 2);
+}
+
+#[test]
+fn remote_tag_repair_runs_prune_before_clearing_prune_pending() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+
+    // Alter ONLY the remote `bytes:` tag (no expired runs, remote_prune_pending=false).
+    let remote_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    let cfg = remote_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "kind:config")
+        })
+        .unwrap();
+    let cfg_id = cfg["id"].as_str().unwrap();
+    let old_bytes = cfg["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|t| t.as_str().filter(|s| s.starts_with("bytes:")))
+        .unwrap();
+    fx.restic_raw(
+        &fx.remote_repo("host"),
+        &[
+            "tag",
+            cfg_id,
+            "--remove",
+            old_bytes,
+            "--add",
+            "bytes:999999999",
+        ],
+    );
+
+    let log = fx.path("restic-cmds.log");
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             exec \"{}\" \"$@\"\n",
+            log.display(),
+            restic_bin().display()
+        ),
+    );
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
+    fs::remove_file(&wrapper).unwrap();
+
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.contains(" forget "),
+        "expected repair forget: {trace}"
+    );
+    assert!(trace.contains(" copy "), "expected repair copy: {trace}");
+    assert!(
+        trace.contains(" prune "),
+        "expected prune after repair forget: {trace}"
+    );
 }
 
 fn ls_all_json(fx: &Fixture) -> serde_json::Value {
