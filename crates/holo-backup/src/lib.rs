@@ -5,6 +5,7 @@ mod archive;
 mod bridge;
 mod combined;
 mod config_archive;
+mod exclude_walk;
 mod extract;
 mod helper;
 mod inspect;
@@ -17,7 +18,9 @@ mod rclone;
 mod remote;
 mod repo;
 mod restic;
+mod restic_helper;
 mod restore;
+mod restore_post;
 mod retention;
 mod rules;
 mod run;
@@ -159,6 +162,15 @@ enum HelperCommand {
     Remove {
         path: PathBuf,
     },
+    RemoveEmpty {
+        path: PathBuf,
+    },
+    ResticBackup,
+    ResticRestore,
+    ResticBridge {
+        socket: PathBuf,
+        sentinel: String,
+    },
     NocowScan {
         bind_source: PathBuf,
         target: PathBuf,
@@ -234,12 +246,7 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
                 &rules::matcher(exclude.iter().map(String::as_str))?,
                 std::io::stdout().lock(),
             )?;
-            writeln!(
-                std::io::stderr().lock(),
-                "{}{}",
-                helper::RESULT_PREFIX,
-                serde_json::to_string(&stats)?
-            )?;
+            write_helper_result(&stats)?;
         }
         HelperCommand::Extract {
             dest,
@@ -263,32 +270,24 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
         }
         HelperCommand::Exchange { stage, live, old } => extract::exchange(&stage, &live, &old)?,
         HelperCommand::Remove { path } => extract::remove(&path)?,
+        HelperCommand::RemoveEmpty { path } => restore_post::remove_empty_wrapper(&path)?,
+        HelperCommand::ResticBackup => return restic_helper::run_backup(),
+        HelperCommand::ResticRestore => return restic_helper::run_restore(),
+        HelperCommand::ResticBridge { socket, sentinel } => bridge::run_client(&socket, &sentinel)?,
         HelperCommand::NocowScan {
             bind_source,
             target,
-        } => {
-            let report = nocow::scan_target(&bind_source, &target)?;
-            writeln!(
-                std::io::stderr().lock(),
-                "{}{}",
-                helper::RESULT_PREFIX,
-                serde_json::to_string(&report)?
-            )?;
-        }
+        } => write_helper_result(&nocow::scan_target(&bind_source, &target)?)?,
         HelperCommand::NocowCopy {
             bind_source,
             live,
             stage,
-        } => {
-            let stats =
-                nocow::copy_target(&bind_source, &live, &stage, &mut std::io::stdout().lock())?;
-            writeln!(
-                std::io::stderr().lock(),
-                "{}{}",
-                helper::RESULT_PREFIX,
-                serde_json::to_string(&stats)?
-            )?;
-        }
+        } => write_helper_result(&nocow::copy_target(
+            &bind_source,
+            &live,
+            &stage,
+            &mut std::io::stdout().lock(),
+        )?)?,
         HelperCommand::NocowSwap {
             bind_source,
             live,
@@ -296,27 +295,39 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
             old_slot,
             time,
             fingerprint,
-        } => {
-            match nocow::swap_target(&bind_source, &live, &stage, &old_slot, &time, &fingerprint) {
-                Ok(result) => {
-                    writeln!(
-                        std::io::stderr().lock(),
-                        "{}{}",
-                        helper::RESULT_PREFIX,
-                        serde_json::to_string(&result)?
-                    )?;
-                }
-                Err(nocow::SwapError::PreExchange(err)) => {
-                    writeln!(
-                        std::io::stderr().lock(),
-                        "{}{err:#}",
-                        helper::PRE_EXCHANGE_PREFIX
-                    )?;
-                    return Err(err);
-                }
-                Err(nocow::SwapError::PostExchange(err)) => return Err(err),
-            }
-        }
+        } => run_nocow_swap(&bind_source, &live, &stage, &old_slot, &time, &fingerprint)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_helper_result(value: &impl serde::Serialize) -> Result<()> {
+    writeln!(
+        std::io::stderr().lock(),
+        "{}{}",
+        helper::RESULT_PREFIX,
+        serde_json::to_string(value)?
+    )?;
+    Ok(())
+}
+
+fn run_nocow_swap(
+    bind_source: &std::path::Path,
+    live: &std::path::Path,
+    stage: &std::path::Path,
+    old_slot: &std::path::Path,
+    time: &str,
+    fingerprint: &str,
+) -> Result<()> {
+    match nocow::swap_target(bind_source, live, stage, old_slot, time, fingerprint) {
+        Ok(result) => write_helper_result(&result),
+        Err(nocow::SwapError::PreExchange(err)) => {
+            writeln!(
+                std::io::stderr().lock(),
+                "{}{err:#}",
+                helper::PRE_EXCHANGE_PREFIX
+            )?;
+            Err(err)
+        }
+        Err(nocow::SwapError::PostExchange(err)) => Err(err),
+    }
 }

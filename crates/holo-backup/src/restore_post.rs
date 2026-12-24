@@ -1,0 +1,311 @@
+//! Post-restore and pre-restore helpers for Restic app restoration:
+//! - verified btrfs `holo.btrfs.nocow` (`+C`) directory pre-creation
+//! - UID/GID remapping preserving `security.capability`, setuid/setgid, and timestamps
+//! - non-recursive `rmdir` cleanup of post-exchange wrapper directories
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+use rustix::fs::{
+    self as at, AtFlags, CWD, Gid, Mode, OFlags, Timespec, Timestamps, Uid, XattrFlags,
+};
+
+use crate::extract::{Owner, Remap};
+use crate::restic::LsNode;
+use crate::xattr;
+
+/// Filters declared `holo.btrfs.nocow` relative paths against the actual
+/// snapshot entries from `restic ls --no-lock --json`, keeping only paths that
+/// exist as real directories (`kind == "dir"`) under `app_root`.
+#[allow(dead_code)]
+pub(crate) fn verified_nocow_dirs(
+    app_root: &str,
+    nodes: &[LsNode],
+    declared: &[PathBuf],
+) -> Vec<PathBuf> {
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let root = app_root.trim_end_matches('/');
+    let prefix = format!("{root}/");
+    let dirs: BTreeSet<PathBuf> = nodes
+        .iter()
+        .filter(|node| node.kind == "dir")
+        .filter_map(|node| {
+            if node.path == root {
+                Some(PathBuf::from("."))
+            } else {
+                node.path.strip_prefix(&prefix).map(PathBuf::from)
+            }
+        })
+        .collect();
+    declared
+        .iter()
+        .filter(|rel| dirs.contains(*rel))
+        .cloned()
+        .collect()
+}
+
+/// Pre-creates verified `holo.btrfs.nocow` directories under `<wrap>/apps/<app>`
+/// and marks them `+C` before `restic restore` extracts files into them.
+#[allow(dead_code)]
+pub(crate) fn prepare_nocow_dirs(
+    wrap_dir: &Path,
+    app_name: &str,
+    verified_rel_dirs: &[PathBuf],
+) -> Result<()> {
+    if verified_rel_dirs.is_empty() || !holo_sys::btrfs::is_btrfs_path(wrap_dir).unwrap_or(false) {
+        return Ok(());
+    }
+    let app_root = wrap_dir.join("apps").join(app_name);
+    fs::create_dir_all(&app_root)
+        .with_context(|| format!("create restore app root {}", app_root.display()))?;
+    for rel in verified_rel_dirs {
+        let target = if rel == Path::new(".") {
+            app_root.clone()
+        } else {
+            let full = app_root.join(rel);
+            fs::create_dir_all(&full)
+                .with_context(|| format!("create nodatacow restore dir {}", full.display()))?;
+            full
+        };
+        set_dir_nocow(&target)?;
+    }
+    Ok(())
+}
+
+fn set_dir_nocow(path: &Path) -> Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = at::openat(CWD, path, flags, Mode::empty())
+        .with_context(|| format!("open {} to set nodatacow", path.display()))?;
+    holo_sys::btrfs::set_nocow(fd.as_fd())
+        .with_context(|| format!("set nodatacow on {}", path.display()))?;
+    Ok(())
+}
+
+struct SavedDirTimes {
+    path: PathBuf,
+    atime: Timespec,
+    mtime: Timespec,
+}
+
+/// Remaps recorded `from.uid -> to.uid` and `from.gid -> to.gid` across
+/// `app_root` (keeping root `0` and all other owners unchanged), preserving
+/// `security.capability`, setuid/setgid mode bits, and exact `atime`/`mtime`.
+#[allow(dead_code)]
+pub(crate) fn remap_owners(app_root: &Path, remap: Remap) -> Result<()> {
+    if remap.from == remap.to {
+        return Ok(());
+    }
+    let mut dirs = Vec::new();
+    remap_entry(app_root, remap, &mut dirs)?;
+    walk_remap_dir(app_root, remap, &mut dirs)?;
+    for dir in dirs.into_iter().rev() {
+        apply_times(&dir.path, dir.atime, dir.mtime)?;
+    }
+    Ok(())
+}
+
+fn walk_remap_dir(dir: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+        let path = entry.path();
+        let is_dir = remap_entry(&path, remap, dirs)?;
+        if is_dir {
+            walk_remap_dir(&path, remap, dirs)?;
+        }
+    }
+    Ok(())
+}
+
+fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Result<bool> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    let is_dir = meta.is_dir();
+    let is_symlink = meta.file_type().is_symlink();
+    let atime = Timespec {
+        tv_sec: meta.atime(),
+        tv_nsec: meta.atime_nsec(),
+    };
+    let mtime = Timespec {
+        tv_sec: meta.mtime(),
+        tv_nsec: meta.mtime_nsec(),
+    };
+    let owner = map_owner_ids(meta.uid(), meta.gid(), remap);
+    if (owner.uid, owner.gid) != (meta.uid(), meta.gid()) {
+        let cap = if is_symlink {
+            None
+        } else {
+            xattr::read_xattr_value(path, "security.capability")?
+        };
+        at::chownat(
+            CWD,
+            path,
+            Some(Uid::from_raw(owner.uid)),
+            Some(Gid::from_raw(owner.gid)),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .with_context(|| format!("remap owner of {}", path.display()))?;
+        if !is_symlink {
+            let mode = Mode::from_raw_mode(meta.mode() & 0o7777);
+            at::chmodat(CWD, path, mode, AtFlags::empty())
+                .with_context(|| format!("restore mode of {}", path.display()))?;
+            if let Some(cap_bytes) = cap {
+                at::lsetxattr(path, "security.capability", &cap_bytes, XattrFlags::empty())
+                    .with_context(|| {
+                        format!("restore security.capability of {}", path.display())
+                    })?;
+            }
+        }
+        if !is_dir {
+            apply_times(path, atime, mtime)?;
+        }
+    }
+    if is_dir {
+        dirs.push(SavedDirTimes {
+            path: path.to_path_buf(),
+            atime,
+            mtime,
+        });
+    }
+    Ok(is_dir)
+}
+
+fn map_owner_ids(uid: u32, gid: u32, remap: Remap) -> Owner {
+    Owner {
+        uid: if uid != 0 && uid == remap.from.uid {
+            remap.to.uid
+        } else {
+            uid
+        },
+        gid: if gid != 0 && gid == remap.from.gid {
+            remap.to.gid
+        } else {
+            gid
+        },
+    }
+}
+
+fn apply_times(path: &Path, atime: Timespec, mtime: Timespec) -> Result<()> {
+    at::utimensat(
+        CWD,
+        path,
+        &Timestamps {
+            last_access: atime,
+            last_modification: mtime,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .with_context(|| format!("restore timestamps of {}", path.display()))
+}
+
+/// Removes an empty restore wrapper (`<wrap>/apps` and `<wrap>`) strictly via
+/// non-recursive `rmdir`. If post-exchange renaming failed and original live
+/// data still lives inside `<wrap>/apps/<app>`, `rmdir` refuses to delete it.
+#[allow(dead_code)]
+pub(crate) fn remove_empty_wrapper(wrap_dir: &Path) -> Result<()> {
+    let apps_dir = wrap_dir.join("apps");
+    if apps_dir.exists() {
+        fs::remove_dir(&apps_dir)
+            .with_context(|| format!("remove empty restore dir {}", apps_dir.display()))?;
+    }
+    if wrap_dir.exists() {
+        fs::remove_dir(wrap_dir)
+            .with_context(|| format!("remove empty restore wrapper {}", wrap_dir.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_nocow_dirs_skips_missing_and_symlink_entries() {
+        let nodes = vec![
+            LsNode {
+                path: "/apps/plex".into(),
+                kind: "dir".into(),
+            },
+            LsNode {
+                path: "/apps/plex/db".into(),
+                kind: "dir".into(),
+            },
+            LsNode {
+                path: "/apps/plex/link".into(),
+                kind: "symlink".into(),
+            },
+            LsNode {
+                path: "/apps/plex/file".into(),
+                kind: "file".into(),
+            },
+        ];
+        let declared = vec![
+            PathBuf::from("db"),
+            PathBuf::from("link"),
+            PathBuf::from("file"),
+            PathBuf::from("missing"),
+        ];
+        assert_eq!(
+            verified_nocow_dirs("/apps/plex", &nodes, &declared),
+            vec![PathBuf::from("db")]
+        );
+    }
+
+    #[test]
+    fn owner_mapping_remaps_only_matching_non_root_ids() {
+        let remap = Remap {
+            from: Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            to: Owner {
+                uid: 1001,
+                gid: 1002,
+            },
+        };
+        assert_eq!(
+            map_owner_ids(1000, 1000, remap),
+            Owner {
+                uid: 1001,
+                gid: 1002
+            }
+        );
+        assert_eq!(map_owner_ids(0, 0, remap), Owner { uid: 0, gid: 0 });
+        assert_eq!(
+            map_owner_ids(999, 1000, remap),
+            Owner {
+                uid: 999,
+                gid: 1002
+            }
+        );
+        assert_eq!(
+            map_owner_ids(1000, 500, remap),
+            Owner {
+                uid: 1001,
+                gid: 500
+            }
+        );
+    }
+
+    #[test]
+    fn remove_empty_wrapper_preserves_non_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrap = dir.path().join(".plex.restore-1");
+        let app = wrap.join("apps/plex");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("live.db"), b"precious").unwrap();
+
+        // Must refuse to delete non-empty wrapper holding swapped-out live data.
+        assert!(remove_empty_wrapper(&wrap).is_err());
+        assert_eq!(fs::read(app.join("live.db")).unwrap(), b"precious");
+
+        // Once moved aside, empty wrapper cleans up cleanly.
+        fs::remove_dir_all(&app).unwrap();
+        remove_empty_wrapper(&wrap).unwrap();
+        assert!(!wrap.exists());
+    }
+}

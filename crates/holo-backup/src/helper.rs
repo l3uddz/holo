@@ -17,6 +17,11 @@ use crate::apps::App;
 use crate::archive::Stats;
 use crate::extract::Remap;
 use crate::nocow::{CopyStats, ScanReport, SwapResult};
+use crate::restic::{self, BackupResult, EXIT_INCOMPLETE_BACKUP, Restic};
+use crate::restic_helper::{
+    BackupPayload, CONTAINER_BRIDGE_DIR, CONTAINER_CACHE, CONTAINER_HOLO, CONTAINER_REPO,
+    CONTAINER_RESTIC, CONTAINER_TMP, RestorePayload, WALK_WARNINGS_PREFIX,
+};
 use crate::restore::Paths;
 use crate::signals::{Interrupt, Ticket};
 use crate::{manifest, proc};
@@ -41,6 +46,43 @@ pub(crate) struct Archived {
 pub(crate) struct ExtractInput {
     pub file: File,
     pub size: u64,
+}
+
+/// Options for backing up one app through `__helper restic-backup`.
+#[allow(dead_code)]
+pub(crate) struct ResticBackupRequest<'a> {
+    pub app: &'a App,
+    pub source: &'a Path,
+    pub snapshot_mode: bool,
+    pub host: &'a str,
+    pub tags: Vec<String>,
+    pub parent: Option<String>,
+    pub local_repo: Option<&'a Path>,
+    pub bridge_dir: Option<&'a Path>,
+    pub temp_dir: &'a Path,
+    pub restic: &'a Restic,
+}
+
+/// Output of one `__helper restic-backup` container run.
+#[allow(dead_code)]
+pub(crate) struct ResticBackupOutput {
+    pub result: BackupResult,
+    pub walk_warnings: u64,
+}
+
+/// Options for restoring one app through `__helper restic-restore`.
+#[allow(dead_code)]
+pub(crate) struct ResticRestoreRequest<'a> {
+    pub data_dir: &'a Path,
+    pub app_name: &'a str,
+    pub snap_id: &'a str,
+    pub wrap_dir: &'a Path,
+    pub remap: Remap,
+    pub nocow_dirs: &'a [PathBuf],
+    pub exclude_btrfs_xattrs: bool,
+    pub local_repo: Option<&'a Path>,
+    pub bridge_dir: Option<&'a Path>,
+    pub restic: &'a Restic,
 }
 
 impl<'a> Helper<'a> {
@@ -431,6 +473,318 @@ impl<'a> Helper<'a> {
         self.run_restore_helper(&name, &mut command, "remove the old app folder", None)
     }
 
+    /// Removes an empty post-exchange restore wrapper via non-recursive `rmdir`.
+    #[allow(dead_code)]
+    pub(crate) fn remove_empty_wrapper(&self, data: &Path, wrap_dir: &Path) -> Result<()> {
+        let name = self.next_name();
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command
+            .arg("remove-empty")
+            .arg(wrap_dir)
+            .stdin(Stdio::null());
+        self.run_restore_helper(&name, &mut command, "remove empty restore wrapper", None)
+    }
+
+    /// Runs `restic backup` inside a `--network none` helper container with
+    /// dropped host UID/GID and ambient `CAP_DAC_READ_SEARCH`.
+    #[allow(dead_code)]
+    pub(crate) fn restic_backup(
+        &self,
+        req: &ResticBackupRequest<'_>,
+    ) -> Result<ResticBackupOutput> {
+        let name = self.next_name();
+        let app_root = format!("/apps/{}", req.app.name);
+        let mut command = self.restic_backup_command(&name, &app_root, req)?;
+        let payload = BackupPayload {
+            password: req.restic.password().to_owned(),
+            excludes: req
+                .app
+                .rules
+                .exclude
+                .iter()
+                .map(|r| r.pattern.clone())
+                .collect(),
+            host_uid: rustix::process::geteuid().as_raw(),
+            host_gid: rustix::process::getegid().as_raw(),
+            app_root: app_root.clone(),
+            snapshot_mode: req.snapshot_mode,
+            repo_arg: if req.bridge_dir.is_some() {
+                "rclone:bridge".to_owned()
+            } else {
+                CONTAINER_REPO.to_owned()
+            },
+            use_bridge: req.bridge_dir.is_some(),
+            host: req.host.to_owned(),
+            tags: req.tags.clone(),
+            parent: req.parent.clone(),
+        };
+        let (mut child, ticket) = self.spawn(&name, &mut command)?;
+        let stdin = child.stdin.take().context("backup helper stdin missing")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("backup helper stdout missing")?;
+        let progress = Progress::start(&req.app.name, Total::Unknown);
+        let (output, sent, mut parsed) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || send_json_stdin(stdin, &payload));
+            let reader = scope.spawn(|| restic::stream_backup_json(stdout, Some(&progress)));
+            let output = ticket.wait_with_output(child);
+            let sent = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("backup payload writer failed"))?;
+            let parsed = reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("backup progress reader failed"))?;
+            Ok::<_, anyhow::Error>((output?, sent, parsed))
+        })?;
+        drop(progress);
+        self.interrupt.check()?;
+        let code = output.status.code().unwrap_or(1);
+        let walk_warnings = emit_backup_helper_stderr(
+            self.config,
+            self.extra_mask,
+            req.restic.password(),
+            &output.stderr,
+            &app_root,
+            &req.app.source,
+        );
+        if code != 0 && code != EXIT_INCOMPLETE_BACKUP {
+            let err = check_restic_helper_failure(
+                &output,
+                self.config,
+                self.extra_mask,
+                req.restic.password(),
+                &app_root,
+                &req.app.source,
+            );
+            return Err(err);
+        }
+        sent?;
+        parsed.exit_code = code;
+        Ok(ResticBackupOutput {
+            result: parsed,
+            walk_warnings,
+        })
+    }
+
+    fn restic_backup_command(
+        &self,
+        name: &str,
+        app_root: &str,
+        req: &ResticBackupRequest<'_>,
+    ) -> Result<Command> {
+        let mut cmd = proc::docker(self.config);
+        cmd.args([
+            "run",
+            "--rm",
+            "-i",
+            "--pull",
+            "never",
+            "--log-driver",
+            "none",
+            "--network",
+            "none",
+            "--read-only",
+            "--user",
+            "0:0",
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "DAC_READ_SEARCH",
+            "--cap-add",
+            "SETUID",
+            "--cap-add",
+            "SETGID",
+            "--security-opt",
+            "no-new-privileges",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
+            "--label",
+            "holo.managed=true",
+            "--label",
+            "holo.helper=1",
+            "--name",
+            name,
+        ])
+        .arg("--mount")
+        .arg(mount_mapped(req.source, Path::new(app_root), true)?)
+        .arg("--mount")
+        .arg(mount_mapped(&self.exe, Path::new(CONTAINER_HOLO), true)?)
+        .arg("--mount")
+        .arg(mount_mapped(
+            req.restic.bin(),
+            Path::new(CONTAINER_RESTIC),
+            true,
+        )?)
+        .arg("--mount")
+        .arg(mount_mapped(
+            req.restic.cache_dir(),
+            Path::new(CONTAINER_CACHE),
+            false,
+        )?)
+        .arg("--mount")
+        .arg(mount_mapped(req.temp_dir, Path::new(CONTAINER_TMP), false)?);
+        if let Some(repo) = req.local_repo {
+            cmd.arg("--mount")
+                .arg(mount_mapped(repo, Path::new(CONTAINER_REPO), false)?);
+        }
+        if let Some(bridge_dir) = req.bridge_dir {
+            cmd.arg("--mount").arg(mount_mapped(
+                bridge_dir,
+                Path::new(CONTAINER_BRIDGE_DIR),
+                false,
+            )?);
+        }
+        cmd.args([
+            "--entrypoint",
+            CONTAINER_HOLO,
+            IMAGE,
+            "__helper",
+            "restic-backup",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        Ok(cmd)
+    }
+
+    /// Runs `restic restore` inside a `--network none` helper container,
+    /// restoring into `<wrap_dir>` and remapping owners/capabilities.
+    #[allow(dead_code)]
+    pub(crate) fn restic_restore(&self, req: &ResticRestoreRequest<'_>) -> Result<()> {
+        let name = self.next_name();
+        let mut command = self.restic_restore_command(&name, req)?;
+        let payload = RestorePayload {
+            password: req.restic.password().to_owned(),
+            repo_arg: if req.bridge_dir.is_some() {
+                "rclone:bridge".to_owned()
+            } else {
+                CONTAINER_REPO.to_owned()
+            },
+            use_bridge: req.bridge_dir.is_some(),
+            no_lock: req.local_repo.is_some(),
+            snap_id: req.snap_id.to_owned(),
+            wrap_dir: req.wrap_dir.to_path_buf(),
+            app_name: req.app_name.to_owned(),
+            from_uid: req.remap.from.uid,
+            from_gid: req.remap.from.gid,
+            to_uid: req.remap.to.uid,
+            to_gid: req.remap.to.gid,
+            nocow_dirs: req.nocow_dirs.to_vec(),
+            exclude_btrfs_xattrs: req.exclude_btrfs_xattrs,
+        };
+        let (mut child, ticket) = self.spawn(&name, &mut command)?;
+        let stdin = child.stdin.take().context("restore helper stdin missing")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("restore helper stdout missing")?;
+        let progress = Progress::start(req.app_name, Total::Unknown);
+        let (output, sent) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || send_json_stdin(stdin, &payload));
+            let reader = scope.spawn(|| restic::stream_restore_json(stdout, Some(&progress)));
+            let output = ticket.wait_with_output(child);
+            let sent = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("restore payload writer failed"))?;
+            let _ = reader.join();
+            Ok::<_, anyhow::Error>((output?, sent))
+        })?;
+        drop(progress);
+        self.interrupt.check()?;
+        sent?;
+        if !output.status.success() {
+            let msg = restic::sanitize(
+                self.config,
+                self.extra_mask,
+                req.restic.password(),
+                &helper_message(&output.stderr),
+            );
+            bail!(
+                "restore app {} failed ({}): {msg}",
+                req.app_name,
+                output.status
+            );
+        }
+        Ok(())
+    }
+
+    fn restic_restore_command(
+        &self,
+        name: &str,
+        req: &ResticRestoreRequest<'_>,
+    ) -> Result<Command> {
+        let mut cmd = proc::docker(self.config);
+        cmd.args([
+            "run",
+            "--rm",
+            "-i",
+            "--pull",
+            "never",
+            "--log-driver",
+            "none",
+            "--network",
+            "none",
+            "--read-only",
+            "--user",
+            "0:0",
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "CHOWN",
+            "--cap-add",
+            "DAC_OVERRIDE",
+            "--cap-add",
+            "FOWNER",
+            "--cap-add",
+            "FSETID",
+            "--cap-add",
+            "SETFCAP",
+            "--security-opt",
+            "no-new-privileges",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
+            "--label",
+            "holo.managed=true",
+            "--label",
+            "holo.helper=1",
+            "--name",
+            name,
+        ])
+        .arg("--mount")
+        .arg(mount(req.data_dir, false)?)
+        .arg("--mount")
+        .arg(mount_mapped(&self.exe, Path::new(CONTAINER_HOLO), true)?)
+        .arg("--mount")
+        .arg(mount_mapped(
+            req.restic.bin(),
+            Path::new(CONTAINER_RESTIC),
+            true,
+        )?);
+        if let Some(repo) = req.local_repo {
+            cmd.arg("--mount")
+                .arg(mount_mapped(repo, Path::new(CONTAINER_REPO), true)?);
+        }
+        if let Some(bridge_dir) = req.bridge_dir {
+            cmd.arg("--mount").arg(mount_mapped(
+                bridge_dir,
+                Path::new(CONTAINER_BRIDGE_DIR),
+                false,
+            )?);
+        }
+        cmd.args([
+            "--entrypoint",
+            CONTAINER_HOLO,
+            IMAGE,
+            "__helper",
+            "restic-restore",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        Ok(cmd)
+    }
+
     /// Removes a staging directory during error or interrupt cleanup,
     /// bypassing `self.interrupt.cancelled()` so root-owned `.restore-*`
     /// folders are cleaned up even after Ctrl-C or SIGTERM.
@@ -516,26 +870,88 @@ fn send_archive(file: File, stdin: ChildStdin, progress: &Progress) -> Result<()
 }
 
 fn mount(path: &Path, readonly: bool) -> Result<OsString> {
-    let path = path.as_os_str().as_bytes();
-    ensure!(!path.contains(&b':'), "cannot bind a path containing ':'");
-    // Docker parses --mount as CSV. Keep the original path bytes.
-    let mut escaped = Vec::with_capacity(path.len());
-    for &byte in path {
-        escaped.push(byte);
-        if byte == b'"' {
+    mount_mapped(path, path, readonly)
+}
+
+fn mount_mapped(source: &Path, target: &Path, readonly: bool) -> Result<OsString> {
+    let escape = |path: &Path| -> Result<OsString> {
+        let bytes = path.as_os_str().as_bytes();
+        ensure!(!bytes.contains(&b':'), "cannot bind a path containing ':'");
+        let mut escaped = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
             escaped.push(byte);
+            if byte == b'"' {
+                escaped.push(byte);
+            }
         }
-    }
-    let escaped = OsString::from_vec(escaped);
+        Ok(OsString::from_vec(escaped))
+    };
     let mut mount = OsString::from("type=bind,\"source=");
-    mount.push(&escaped);
+    mount.push(escape(source)?);
     mount.push("\",\"target=");
-    mount.push(&escaped);
+    mount.push(escape(target)?);
     mount.push("\"");
     if readonly {
         mount.push(",readonly");
     }
     Ok(mount)
+}
+
+fn send_json_stdin<T: serde::Serialize>(mut stdin: ChildStdin, payload: &T) -> Result<()> {
+    let encoded = serde_json::to_vec(payload).context("encode helper payload")?;
+    match stdin.write_all(&encoded) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err).context("write helper payload to stdin"),
+    }
+}
+
+fn emit_backup_helper_stderr(
+    config: &Config,
+    extra_mask: Option<&Config>,
+    password: &str,
+    stderr: &[u8],
+    app_root: &str,
+    live_source: &Path,
+) -> u64 {
+    let mut walk_warnings = 0u64;
+    let live = live_source.display().to_string();
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if let Some(count) = line.strip_prefix(WALK_WARNINGS_PREFIX) {
+            walk_warnings = count.trim().parse().unwrap_or(0);
+            continue;
+        }
+        let cleaned = holo_log::strip_icon(line);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let rewritten = cleaned.replace(app_root, &live);
+        let masked = restic::sanitize(config, extra_mask, password, &rewritten);
+        warn!("{masked}");
+    }
+    walk_warnings
+}
+
+fn check_restic_helper_failure(
+    output: &Output,
+    config: &Config,
+    extra_mask: Option<&Config>,
+    password: &str,
+    app_root: &str,
+    live_source: &Path,
+) -> anyhow::Error {
+    let raw = helper_message(&output.stderr);
+    let rewritten = raw.replace(app_root, &live_source.display().to_string());
+    let masked = restic::sanitize(config, extra_mask, password, &rewritten);
+    if output.status.code() == Some(255)
+        && masked.contains("exec ")
+        && masked.contains("no such file or directory")
+    {
+        return anyhow::anyhow!(
+            "the backup helper could not run holo or restic; use the static release binaries"
+        );
+    }
+    anyhow::anyhow!("the backup helper failed ({}): {masked}", output.status)
 }
 
 fn save_stream(
