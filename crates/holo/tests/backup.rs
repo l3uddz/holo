@@ -6412,7 +6412,8 @@ fn restore_dry_run_prints_plan_with_sizes_before_space_error_and_real_restore_wr
     );
     assert_plan_before_space_error(&combined_err, &["restore alpha (", "restore beta ("]);
     assert!(
-        combined_err.contains("restore one app at a time with --discard-old"),
+        combined_err.contains("restore one app at a time with --discard-old")
+            && !combined_err.contains("--config"),
         "{combined_err}"
     );
 
@@ -6468,8 +6469,59 @@ fn restore_dry_run_prints_plan_with_sizes_before_space_error_and_real_restore_wr
         "real restore must not create config.toml.replaced-* when space check fails"
     );
 
+    // Differing current `data_dir` or unregistered stacks require `--config` first.
+    assert_config_first_space_hints(&fx);
+
     // Without live folders, hints omit `--discard-old` and live-folder advice.
     assert_absent_live_space_hints(&fx);
+}
+
+fn assert_config_first_space_hints(fx: &Fixture) {
+    let root = fx.0.root().display();
+    let orig_cfg = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    let other_apps = fx.path("other-apps");
+    fs::create_dir_all(&other_apps).unwrap();
+    // Same registered stack, different current `data_dir`: full preview plans
+    // against archived `data_dir`, so per-app restores need `--config` first.
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{root}/other-apps\"\n\
+             backup_dir = \"{root}/backups\"\n\
+             [stacks]\n\
+             media = \"{root}/stack\"\n"
+        ),
+    );
+    let diff_dir = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "--overwrite-config", "--dry-run"],
+    );
+    assert!(
+        diff_dir.contains("restore config first with --config"),
+        "differing data_dir must require --config first:\n{diff_dir}"
+    );
+
+    // Same `data_dir`, unregistered stack: per-app restores also need `--config` first.
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{root}/apps\"\n\
+             backup_dir = \"{root}/backups\"\n"
+        ),
+    );
+    let unregistered = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "--overwrite-config", "--dry-run"],
+    );
+    assert!(
+        unregistered.contains("restore config first with --config"),
+        "unregistered stack must require --config first:\n{unregistered}"
+    );
+    fx.write("config/config.toml", &orig_cfg);
 }
 
 fn assert_absent_live_space_hints(fx: &Fixture) {

@@ -710,9 +710,11 @@ Each restore lists leftover folders in `data_dir`:
   (`backup_keep_local = 0`).
 - If `holo restore` reports `not enough free space in data_dir`:
   - When live app folders exist and each app fits individually, restore one app
-    at a time with `--discard-old` (on a new host without registered stacks,
-    run `holo restore <run> --config` first). When no live folders exist,
-    `--discard-old` frees nothing — free space in `data_dir` first.
+    at a time with `--discard-old` (on a new host without registered stacks, or
+    when the backup uses a different `data_dir`, run
+    `holo restore <run> --config` first — adding `--overwrite-config` if
+    `config.toml` already differs). When no live folders exist, `--discard-old`
+    frees nothing — free space in `data_dir` first.
   - When a single app exceeds free space beside its live folder, first verify
     the exact repository you plan to restore from (`holo backup verify
     --read-data`, passing `--remote` and `--host <host>` when restoring from a

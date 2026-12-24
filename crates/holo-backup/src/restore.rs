@@ -921,8 +921,9 @@ fn plan_apps(
     let free = manifest::free_space(data)?;
     let shortfall = if free < needed {
         let current_names = registered(current).unwrap_or_default();
+        let current_data = manifest::existing_prefix(&current.data_dir())?;
         let mut any_live = false;
-        let mut needs_config_first = false;
+        let mut needs_config_first = data != current_data;
         let mut oversized = Vec::new();
         for app in &apps {
             let has_live = extract::directory(&app.paths.live)?;
