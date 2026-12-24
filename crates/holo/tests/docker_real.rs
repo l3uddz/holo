@@ -2630,7 +2630,7 @@ fn verify_real_btrfs_low_space_refusal(
 
 /// Exercises real kernel `FICLONE` reflink-seeded restore inside
 /// `holo-helper:empty` on CI's 512 MiB loop-mounted btrfs image:
-/// restores a ~240 MiB incompressible app when free space is strictly smaller
+/// restores a ~260 MiB incompressible app when free space is strictly smaller
 /// than the app, verifies physical extent sharing via `btrfs filesystem du`,
 /// verifies `+C` DB non-sharing, same-size/same-mtime repair, type transitions,
 /// hardlinks, exclusions, helper-free `--dry-run`, and real low-space refusal.

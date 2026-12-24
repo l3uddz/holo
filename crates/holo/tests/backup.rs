@@ -7361,3 +7361,93 @@ fn assert_blocked_restic_receives_sigint(
         "{label}: containers must not be stopped:\n{docker_log}"
     );
 }
+
+#[test]
+fn btrfs_restore_dry_run_uses_shallow_app_root_ls_and_missing_app_hints_newest_run() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "2"])
+        .assert()
+        .success();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("stack/beta/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/deep/sub/file.bin", &"A".repeat(12 * 1024));
+    fx.write("apps/beta/data.bin", &"B".repeat(4 * 1024));
+    fx.create_at(FIRST_RUN).assert().success();
+    // Single-app backup leaves `latest` without `alpha`.
+    fx.create_at(SECOND_RUN).arg("beta").assert().success();
+
+    let missing_in_latest = fx
+        .holo()
+        .args(["restore", "latest", "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let missing_err = String::from_utf8_lossy(&missing_in_latest.stderr);
+    assert_eq!(missing_in_latest.status.code(), Some(1), "{missing_err}");
+    assert!(
+        missing_err.contains(&format!(
+            "app `alpha` was not in run {SECOND_RUN}; newest run with `alpha` is {FIRST_RUN}"
+        )),
+        "{missing_err}"
+    );
+
+    let never_backed_up = fx
+        .holo()
+        .args(["restore", "latest", "nope", "--dry-run"])
+        .output()
+        .unwrap();
+    let nope_err = String::from_utf8_lossy(&never_backed_up.stderr);
+    assert_eq!(never_backed_up.status.code(), Some(1), "{nope_err}");
+    assert!(
+        nope_err.contains(&format!("app `nope` was not in run {SECOND_RUN}"))
+            && !nope_err.contains("newest run with"),
+        "{nope_err}"
+    );
+
+    // Dry run on btrfs must verify `/apps/<app>` via shallow `restic ls ... /apps`
+    // without running a full recursive `restic ls`.
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+    let restic_log = fx.path("restic-argv.log");
+    let wrapper = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        restic_log.display(),
+        restic_bin().display()
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dry = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .args(["restore", FIRST_RUN, "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry.status.success(), "{dry_err}");
+    assert!(dry_err.contains("space unconfirmed for alpha"), "{dry_err}");
+
+    let logged = fs::read_to_string(&restic_log).unwrap();
+    let config_snap = logged
+        .lines()
+        .find_map(|line| {
+            line.strip_suffix(" /manifest.toml")
+                .and_then(|head| head.split_whitespace().last())
+        })
+        .unwrap();
+    let app_ls_calls: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.contains(" ls ") && !l.contains(config_snap))
+        .collect();
+    assert_eq!(
+        app_ls_calls.len(),
+        1,
+        "expected 1 shallow app ls call:\n{logged}"
+    );
+    assert!(
+        app_ls_calls[0].ends_with(" /apps") && !app_ls_calls[0].contains("--recursive"),
+        "expected non-recursive `restic ls ... /apps`, got: {}",
+        app_ls_calls[0]
+    );
+}

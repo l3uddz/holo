@@ -1413,6 +1413,49 @@ impl Restic {
         parse_ls_json(&output.stdout)
     }
 
+    /// Checks whether `/apps/<app_name>` exists as a directory in `snap_id`
+    /// without traversing into `/apps/<app_name>`'s subtree.
+    ///
+    /// Uses non-recursive `restic ls --no-lock --json <snap_id> /apps`, which
+    /// reads only `/` and `/apps` tree blobs instead of walking the full app
+    /// tree during planning or `--dry-run`.
+    pub(crate) fn has_app_root_dir(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        app_name: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<bool> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["ls", "--no-lock", "--json", snap_id, "/apps"]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status_stderr_only(config, "ls", &output)?;
+        let nodes = parse_ls_json(&output.stdout)?;
+        let expected = format!("/apps/{app_name}");
+        let matched = nodes
+            .iter()
+            .any(|node| node.path == expected && node.kind == "dir");
+        if !matched || !app_name.contains('\u{FFFD}') {
+            return Ok(matched);
+        }
+        let apps_tree = self.cat_json(
+            config,
+            repo,
+            &pass,
+            "tree",
+            &format!("{snap_id}:/apps"),
+            interrupt,
+        )?;
+        Ok(apps_tree
+            .nodes
+            .unwrap_or_default()
+            .into_iter()
+            .any(|entry| entry.name == app_name && entry.kind == "dir"))
+    }
+
     /// Lists every node under `app_root` with exact lossless raw path bytes.
     ///
     /// Uses `restic ls --no-lock --json` directly when no path contains U+FFFD.
