@@ -1532,10 +1532,9 @@ fn confirmed_remote_runs(
         if !remote_run.is_published() || remote_run.state() == repo::RunState::Incomplete {
             continue;
         }
-        let (synced, had_err) = if let Some(local_run) = local_groups
-            .iter()
-            .find(|local| local.host == remote_run.host && local.time == remote_run.time)
-        {
+        let (synced, had_err) = if let Some(local_run) = local_groups.iter().find(|local| {
+            local.host == remote_run.host && local.time == remote_run.time && local.config.is_some()
+        }) {
             let check = inspect_upload_status_cached(
                 restic,
                 config,

@@ -439,12 +439,12 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
     )
 }
 
-/// Masks all stored/overridden `holo env` secrets (from `config` and optional
-/// `extra_mask`), `password`, and any `RESTIC_PASSWORD` in one union-interval
-/// pass on the raw text FIRST (so stored URL secrets with query/userinfo are
-/// masked completely before URL redaction alters them), then scrubs raw
+/// Masks all stored/overridden `holo env` secrets (including rclone/Go
+/// password-redacted URL variants), `password`, `RESTIC_PASSWORD`, raw
 /// `rclone.conf` parse lines, Go `url.Parse` / SAS URL diagnostics, and
-/// credential-bearing URLs (userinfo, query strings, fragments).
+/// credential-bearing URLs in ONE union-interval pass computed over the
+/// original raw text so masking and URL/config redaction never disrupt each
+/// other.
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
@@ -462,46 +462,138 @@ pub(crate) fn sanitize(
     if !env_pass.is_empty() {
         secrets.push(&env_pass);
     }
-    let masked = holo_log::mask_text_with(text, &secrets);
-    let scrubbed_cfg = redact_rclone_config_error(&masked);
-    redact_urls(&scrubbed_cfg).into_owned()
+    let mut spans = Vec::new();
+    collect_secret_spans(text, &secrets, &mut spans);
+    collect_diagnostic_spans(text, &mut spans);
+    collect_url_spans(text, &mut spans);
+    apply_redaction_spans(text, spans)
 }
 
-fn redact_rclone_config_error(text: &str) -> std::borrow::Cow<'_, str> {
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains("could not parse line:")
-        && !lower.contains("failed to load config file")
-        && !lower.contains("failed to parse sas url:")
-        && !lower.contains("authorization:")
-        && !lower.contains("parse \"")
-        && !lower.contains("parse \\\"")
+struct RedactionSpan {
+    start: usize,
+    end: usize,
+    replacement: &'static str,
+}
+
+fn collect_secret_spans(text: &str, secrets: &[&str], spans: &mut Vec<RedactionSpan>) {
+    for &secret in secrets {
+        push_literal_spans(text, secret, spans);
+        for variant in derived_url_secret_variants(secret) {
+            push_literal_spans(text, &variant, spans);
+        }
+    }
+}
+
+fn push_literal_spans(text: &str, needle: &str, spans: &mut Vec<RedactionSpan>) {
+    if needle.is_empty() {
+        return;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(needle) {
+        let start = offset + rel;
+        spans.push(RedactionSpan {
+            start,
+            end: start + needle.len(),
+            replacement: "********",
+        });
+        let step = text[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+}
+
+/// Derives password-redacted and query-stripped variants of a stored URL secret
+/// so rclone/Go transformations (replacing passwords with `***`/`xxxxx` or
+/// appending path segments after the query) never expose stored URL path tokens.
+fn derived_url_secret_variants(secret: &str) -> Vec<String> {
+    let Some(sep) = secret.find("://") else {
+        return Vec::new();
+    };
+    let scheme = &secret[..sep + 3];
+    let body = &secret[sep + 3..];
+    let q_pos = body.find(['?', '#']).unwrap_or(body.len());
+    let base = &body[..q_pos];
+    let slash_pos = base.find('/').unwrap_or(base.len());
+    let authority = &base[..slash_pos];
+    let path = &base[slash_pos..];
+    let has_path = !path.is_empty() && path != "/";
+    let mut out = Vec::new();
+    if let Some(at_pos) = authority.rfind('@') {
+        let userinfo = &authority[..at_pos];
+        let host = &authority[at_pos + 1..];
+        if let Some((user, _)) = userinfo.split_once(':') {
+            out.push(format!("{scheme}{user}:***@{host}{path}"));
+            out.push(format!("{scheme}{user}:xxxxx@{host}{path}"));
+        }
+        out.push(format!("{scheme}***@{host}{path}"));
+        out.push(format!("{scheme}xxxxx@{host}{path}"));
+        if has_path {
+            out.push(format!("{scheme}{host}{path}"));
+        }
+    } else if q_pos < body.len() && has_path {
+        out.push(format!("{scheme}{base}"));
+    }
+    out
+}
+
+fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
+    let lower_all = text.to_ascii_lowercase();
+    if !lower_all.contains("could not parse line:")
+        && !lower_all.contains("failed to load config file")
+        && !lower_all.contains("failed to parse sas url:")
+        && !lower_all.contains("authorization:")
+        && !lower_all.contains("parse \"")
+        && !lower_all.contains("parse \\\"")
     {
-        return std::borrow::Cow::Borrowed(text);
+        return;
     }
-    let mut out = String::with_capacity(text.len());
+    let mut line_start = 0usize;
     for chunk in text.split_inclusive('\n') {
-        let (line, newline) = chunk.strip_suffix('\n').map_or((chunk, ""), |l| (l, "\n"));
-        out.push_str(&redact_rclone_config_line(line));
-        out.push_str(newline);
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        if let Some(span) = earliest_diagnostic_span(line_start, line) {
+            spans.push(span);
+        }
+        line_start += chunk.len();
     }
-    std::borrow::Cow::Owned(out)
 }
 
-fn redact_rclone_config_line(line: &str) -> std::borrow::Cow<'_, str> {
+fn earliest_diagnostic_span(line_start: usize, line: &str) -> Option<RedactionSpan> {
     let lower = line.to_ascii_lowercase();
+    let line_end = line_start + line.len();
+    let mut best: Option<(usize, RedactionSpan)> = None;
+    let mut consider = |trigger_pos: usize, span: RedactionSpan| {
+        if best
+            .as_ref()
+            .is_none_or(|(best_pos, _)| trigger_pos < *best_pos)
+        {
+            best = Some((trigger_pos, span));
+        }
+    };
     for needle in [
         "could not parse line:",
         "failed to parse sas url:",
         "authorization:",
     ] {
         if let Some(idx) = lower.find(needle) {
-            let end = idx + needle.len();
-            return std::borrow::Cow::Owned(format!("{} <redacted>", &line[..end]));
+            consider(
+                idx,
+                RedactionSpan {
+                    start: line_start + idx + needle.len(),
+                    end: line_end,
+                    replacement: " <redacted>",
+                },
+            );
         }
     }
     for parse_needle in ["parse \"", "parse \\\""] {
         if let Some(idx) = lower.find(parse_needle) {
-            return std::borrow::Cow::Owned(format!("{}parse <url redacted>", &line[..idx]));
+            consider(
+                idx,
+                RedactionSpan {
+                    start: line_start + idx,
+                    end: line_end,
+                    replacement: "parse <url redacted>",
+                },
+            );
         }
     }
     let load_needle = "failed to load config file";
@@ -510,34 +602,99 @@ fn redact_rclone_config_line(line: &str) -> std::borrow::Cow<'_, str> {
     {
         let prefix_end = start + load_needle.len() + rel_colon + 2;
         let reason = lower[prefix_end..].trim();
-        if !is_safe_rclone_config_reason(reason) {
-            return std::borrow::Cow::Owned(format!(
-                "{}invalid configuration (content redacted)",
-                &line[..prefix_end]
-            ));
+        if !is_safe_rclone_config_reason(reason) && !reason.starts_with("could not parse line:") {
+            consider(
+                start,
+                RedactionSpan {
+                    start: line_start + prefix_end,
+                    end: line_end,
+                    replacement: "invalid configuration (content redacted)",
+                },
+            );
         }
     }
-    std::borrow::Cow::Borrowed(line)
+    best.map(|(_, span)| span)
 }
 
-fn redact_urls(text: &str) -> std::borrow::Cow<'_, str> {
+fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
     if !text.contains("://") {
-        return std::borrow::Cow::Borrowed(text);
+        return;
     }
-    let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     while let Some(rel_sep) = text[cursor..].find("://") {
         let sep = cursor + rel_sep;
         let after_scheme = sep + 3;
         let scheme_start = find_scheme_start(text, cursor, sep);
-        out.push_str(&text[cursor..after_scheme]);
         let rest = &text[after_scheme..];
         let body_len = find_url_body_len(text, scheme_start, rest);
-        redact_url_body(&rest[..body_len], &mut out);
-        cursor = after_scheme + body_len;
+        push_url_body_spans(after_scheme, &rest[..body_len], spans);
+        // Advance past `://` (not `body_len`) so nested URLs inside a quoted
+        // string are also redacted.
+        cursor = after_scheme;
+    }
+}
+
+fn push_url_body_spans(body_start: usize, body: &str, spans: &mut Vec<RedactionSpan>) {
+    let q_pos = body.find(['?', '#']).unwrap_or(body.len());
+    let auth_and_path = &body[..q_pos];
+    let slash_pos = auth_and_path.find('/').unwrap_or(auth_and_path.len());
+    let authority = &auth_and_path[..slash_pos];
+    if let Some(at_pos) = authority.rfind('@')
+        && at_pos > 0
+    {
+        spans.push(RedactionSpan {
+            start: body_start,
+            end: body_start + at_pos,
+            replacement: "***",
+        });
+    }
+    if let Some(rest) = body.get(q_pos..) {
+        let replacement = if rest.starts_with('?') {
+            "?<redacted>"
+        } else if rest.starts_with('#') {
+            "#<redacted>"
+        } else {
+            return;
+        };
+        spans.push(RedactionSpan {
+            start: body_start + q_pos,
+            end: body_start + body.len(),
+            replacement,
+        });
+    }
+}
+
+fn apply_redaction_spans(text: &str, mut spans: Vec<RedactionSpan>) -> String {
+    spans.retain(|s| s.start < s.end);
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut merged: Vec<RedactionSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.start < last.end
+        {
+            let extends = span.end > last.end;
+            if extends {
+                last.end = span.end;
+            }
+            if extends || last.replacement == "********" || span.replacement == "********" {
+                last.replacement = "********";
+            }
+        } else {
+            merged.push(span);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for span in merged {
+        out.push_str(&text[cursor..span.start]);
+        out.push_str(span.replacement);
+        cursor = span.end;
     }
     out.push_str(&text[cursor..]);
-    std::borrow::Cow::Owned(out)
+    out
 }
 
 fn find_scheme_start(text: &str, min_start: usize, sep: usize) -> usize {
@@ -601,27 +758,6 @@ fn find_double_quoted_end(bytes: &[u8]) -> usize {
         i += 1;
     }
     bytes.len()
-}
-
-fn redact_url_body(body: &str, out: &mut String) {
-    let q_pos = body.find(['?', '#']).unwrap_or(body.len());
-    let auth_and_path = &body[..q_pos];
-    let slash_pos = auth_and_path.find('/').unwrap_or(auth_and_path.len());
-    let authority = &auth_and_path[..slash_pos];
-    if let Some(at_pos) = authority.rfind('@') {
-        out.push_str("***@");
-        out.push_str(&authority[at_pos + 1..]);
-    } else {
-        out.push_str(authority);
-    }
-    out.push_str(&auth_and_path[slash_pos..]);
-    if let Some(rest) = body.get(q_pos..) {
-        if rest.starts_with('?') {
-            out.push_str("?<redacted>");
-        } else if rest.starts_with('#') {
-            out.push_str("#<redacted>");
-        }
-    }
 }
 
 fn is_safe_rclone_config_reason(lower_reason: &str) -> bool {
@@ -2056,15 +2192,54 @@ mod tests {
     fn sanitize_masks_stored_url_secrets_before_url_redaction() {
         let dir = tempfile::tempdir().unwrap();
         let webhook = "https://discord.example.com:bad/api/webhooks/42/PATHTOKEN?wait=true";
+        let base_url = "https://127.0.0.1:1";
+        let userinfo_url = "https://user:pass@127.0.0.1:1/dav/PATHTOKEN987?wait=true";
         fs::write(
             dir.path().join("env.toml"),
-            format!("WEBHOOK = \"{webhook}\"\n"),
+            format!(
+                "BASE_URL = \"{base_url}\"\n\
+                 USERINFO_URL = \"{userinfo_url}\"\n\
+                 WEBHOOK = \"{webhook}\"\n"
+            ),
         )
         .unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
         let line = format!("Propfind \"{webhook}\": dial tcp");
-        let scrubbed = sanitize(&config, None, "", &line);
-        assert!(!scrubbed.contains("PATHTOKEN"), "{scrubbed}");
-        assert_eq!(scrubbed, "Propfind \"********\": dial tcp");
+        assert_eq!(
+            sanitize(&config, None, "", &line),
+            "Propfind \"********\": dial tcp"
+        );
+
+        // Stored base URL prefix must NOT disable query redaction on a longer URL.
+        let with_query = "Propfind \"https://127.0.0.1:1/dav?token=FAKEQUERY-1234/servers\": dial";
+        let scrubbed_q = sanitize(&config, None, "", with_query);
+        assert!(!scrubbed_q.contains("FAKEQUERY-1234"), "{scrubbed_q}");
+        assert_eq!(scrubbed_q, "Propfind \"********/dav?<redacted>\": dial");
+
+        // rclone password redaction (`***`) on a stored URL must still hide the path token.
+        let transformed =
+            "Propfind \"https://user:***@127.0.0.1:1/dav/PATHTOKEN987?wait=true/servers\": dial";
+        let scrubbed_t = sanitize(&config, None, "", transformed);
+        assert!(!scrubbed_t.contains("PATHTOKEN987"), "{scrubbed_t}");
+        assert!(!scrubbed_t.contains("wait=true"), "{scrubbed_t}");
+
+        // Embedded `authorization:` inside a Go `parse "..."` URL must pick the earlier boundary.
+        let embedded =
+            "Failed: parse \"https://user:FAKE-Aauthorization:FAKE-B@127.0.0.1:bad/dav\": invalid";
+        let scrubbed_e = sanitize(&config, None, "", embedded);
+        assert!(
+            !scrubbed_e.contains("FAKE-A") && !scrubbed_e.contains("FAKE-B"),
+            "{scrubbed_e}"
+        );
+        assert_eq!(scrubbed_e, "Failed: parse <url redacted>");
+
+        // Short stored secret (`a`) overlapping diagnostic phrases must not disable config redaction.
+        let short_dir = tempfile::tempdir().unwrap();
+        fs::write(short_dir.path().join("env.toml"), "SHORT = \"a\"\n").unwrap();
+        let short_cfg = Config::load_from(short_dir.path().join("config.toml"), |_| None).unwrap();
+        let cfg_err = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": could not parse line: RAWCRED99";
+        let scrubbed_short = sanitize(&short_cfg, None, "", cfg_err);
+        assert!(!scrubbed_short.contains("RAWCRED99"), "{scrubbed_short}");
     }
 }

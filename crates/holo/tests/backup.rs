@@ -5034,19 +5034,44 @@ fn rclone_backend_url_errors_redact_credentials_and_stored_url_secrets() {
             "https://user:SECa SECb@127.0.0.1:1/dav",
             &["SECa", "SECb"][..],
         ),
+        (
+            "https://user:FAKE-Aauthorization:FAKE-B@127.0.0.1:bad/dav",
+            &["FAKE-A", "FAKE-B"][..],
+        ),
     ];
     for (url, forbidden) in cases {
         assert_webdav_url_redacted(&fx, url, forbidden);
     }
 
-    // Stored `holo env` URL secret with token in path + query must be masked
-    // before URL redaction so the path token is never exposed.
-    let webhook = "https://discord.example.com:bad/api/webhooks/42/PATHTOKEN987?wait=true";
+    // Stored `holo env` base URL prefix must NOT break query redaction on a longer
+    // backend URL, and a valid unreachable WebDAV URL with userinfo + path token
+    // (where rclone masks `pass` to `***`) must still redact its stored path token.
+    let base_url = "https://127.0.0.1:1";
+    let userinfo_url = "https://user:wdsecpass@127.0.0.1:1/dav/PATHTOKEN987?wait=true";
+    let webhook = "https://discord.example.com:bad/api/webhooks/42/WEBHOOKTOK42?wait=true";
+    fx.holo()
+        .args(["env", "set", "BASE_URL", base_url])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["env", "set", "USERINFO_URL", userinfo_url])
+        .assert()
+        .success();
     fx.holo()
         .args(["env", "set", "WEBHOOK", webhook])
         .assert()
         .success();
-    assert_webdav_url_redacted(&fx, webhook, &["PATHTOKEN987"]);
+    assert_webdav_url_redacted(
+        &fx,
+        "https://127.0.0.1:1/dav?token=FAKEQUERY-1234",
+        &["FAKEQUERY-1234"],
+    );
+    assert_webdav_url_redacted(
+        &fx,
+        userinfo_url,
+        &["wdsecpass", "PATHTOKEN987", "wait=true"],
+    );
+    assert_webdav_url_redacted(&fx, webhook, &["WEBHOOKTOK42"]);
 }
 
 fn assert_webdav_url_redacted(fx: &Fixture, url: &str, forbidden: &[&str]) {
@@ -5061,6 +5086,10 @@ fn assert_webdav_url_redacted(fx: &Fixture, url: &str, forbidden: &[&str]) {
         let out = fx.remote().args(args).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{url}: {err}");
+        assert!(
+            err.contains("Failed to create file system"),
+            "expected rclone backend diagnostic for `{url}` ({args:?}): {err}"
+        );
         for secret in forbidden {
             assert!(
                 !err.contains(secret),
@@ -5200,6 +5229,42 @@ fn remote_tag_repair_reuses_pre_verified_remote_manifests_without_second_dump() 
         .args(["backup", "show", SECOND_RUN, "--remote", "--json"])
         .assert()
         .success();
+
+    // Codex R16 C1: if SECOND_RUN lost only its local config snapshot (interrupted
+    // local expiry leaving local app snapshots), remote manifest caching must still
+    // apply so SECOND_RUN's remote manifest is dumped only once across confirmation,
+    // pre-repair verification, and final expiry.
+    let fx2 = seed_two_mirrored_two_app_runs();
+    let _damaged_id2 = damage_remote_first_run_bytes_tag(&fx2);
+    let second_local_cfg = find_run_config_snapshot_id(&fx2, &fx2.local_repo(), SECOND_RUN);
+    fx2.restic_raw(&fx2.local_repo(), &["forget", &second_local_cfg]);
+    let second_remote_cfg2 =
+        find_run_config_snapshot_id(&fx2, &fx2.remote_repo("host"), SECOND_RUN);
+    let hits2 = fx2.path("second-remote-dump-hits-c1");
+    let wrapper2 = fx2.path("bin/restic");
+    common::write_executable(
+        &wrapper2,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {second_remote_cfg2} /manifest.toml \"*)\n\
+                 echo x >> \"{}\"\n\
+                 if [ \"$(wc -l < \"{}\")\" -eq 2 ]; then\n\
+                   echo 'simulated second remote dump failure' >&2\n\
+                   exit 1\n\
+                 fi ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            hits2.display(),
+            hits2.display(),
+            restic_bin().display()
+        ),
+    );
+    let up2 = fx2.remote().args(["backup", "upload"]).output().unwrap();
+    let orphan_err = String::from_utf8_lossy(&up2.stderr);
+    fs::remove_file(&wrapper2).unwrap();
+    assert_eq!(up2.status.code(), Some(0), "{orphan_err}");
+    assert_eq!(fs::read_to_string(&hits2).unwrap().lines().count(), 1);
 }
 
 #[test]
