@@ -654,6 +654,17 @@ restores app data.
   before extraction, and passes `--exclude-xattr btrfs.*` for that app so
   restored database files inherit `nodatacow` without `EINVAL` (non-nocow
   `btrfs.*` attributes on that app are not restored).
+- When restoring an app onto btrfs beside an existing live folder on the same
+  mount, holo seeds the staging folder with reflinks of non-empty regular files
+  present in both the snapshot and the live folder, then runs
+  `restic restore --overwrite always` without `--sparse`. Unchanged files share
+  on-disk extents and skip remote downloads even when free space covers a full
+  copy. Verified `holo.btrfs.nocow` directories and live `+C` files are never
+  reflinked, so running databases do not take copy-on-write splits. Unchanged
+  sparse files keep their holes through reflinks; newly written or modified
+  files are written dense (and on a `compress=` btrfs mount, Restic's
+  preallocation for multi-blob files may also leave newly written files
+  uncompressed).
 
 ## Replace files that exist
 
@@ -663,7 +674,10 @@ checks. Pass `--overwrite-config` to move existing copies aside under a
 
 An app restore keeps the previous app folder as `.<name>.replaced-<time>` and
 notes `old data is in <path>`. Pass `--discard-old` to remove it after the
-containers restart.
+containers restart. On btrfs, unchanged files in `<name>` and
+`.<name>.replaced-<time>` share extents, so deleting `.<name>.replaced-<time>`
+reclaims only the extents that changed rather than the folder's full apparent
+size.
 
 A restore stops the app's containers and restarts them afterward. If no
 container of an enabled app in an enabled stack was running, holo starts
@@ -709,6 +723,15 @@ Each restore lists leftover folders in `data_dir`:
   space, lower `backup_min_free`, or switch to direct-to-remote mode
   (`backup_keep_local = 0`).
 - If `holo restore` reports `not enough free space in data_dir`:
+  - On btrfs, an apps-only restore of one app beside an existing live folder
+    (for example, `holo restore <run> <app>`) defers space rejection until
+    after reflink seeding. With `--dry-run`, holo prints the plan, warns that
+    space is unconfirmed until live reuse is checked, and starts no helper
+    container. During the real restore, holo checks that Restic's estimated
+    logical restore size plus a safety reserve (`min(1 GiB, capacity / 100)`)
+    fits in free space after seeding; if not, it deletes the staging folder
+    before stopping any container. Full and multi-app restores still check
+    aggregate free space upfront.
   - When live app folders exist and each app fits individually, restore one app
     at a time with `--discard-old`. If you are splitting a full restore on a
     host without registered stacks or where the backup uses a different
@@ -717,8 +740,13 @@ Each restore lists leftover folders in `data_dir`:
     keeps the current `data_dir` and does not need `--config`. When no live
     folders exist, `--discard-old` frees nothing — free space in `data_dir`
     first.
-  - When a single app exceeds free space beside its live folder, first verify
-    the exact repository you plan to restore from (`holo backup verify
+  - When an oversized live app blocks a multi-app or full restore on btrfs,
+    restore that app individually (`holo restore <run> <app>`) to reuse
+    unchanged live data (running `holo restore <run> --config` first when
+    needed), and restore other apps separately.
+  - When a single app still exceeds free space (on non-btrfs, without a live
+    folder, or after reusing unchanged live data on btrfs), first verify the
+    exact repository you plan to restore from (`holo backup verify
     --read-data`, passing `--remote` and `--host <host>` when restoring from a
     remote or another host, or `restic -r <repo> check --read-data` for
     `--repo`). Stop the app's containers, move the live folder to another
