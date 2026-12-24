@@ -7363,20 +7363,51 @@ fn assert_blocked_restic_receives_sigint(
 }
 
 #[test]
-fn btrfs_restore_dry_run_uses_shallow_app_root_ls_and_missing_app_hints_newest_run() {
+fn btrfs_restore_dry_run_uses_cat_tree_app_root_and_missing_app_hints_newest_run() {
     let fx = Fixture::new();
     fx.holo()
-        .args(["config", "set", "backup_keep_local", "2"])
+        .args(["config", "set", "backup_keep_local", "3"])
         .assert()
         .success();
+    let escaped_app = "c\u{FFFD}\u{00A0}d";
     fx.write("stack/alpha/compose.yml", "services: {}\n");
     fx.write("stack/beta/compose.yml", "services: {}\n");
+    fx.write(
+        &format!("stack/{escaped_app}/compose.yml"),
+        "services: {}\n",
+    );
     fx.write("apps/alpha/deep/sub/file.bin", &"A".repeat(12 * 1024));
     fx.write("apps/beta/data.bin", &"B".repeat(4 * 1024));
+    fx.write(&format!("apps/{escaped_app}/file.bin"), "escaped");
     fx.create_at(FIRST_RUN).assert().success();
     // Single-app backup leaves `latest` without `alpha`.
     fx.create_at(SECOND_RUN).arg("beta").assert().success();
+    assert_missing_app_hints(&fx);
 
+    // Dry run must verify `/apps/<app>` via `cat tree <snap>:/apps` without
+    // running `restic ls` on the app snapshot (even for escaped app names).
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+    assert_shallow_cat_tree_planning(&fx, &state, escaped_app);
+
+    // Planning must also reject missing `/apps/<name>` when no live dir exists
+    // and data_dir is not btrfs.
+    strip_app_root_from_snapshot(&fx.path("backups/repo"), "alpha");
+    fs::remove_dir_all(fx.path("apps/alpha")).unwrap();
+    let missing_root = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let root_err = String::from_utf8_lossy(&missing_root.stderr);
+    assert_eq!(missing_root.status.code(), Some(1), "{root_err}");
+    assert!(
+        root_err.contains("does not contain /apps/alpha"),
+        "{root_err}"
+    );
+}
+
+fn assert_missing_app_hints(fx: &Fixture) {
     let missing_in_latest = fx
         .holo()
         .args(["restore", "latest", "alpha", "--dry-run"])
@@ -7403,11 +7434,9 @@ fn btrfs_restore_dry_run_uses_shallow_app_root_ls_and_missing_app_hints_newest_r
             && !nope_err.contains("newest run with"),
         "{nope_err}"
     );
+}
 
-    // Dry run on btrfs must verify `/apps/<app>` via shallow `restic ls ... /apps`
-    // without running a full recursive `restic ls`.
-    let state = fx.path("btrfs-state");
-    write_btrfs_root_state(&state, &fx.path("apps"), "");
+fn assert_shallow_cat_tree_planning(fx: &Fixture, state: &Path, escaped_app: &str) {
     let restic_log = fx.path("restic-argv.log");
     let wrapper = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
@@ -7417,37 +7446,42 @@ fn btrfs_restore_dry_run_uses_shallow_app_root_ls_and_missing_app_hints_newest_r
     fx.write("bin/restic", &wrapper);
     fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
 
-    let dry = fx
-        .holo()
-        .env("HOLO_TEST_BTRFS_NOCOW", &state)
-        .env("HOLO_TEST_FREE_SPACE", "4096")
-        .args(["restore", FIRST_RUN, "alpha", "--dry-run"])
-        .output()
-        .unwrap();
-    let dry_err = String::from_utf8_lossy(&dry.stderr);
-    assert!(dry.status.success(), "{dry_err}");
-    assert!(dry_err.contains("space unconfirmed for alpha"), "{dry_err}");
-
-    let logged = fs::read_to_string(&restic_log).unwrap();
-    let config_snap = logged
-        .lines()
-        .find_map(|line| {
-            line.strip_suffix(" /manifest.toml")
-                .and_then(|head| head.split_whitespace().last())
-        })
-        .unwrap();
-    let app_ls_calls: Vec<&str> = logged
-        .lines()
-        .filter(|l| l.contains(" ls ") && !l.contains(config_snap))
-        .collect();
-    assert_eq!(
-        app_ls_calls.len(),
-        1,
-        "expected 1 shallow app ls call:\n{logged}"
-    );
-    assert!(
-        app_ls_calls[0].ends_with(" /apps") && !app_ls_calls[0].contains("--recursive"),
-        "expected non-recursive `restic ls ... /apps`, got: {}",
-        app_ls_calls[0]
-    );
+    for app in ["alpha", escaped_app] {
+        let _ = fs::remove_file(&restic_log);
+        let dry = fx
+            .holo()
+            .env("HOLO_TEST_BTRFS_NOCOW", state)
+            .env("HOLO_TEST_FREE_SPACE", "4096")
+            .args(["restore", FIRST_RUN, app, "--dry-run"])
+            .output()
+            .unwrap();
+        let dry_err = String::from_utf8_lossy(&dry.stderr);
+        assert!(dry.status.success(), "{app}:\n{dry_err}");
+        let logged = fs::read_to_string(&restic_log).unwrap();
+        let config_snap = logged
+            .lines()
+            .find_map(|line| {
+                line.strip_suffix(" /manifest.toml")
+                    .and_then(|head| head.split_whitespace().last())
+            })
+            .unwrap();
+        let app_ls_calls: Vec<&str> = logged
+            .lines()
+            .filter(|l| l.contains(" ls ") && !l.contains(config_snap))
+            .collect();
+        assert!(
+            app_ls_calls.is_empty(),
+            "{app}: planning must not run `restic ls` on app snapshot:\n{logged}"
+        );
+        let cat_tree_calls: Vec<&str> = logged
+            .lines()
+            .filter(|l| l.contains(" cat tree ") && l.ends_with(":/apps"))
+            .collect();
+        assert_eq!(
+            cat_tree_calls.len(),
+            1,
+            "{app}: expected 1 shallow `cat tree <snap>:/apps` call:\n{logged}"
+        );
+    }
+    let _ = fs::remove_file(fx.path("bin/restic"));
 }

@@ -1,5 +1,6 @@
 //! Inspecting and removing Restic backup runs: `holo backup show` and `holo backup rm`.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::process::ExitCode;
 
@@ -46,8 +47,9 @@ pub(crate) fn show(
         .snapshots(config, &repo_arg, None, None)?
         .unwrap_or_default();
     let groups = repo::group_snapshots(snaps);
-    let (group, manifest) =
-        load_published_run(&restic, config, &repo_arg, &groups, &target_host, run, None)?;
+    let PublishedRun {
+        group, manifest, ..
+    } = load_published_run(&restic, config, &repo_arg, &groups, &target_host, run, None)?;
     let cfg_snap = group
         .config
         .as_ref()
@@ -126,6 +128,14 @@ fn run_rm(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Result of resolving a published run, including any candidates that failed
+/// manifest verification while scanning for `"latest"`.
+pub(crate) struct PublishedRun<'a> {
+    pub group: &'a GroupedRun,
+    pub manifest: Manifest,
+    pub rejected_runs: BTreeSet<String>,
+}
+
 /// Resolves `run` (`"latest"` or a timestamp) for `host` and validates its
 /// `/manifest.toml` completed apps against the snapshots actually present in
 /// the repository so equal-count orphan replacements cannot pass as finished.
@@ -137,14 +147,20 @@ pub(crate) fn load_published_run<'a>(
     host: &str,
     run: &str,
     interrupt: Option<&Interrupt>,
-) -> Result<(&'a GroupedRun, Manifest)> {
+) -> Result<PublishedRun<'a>> {
     if run == "latest" {
+        let mut rejected_runs = BTreeSet::new();
         for candidate in groups.iter().filter(|g| g.host == host && g.is_published()) {
             if let Some(manifest) =
                 verify_group_manifest(restic, config, repo_arg, candidate, interrupt)?
             {
-                return Ok((candidate, manifest));
+                return Ok(PublishedRun {
+                    group: candidate,
+                    manifest,
+                    rejected_runs,
+                });
             }
+            rejected_runs.insert(candidate.time.clone());
         }
         bail!("no finished backup runs for host {host}");
     }
@@ -164,7 +180,11 @@ pub(crate) fn load_published_run<'a>(
         .with_context(|| {
             format!("backup run `{run}` is incomplete and cannot be inspected or restored")
         })?;
-    Ok((group, manifest))
+    Ok(PublishedRun {
+        group,
+        manifest,
+        rejected_runs: BTreeSet::new(),
+    })
 }
 
 pub(crate) fn verify_group_manifest(

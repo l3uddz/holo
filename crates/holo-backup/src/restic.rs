@@ -1414,11 +1414,10 @@ impl Restic {
     }
 
     /// Checks whether `/apps/<app_name>` exists as a directory in `snap_id`
-    /// without traversing into `/apps/<app_name>`'s subtree.
-    ///
-    /// Uses non-recursive `restic ls --no-lock --json <snap_id> /apps`, which
-    /// reads only `/` and `/apps` tree blobs instead of walking the full app
-    /// tree during planning or `--dry-run`.
+    /// by reading only the `/apps` tree blob (never `/apps/<app_name>`'s
+    /// subtree). Falls back to `/` only when reading `/apps` fails so a
+    /// missing `/apps` directory returns `Ok(false)` without masking corrupt
+    /// repositories or unreadable `/apps` blobs.
     pub(crate) fn has_app_root_dir(
         &self,
         config: &Config,
@@ -1429,31 +1428,30 @@ impl Restic {
     ) -> Result<bool> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["ls", "--no-lock", "--json", snap_id, "/apps"]);
-        let output = Self::run_captured(&mut cmd, interrupt, None)?;
-        self.check_status_stderr_only(config, "ls", &output)?;
-        let nodes = parse_ls_json(&output.stdout)?;
-        let expected = format!("/apps/{app_name}");
-        let matched = nodes
-            .iter()
-            .any(|node| node.path == expected && node.kind == "dir");
-        if !matched || !app_name.contains('\u{FFFD}') {
-            return Ok(matched);
-        }
-        let apps_tree = self.cat_json(
+        match self.cat_json(
             config,
             repo,
             &pass,
             "tree",
             &format!("{snap_id}:/apps"),
             interrupt,
-        )?;
-        Ok(apps_tree
-            .nodes
-            .unwrap_or_default()
-            .into_iter()
-            .any(|entry| entry.name == app_name && entry.kind == "dir"))
+        ) {
+            Ok(apps_tree) => Ok(tree_contains_dir(&apps_tree, app_name.as_bytes())),
+            Err(apps_err) => {
+                let root_tree = self.cat_json(
+                    config,
+                    repo,
+                    &pass,
+                    "tree",
+                    &format!("{snap_id}:/"),
+                    interrupt,
+                )?;
+                if !tree_contains_dir(&root_tree, b"apps") {
+                    return Ok(false);
+                }
+                Err(apps_err)
+            }
+        }
     }
 
     /// Lists every node under `app_root` with exact lossless raw path bytes.
@@ -2622,6 +2620,13 @@ fn walk_raw_tree(
 
 /// Decodes a Restic tree node name encoded with Go's `strconv.Quote` (without
 /// outer quotes) back into exact raw OS filename bytes.
+fn tree_contains_dir(blob: &RawTreeBlob, target: &[u8]) -> bool {
+    blob.nodes.as_deref().unwrap_or(&[]).iter().any(|entry| {
+        entry.kind == "dir"
+            && unquote_restic_name(&entry.name).is_ok_and(|raw| raw.as_slice() == target)
+    })
+}
+
 pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
     let bytes = quoted.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -3334,5 +3339,35 @@ mod tests {
             ]
         );
         assert_eq!(unchanged_res.summary.unwrap().bytes_skipped, 500);
+    }
+
+    #[test]
+    fn tree_contains_dir_decodes_escaped_names_and_requires_dir_kind() {
+        let blob = RawTreeBlob {
+            nodes: Some(vec![
+                RawTreeEntry {
+                    name: r"c\u{FFFD}\u00a0d".replace(r"\u{FFFD}", "\u{FFFD}"),
+                    kind: "dir".to_owned(),
+                    size: 0,
+                    subtree: Some("abc".to_owned()),
+                },
+                RawTreeEntry {
+                    name: r"raw\xff".to_owned(),
+                    kind: "dir".to_owned(),
+                    size: 0,
+                    subtree: Some("def".to_owned()),
+                },
+                RawTreeEntry {
+                    name: "not-a-dir".to_owned(),
+                    kind: "file".to_owned(),
+                    size: 10,
+                    subtree: None,
+                },
+            ]),
+        };
+        assert!(tree_contains_dir(&blob, "c\u{FFFD}\u{00A0}d".as_bytes()));
+        assert!(!tree_contains_dir(&blob, "raw\u{FFFD}".as_bytes()));
+        assert!(!tree_contains_dir(&blob, b"not-a-dir"));
+        assert!(!tree_contains_dir(&blob, b"missing"));
     }
 }

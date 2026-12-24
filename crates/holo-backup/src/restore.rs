@@ -18,7 +18,7 @@ use crate::bridge;
 use crate::config_snapshot::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
 use crate::helper::{Helper, ResticRestoreOutcome, ResticRestoreRequest};
-use crate::inspect::load_published_run;
+use crate::inspect::{PublishedRun, load_published_run};
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::remote;
 use crate::repo::{self, GroupedRun, RepoTarget};
@@ -90,6 +90,7 @@ struct LoadedRun {
     groups: Vec<GroupedRun>,
     group: GroupedRun,
     manifest: Manifest,
+    rejected_runs: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -404,7 +405,11 @@ fn load_restore_run(
     let load = || -> Result<LoadedRun> {
         let (target, host, groups) = select_target_and_groups(args, config, restic, interrupt)?;
         let repo_arg = target.restic_arg();
-        let (group, manifest) = load_published_run(
+        let PublishedRun {
+            group,
+            manifest,
+            rejected_runs,
+        } = load_published_run(
             restic, config, &repo_arg, &groups, &host, &args.run, interrupt,
         )?;
         let group = group.clone();
@@ -413,6 +418,7 @@ fn load_restore_run(
             groups,
             group,
             manifest,
+            rejected_runs,
         })
     };
     match interrupt {
@@ -734,8 +740,12 @@ impl Plan {
             select(
                 &loaded.manifest,
                 &args.addresses,
-                &loaded.group.host,
                 &loaded.groups,
+                &MissingHintScope {
+                    host: &loaded.group.host,
+                    run_time: &loaded.manifest.time,
+                    rejected_runs: &loaded.rejected_runs,
+                },
             )?
         };
         let with_config = args.scope.config || (!args.scope.apps && args.addresses.is_empty());
@@ -850,11 +860,17 @@ impl Plan {
     }
 }
 
+struct MissingHintScope<'a> {
+    host: &'a str,
+    run_time: &'a str,
+    rejected_runs: &'a BTreeSet<String>,
+}
+
 fn select<'a>(
     manifest: &'a Manifest,
     addresses: &[String],
-    host: &str,
     groups: &[GroupedRun],
+    hint_scope: &MissingHintScope<'_>,
 ) -> Result<(Vec<&'a Archive>, bool)> {
     let apps: BTreeMap<_, _> = manifest
         .archives
@@ -878,7 +894,7 @@ fn select<'a>(
         let app = apps
             .get(name)
             .filter(|app| stack.is_none_or(|stack| app.stack.as_deref() == Some(stack)))
-            .with_context(|| missing_app_in_run_message(address, &manifest.time, host, groups))?;
+            .with_context(|| missing_app_in_run_message(address, groups, hint_scope))?;
         ensure!(
             app.status == Status::Complete,
             "app {name}: snapshot failed in run {}",
@@ -897,14 +913,18 @@ fn split_address(address: &str) -> (Option<&str>, &str) {
 
 fn missing_app_in_run_message(
     address: &str,
-    run_time: &str,
-    host: &str,
     groups: &[GroupedRun],
+    scope: &MissingHintScope<'_>,
 ) -> String {
     let (stack, name) = split_address(address);
     let newest = groups
         .iter()
-        .filter(|g| g.host == host && g.time != run_time && g.is_published())
+        .filter(|g| {
+            g.host == scope.host
+                && g.time != scope.run_time
+                && !scope.rejected_runs.contains(&g.time)
+                && g.is_published()
+        })
         .filter(|g| {
             g.apps
                 .iter()
@@ -914,9 +934,10 @@ fn missing_app_in_run_message(
         .max();
     match newest {
         Some(other) => format!(
-            "app `{address}` was not in run {run_time}; newest run with `{address}` is {other}"
+            "app `{address}` was not in run {}; newest run with `{address}` is {other}",
+            scope.run_time
         ),
-        None => format!("app `{address}` was not in run {run_time}"),
+        None => format!("app `{address}` was not in run {}", scope.run_time),
     }
 }
 
@@ -974,20 +995,18 @@ impl PlanContext<'_> {
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
         protect_config(&self.config_paths, name, &paths.live)?;
         paths.check(self.host)?;
+        ensure!(
+            self.restic.has_app_root_dir(
+                self.current,
+                &self.target.restic_arg(),
+                &snap.id,
+                name,
+                self.interrupt,
+            )?,
+            "snapshot {} for app `{name}` does not contain /apps/{name}",
+            snap.id
+        );
         let seed_eligible = self.data_is_btrfs && extract::directory(&paths.live)?;
-        if seed_eligible {
-            ensure!(
-                self.restic.has_app_root_dir(
-                    self.current,
-                    &self.target.restic_arg(),
-                    &snap.id,
-                    name,
-                    self.interrupt,
-                )?,
-                "snapshot {} for app `{name}` does not contain /apps/{name}",
-                snap.id
-            );
-        }
         Ok(AppRestore {
             name: name.clone(),
             snap_id: snap.id.clone(),
@@ -1917,27 +1936,34 @@ mod tests {
 
         let groups = vec![
             make_group("host-a", "20261224T202559Z", true, &[("media", "tautulli")]),
+            make_group("host-a", "20261224T193000Z", true, &[("media", "plex")]),
             make_group("host-a", "20261224T190000Z", false, &[("media", "plex")]),
             make_group("host-b", "20261224T180000Z", true, &[("media", "plex")]),
             make_group("host-a", "20261224T144305Z", true, &[("media", "plex")]),
             make_group("host-a", "20261224T135637Z", true, &[("media", "plex")]),
             make_group("host-a", "20261224T120000Z", true, &[("other", "plex")]),
         ];
+        let rejected: BTreeSet<String> = ["20261224T193000Z".to_owned()].into_iter().collect();
+        let scope = MissingHintScope {
+            host: "host-a",
+            run_time: "20261224T202559Z",
+            rejected_runs: &rejected,
+        };
 
         assert_eq!(
-            missing_app_in_run_message("plex", "20261224T202559Z", "host-a", &groups),
+            missing_app_in_run_message("plex", &groups, &scope),
             "app `plex` was not in run 20261224T202559Z; newest run with `plex` is 20261224T144305Z"
         );
         assert_eq!(
-            missing_app_in_run_message("other/plex", "20261224T202559Z", "host-a", &groups),
+            missing_app_in_run_message("other/plex", &groups, &scope),
             "app `other/plex` was not in run 20261224T202559Z; newest run with `other/plex` is 20261224T120000Z"
         );
         assert_eq!(
-            missing_app_in_run_message("missing/plex", "20261224T202559Z", "host-a", &groups),
+            missing_app_in_run_message("missing/plex", &groups, &scope),
             "app `missing/plex` was not in run 20261224T202559Z"
         );
         assert_eq!(
-            missing_app_in_run_message("nope", "20261224T202559Z", "host-a", &groups),
+            missing_app_in_run_message("nope", &groups, &scope),
             "app `nope` was not in run 20261224T202559Z"
         );
     }
