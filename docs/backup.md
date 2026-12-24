@@ -318,12 +318,13 @@ holo backup create
 
 ### How holo syncs and lists remote runs
 
-When holo runs `rclone`, it clears `RCLONE_*` variables that filter, skip, or
-redirect files or logs (`RCLONE_EXCLUDE`, `RCLONE_MAX_SIZE`,
-`RCLONE_LOG_FILE`, `RCLONE_SYSLOG`, `RCLONE_IGNORE_ERRORS`,
-`RCLONE_BACKUP_DIR`, `RCLONE_SUFFIX*`, `RCLONE_IMMUTABLE`,
-`RCLONE_MAX_DELETE*`, `RCLONE_NO_CHECK_DEST`), while preserving backend
-settings such as `RCLONE_CONFIG`.
+When holo runs `rclone`, it clears `RCLONE_*` variables that filter, skip,
+dump HTTP traffic, change verbosity, or redirect files or logs
+(`RCLONE_EXCLUDE`, `RCLONE_MAX_SIZE`, `RCLONE_DUMP*`, `RCLONE_VERBOSE`,
+`RCLONE_LOG_LEVEL`, `RCLONE_LOG_FILE*`, `RCLONE_SYSLOG`,
+`RCLONE_IGNORE_ERRORS`, `RCLONE_BACKUP_DIR`, `RCLONE_SUFFIX*`,
+`RCLONE_IMMUTABLE`, `RCLONE_MAX_DELETE*`, `RCLONE_NO_CHECK_DEST`), while
+preserving backend settings such as `RCLONE_CONFIG`.
 
 - With `backup_keep_local >= 1`, holo writes to `<backup_dir>/repo` first,
   initializes `<backup_remote>/<host>/repo` copying chunker parameters so

@@ -5299,6 +5299,10 @@ fn rclone_dump_env_vars_are_stripped_and_http_403_preserves_cause_and_hint() {
             !err.contains("URL_SECRET_77") && !err.contains("KEYSECRET99"),
             "{var}={val} leaked backend credentials: {err}"
         );
+        assert!(
+            !err.contains("DEBUG :"),
+            "{var}={val} emitted rclone debug output instead of being stripped: {err}"
+        );
     }
 
     // Scheme-relative URL with port 4010 must NOT misclassify as auth error.

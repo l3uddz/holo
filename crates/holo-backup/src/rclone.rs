@@ -347,6 +347,15 @@ mod tests {
             .filter_map(|(name, value)| value.is_none().then_some(name.to_str().unwrap()))
             .collect();
         assert_eq!(removed, FILTERS.iter().copied().collect());
+        for var in [
+            "RCLONE_DUMP",
+            "RCLONE_DUMP_HEADERS",
+            "RCLONE_DUMP_BODIES",
+            "RCLONE_VERBOSE",
+            "RCLONE_LOG_LEVEL",
+        ] {
+            assert!(removed.contains(var), "{var} must be stripped");
+        }
         assert!(!removed.contains("RCLONE_CONFIG"));
     }
 
