@@ -480,10 +480,11 @@ impl BackupRun<'_> {
                 detail!("vanished while reading {item}: {msg}");
             }
         }
-        let snap_id = out
-            .result
-            .snapshot_id
-            .context("restic backup succeeded without reporting a snapshot ID")?;
+        let Some(snap_id) = out.result.snapshot_id else {
+            self.cleanup_uncommitted_app(host_name, run_time, app, None);
+            self.interrupt.check()?;
+            bail!("restic backup succeeded without reporting a snapshot ID");
+        };
         archive.snapshot_id = Some(snap_id.clone());
         archive.canonical_id = Some(snap_id.clone());
         archive.size = out.result.summary.data_added_packed;

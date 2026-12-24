@@ -163,7 +163,8 @@ impl App {
 
     pub(crate) fn poll_remote(&mut self) -> bool {
         let filter = self.filter_query(Pane::Backups).map(str::to_owned);
-        self.backups.poll_remote_with(filter.as_deref())
+        self.backups
+            .poll_remote_with(filter.as_deref(), self.show_backups)
     }
 
     pub(crate) fn refresh(&mut self, view: Result<Overview, String>) {

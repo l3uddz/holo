@@ -249,6 +249,7 @@ impl Backups {
                         Err(format!("start the remote listing: {err}")),
                     ),
                     None,
+                    false,
                 );
             }
         }
@@ -262,7 +263,7 @@ impl Backups {
     /// report belonged to a different host or remote location than the cached
     /// local facts, signalling the event loop to refresh facts while the
     /// Backups view is open.
-    pub(crate) fn poll_remote_with(&mut self, filter: Option<&str>) -> bool {
+    pub(crate) fn poll_remote_with(&mut self, filter: Option<&str>, showing: bool) -> bool {
         let Some(job) = &self.remote_job else {
             return false;
         };
@@ -274,10 +275,10 @@ impl Backups {
                 Err("remote listing stopped".into()),
             ),
         };
-        self.finish_remote(report, filter)
+        self.finish_remote(report, filter, showing)
     }
 
-    fn finish_remote(&mut self, report: RemoteReport, filter: Option<&str>) -> bool {
+    fn finish_remote(&mut self, report: RemoteReport, filter: Option<&str>, showing: bool) -> bool {
         if let Some(mut job) = self.remote_job.take()
             && let Some(worker) = job.worker.take()
         {
@@ -300,7 +301,11 @@ impl Backups {
         self.last_remote = Some(report);
         self.rebuild_rows(filter);
         if std::mem::take(&mut self.rerun) {
-            self.request_remote();
+            if showing {
+                self.request_remote();
+            } else {
+                self.stale = true;
+            }
         }
         false
     }
@@ -441,6 +446,10 @@ impl Drop for Backups {
 #[cfg(test)]
 impl Backups {
     pub(crate) fn wait_for_remote(&mut self) {
+        self.wait_for_remote_with(true);
+    }
+
+    fn wait_for_remote_with(&mut self, showing: bool) {
         let report = self
             .remote_job
             .as_ref()
@@ -448,7 +457,7 @@ impl Backups {
             .receive
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        self.finish_remote(report, None);
+        let _ = self.finish_remote(report, None, showing);
     }
 }
 
@@ -745,7 +754,7 @@ mod tests {
             .receive
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        assert!(backups.finish_remote(report, None));
+        assert!(backups.finish_remote(report, None, true));
         assert!(backups.last_remote.is_none());
         assert!(!backups.listing());
         backups.refresh(host_facts("host-b"), None, true);
@@ -762,6 +771,28 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(list.location, "example:backups/host-b/repo");
+    }
+
+    #[test]
+    fn queued_rerun_defers_while_hidden_until_backups_reopens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut backups = Backups::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(empty_remote()))
+        });
+        backups.open(Instant::now());
+        backups.request_remote(); // queues `rerun` while first listing runs
+        backups.wait_for_remote_with(false); // finishes while Stacks view shows
+        assert!(!backups.listing());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        backups.open(Instant::now());
+        assert!(backups.listing());
+        backups.wait_for_remote();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]

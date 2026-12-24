@@ -5730,6 +5730,21 @@ fn mutable_backup_fails_closed_on_newline_exclusion_and_restart_failure_forgets_
     );
 }
 
+fn assert_local_prune_pending_without_pruning(fx: &Fixture, prune_log: &Path) {
+    let state = fs::read_to_string(fx.path("config/backup-state.toml")).unwrap();
+    assert!(
+        state
+            .lines()
+            .any(|line| line.trim() == "local_prune_pending = true"),
+        "expected exact `local_prune_pending = true` in backup-state.toml:\n{state}"
+    );
+    assert!(
+        !prune_log.exists(),
+        "exit 130 must never run restic prune or forget --prune: {:?}",
+        fs::read_to_string(prune_log).ok()
+    );
+}
+
 #[test]
 fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
     // 1. Exit 3 (non-vanished read error) with SIGTERM during a *successful*
@@ -5740,12 +5755,14 @@ fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
     fs::write(&unreadable, "db-bytes").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let exit4 = fx4.path("backup-exit-4");
+    let prune4 = fx4.path("prune-log-4");
     let wrapper4 = fx4.path("bin/restic");
     common::write_executable(
         &wrapper4,
         format!(
             "#!/bin/sh\n\
              case \" $* \" in\n\
+               *\" prune \"*|*\" --prune \"*) echo \"$*\" >> \"{}\" ;;\n\
                *\" backup \"*)\n\
                  \"{}\" \"$@\"\n\
                  rc=$?\n\
@@ -5753,6 +5770,7 @@ fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
                  exit \"$rc\" ;;\n\
              esac\n\
              exec \"{}\" \"$@\"\n",
+            prune4.display(),
             restic_bin().display(),
             exit4.display(),
             restic_bin().display()
@@ -5782,11 +5800,7 @@ fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
         snaps4.is_empty(),
         "interrupted exit-3 backup after successful restart must forget partial snapshot: {snaps4:?}"
     );
-    assert!(
-        fs::read_to_string(fx4.path("config/backup-state.toml"))
-            .unwrap()
-            .contains("prune_pending = true")
-    );
+    assert_local_prune_pending_without_pruning(&fx4, &prune4);
 
     // 2. Helper error after Restic already wrote an app snapshot, followed by a
     // successful container restart interrupted by SIGTERM, must also forget the
@@ -5794,12 +5808,14 @@ fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
     let fx5 = stop_fixture();
     fx5.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
     let exit5 = fx5.path("backup-exit-5");
+    let prune5 = fx5.path("prune-log-5");
     let wrapper5 = fx5.path("bin/restic");
     common::write_executable(
         &wrapper5,
         format!(
             "#!/bin/sh\n\
              case \" $* \" in\n\
+               *\" prune \"*|*\" --prune \"*) echo \"$*\" >> \"{}\" ;;\n\
                *\" backup \"*)\n\
                  \"{}\" \"$@\"\n\
                  echo \"$?\" > \"{}\"\n\
@@ -5807,6 +5823,7 @@ fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
                  exit 1 ;;\n\
              esac\n\
              exec \"{}\" \"$@\"\n",
+            prune5.display(),
             restic_bin().display(),
             exit5.display(),
             restic_bin().display()
@@ -5835,6 +5852,63 @@ fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
         snaps5.is_empty(),
         "interrupted helper error after successful restart must forget stray snapshot: {snaps5:?}"
     );
+    assert_local_prune_pending_without_pruning(&fx5, &prune5);
+}
+
+#[test]
+fn interrupted_missing_summary_forgets_app_snapshot() {
+    // Restic writes an app snapshot (with a raced excluded file), helper stdout
+    // omits the JSON summary so snapshot_id is None, and SIGTERM arrives during
+    // a successful restart: holo must still forget the matching snapshot before
+    // exiting 130 without pruning.
+    let fx = stop_fixture();
+    fx.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    let exit_log = fx.path("backup-exit-missing-summary");
+    let prune_log = fx.path("prune-log-missing-summary");
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" prune \"*|*\" --prune \"*) echo \"$*\" >> \"{}\" ;;\n\
+               *\" backup \"*)\n\
+                 \"{}\" \"$@\" >/dev/null\n\
+                 rc=$?\n\
+                 echo \"$rc\" > \"{}\"\n\
+                 exit \"$rc\" ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            prune_log.display(),
+            restic_bin().display(),
+            exit_log.display(),
+            restic_bin().display()
+        ),
+    );
+    let out = fx
+        .create_at(FIRST_RUN)
+        .env("HOLO_TEST_RACE_FILE", "omit.tmp:raced-secret")
+        .env("FAKE_TERM_ON_START", "aa")
+        .output()
+        .unwrap();
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&exit_log).unwrap().trim(), "0");
+    let snaps: Vec<serde_json::Value> = serde_json::from_str(&fx.restic_raw(
+        &fx.local_repo(),
+        &["snapshots", "--json", "--tag", "kind:app"],
+    ))
+    .unwrap();
+    assert!(
+        snaps.is_empty(),
+        "interrupted backup without JSON summary must forget uncommitted snapshot: {snaps:?}"
+    );
+    assert_local_prune_pending_without_pruning(&fx, &prune_log);
 }
 
 #[test]
