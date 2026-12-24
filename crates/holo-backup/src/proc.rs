@@ -15,6 +15,7 @@ pub(crate) fn docker(config: &Config) -> Command {
 pub(crate) fn docker_env(env: &[(String, String)]) -> Command {
     let mut command = Command::new("docker");
     command
+        .env_remove(crate::repo::EXPECTED_TARGET_ENV)
         .envs(env.iter().map(|(key, value)| (key, value)))
         .process_group(0);
     command

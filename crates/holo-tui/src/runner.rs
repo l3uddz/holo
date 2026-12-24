@@ -10,6 +10,8 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 
+use crate::action::{BackupTarget, apply_backup_target_env};
+
 const BATCH_SIZE: usize = 256;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 /// How long a Docker deployment gets to stop its own Docker group after the
@@ -93,7 +95,11 @@ pub(crate) struct Poll {
 }
 
 impl Runner {
-    pub(crate) fn start(program: &Path, args: &[String]) -> Result<Self> {
+    pub(crate) fn start(
+        program: &Path,
+        args: &[String],
+        backup_target: Option<&BackupTarget>,
+    ) -> Result<Self> {
         let (read, write) = io::pipe().context("failed to create a command output pipe")?;
         fcntl_setfl(&read, OFlags::NONBLOCK).context("failed to set up command output reads")?;
         let mut command = Command::new(program);
@@ -107,6 +113,7 @@ impl Runner {
             )
             .stderr(write)
             .process_group(0);
+        apply_backup_target_env(&mut command, backup_target)?;
 
         let child = command
             .spawn()
@@ -430,7 +437,30 @@ mod tests {
         fs::write(&path, format!("{body}\n")).unwrap();
         let mut words = vec![path.to_string_lossy().into_owned()];
         words.extend_from_slice(args);
-        Runner::start(Path::new("/bin/sh"), &words)
+        Runner::start(Path::new("/bin/sh"), &words, None)
+    }
+
+    #[test]
+    fn start_passes_expected_backup_target_env_only_when_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("print-env");
+        fs::write(
+            &script,
+            "printf '%s\\n' \"${HOLO_EXPECTED_BACKUP_TARGET:-UNSET}\"\n",
+        )
+        .unwrap();
+        let words = vec![script.to_string_lossy().into_owned()];
+
+        let target = BackupTarget::Remote(Some("r2:bucket/host/repo".into()));
+        let mut with_target = Runner::start(Path::new("/bin/sh"), &words, Some(&target)).unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut with_target, &mut lines), Outcome::Done);
+        assert_eq!(lines, vec![target.encode().unwrap()]);
+
+        let mut without_target = Runner::start(Path::new("/bin/sh"), &words, None).unwrap();
+        let mut unset_lines = Vec::new();
+        assert_eq!(finish(&mut without_target, &mut unset_lines), Outcome::Done);
+        assert_eq!(unset_lines, vec!["UNSET"]);
     }
 
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {

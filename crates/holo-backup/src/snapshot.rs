@@ -285,6 +285,7 @@ use holo_sys::fs::shell_path;
 fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<String> {
     let output = Command::new("btrfs")
         .args(args)
+        .env_remove(crate::repo::EXPECTED_TARGET_ENV)
         .process_group(0)
         .output()
         .context("run btrfs")?;

@@ -123,6 +123,26 @@ impl Paths {
 }
 
 pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
+    if repo::parse_expected_target_env()?.is_some() {
+        ensure!(
+            args.source.repo.is_none(),
+            "cannot combine --repo with {}; action cancelled",
+            repo::EXPECTED_TARGET_ENV
+        );
+        let host = match args.source.host.as_deref() {
+            Some(h) => {
+                manifest::check_host_name(h)?;
+                h.to_owned()
+            }
+            None => manifest::host_name(config)?,
+        };
+        let _ = repo::select_active(
+            config,
+            &host,
+            args.source.remote,
+            args.source.host.is_some(),
+        )?;
+    }
     let _lock = BackupLock::take(config.path())?;
     let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
     let interrupt = if args.dry_run {
@@ -254,6 +274,7 @@ fn select_target_and_groups(
             .unwrap_or_default();
         let groups = repo::group_snapshots(snaps);
         let host = resolve_repo_host(&target, &groups, args.source.host.as_deref())?;
+        repo::verify_env_matches(&target, &host)?;
         return Ok((target, host, groups));
     }
     let host = match args.source.host.as_deref() {

@@ -392,7 +392,9 @@ fn command(program: &str, args: &[&str]) -> Result<Output> {
 
 fn command_with(program: &str, args: &[&str], cancel: Option<&CancelHandle>) -> Result<Output> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args)
+        .env_remove(crate::repo::EXPECTED_TARGET_ENV)
+        .stdin(Stdio::null());
     match cancel {
         Some(handle) => handle.output(&mut cmd),
         None => cmd.output(),

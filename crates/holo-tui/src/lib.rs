@@ -24,11 +24,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use crossterm::event::Event;
-use holo_backup::overview::{effective_host, local_enabled, local_repo_dir, remote_location};
 use holo_config::Config;
 use tracing::subscriber::{NoSubscriber, set_default};
 
-use crate::action::{Action, BackupTarget};
+use crate::action::Action;
 use crate::app::{App, Effect, REPO_CHANGED};
 use crate::output::Status;
 use crate::refresh::Refresh;
@@ -135,7 +134,7 @@ fn start_runner(
     app: &mut App,
     refresh: &Refresh,
 ) -> Option<Runner> {
-    let started = Runner::start(program, &action.args);
+    let started = Runner::start(program, &action.args, action.backup_target.as_ref());
     app.output.start(action);
     match started {
         Ok(runner) => Some(runner),
@@ -168,23 +167,12 @@ fn refresh_after_command(app: &mut App, refresh: &Refresh) {
     app.backups.after_command(app.show_backups);
 }
 
-fn backup_target_matches_config(target: &BackupTarget, config: &Config) -> bool {
-    match target {
-        BackupTarget::Remote(expected) => remote_location(config) == *expected,
-        BackupTarget::Local { folder, host } => {
-            local_enabled(config)
-                && local_repo_dir(config) == *folder
-                && effective_host(config) == *host
-        }
-    }
-}
-
 fn verify_live_backup_target(action: &Action, app: &mut App, refresh: &Refresh) -> bool {
     let Some(expected) = &action.backup_target else {
         return true;
     };
     let hint = match Config::load() {
-        Ok(config) if backup_target_matches_config(expected, &config) => return true,
+        Ok(config) if expected.matches_config(&config) => return true,
         Ok(_) => REPO_CHANGED,
         Err(_) => "Could not read configuration; action cancelled.",
     };
@@ -206,7 +194,10 @@ fn next_effect(app: &mut App, signals: &SessionSignals, wait: Duration) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use holo_backup::overview::{effective_host, local_repo_dir, remote_location};
+
     use super::*;
+    use crate::action::BackupTarget;
 
     #[test]
     fn live_backup_target_rejects_changed_remote_host_or_local_dir() {
@@ -223,8 +214,8 @@ mod tests {
             folder: local_repo_dir(&cfg_a),
             host: effective_host(&cfg_a),
         };
-        assert!(backup_target_matches_config(&remote_a, &cfg_a));
-        assert!(backup_target_matches_config(&local_a, &cfg_a));
+        assert!(remote_a.matches_config(&cfg_a));
+        assert!(local_a.matches_config(&cfg_a));
 
         std::fs::write(
             &path,
@@ -232,8 +223,8 @@ mod tests {
         )
         .unwrap();
         let cfg_b = Config::load_from(path.clone(), |_| None).unwrap();
-        assert!(!backup_target_matches_config(&remote_a, &cfg_b));
-        assert!(!backup_target_matches_config(&local_a, &cfg_b));
+        assert!(!remote_a.matches_config(&cfg_b));
+        assert!(!local_a.matches_config(&cfg_b));
 
         std::fs::write(
             &path,
@@ -241,8 +232,8 @@ mod tests {
         )
         .unwrap();
         let cfg_host = Config::load_from(path.clone(), |_| None).unwrap();
-        assert!(!backup_target_matches_config(&remote_a, &cfg_host));
-        assert!(!backup_target_matches_config(&local_a, &cfg_host));
+        assert!(!remote_a.matches_config(&cfg_host));
+        assert!(!local_a.matches_config(&cfg_host));
 
         // Disabling local retention redirects unflagged `backup rm` to remote,
         // so a local-bound target must be rejected while remote-bound stays valid.
@@ -252,7 +243,7 @@ mod tests {
         )
         .unwrap();
         let cfg_direct = Config::load_from(path, |_| None).unwrap();
-        assert!(backup_target_matches_config(&remote_a, &cfg_direct));
-        assert!(!backup_target_matches_config(&local_a, &cfg_direct));
+        assert!(remote_a.matches_config(&cfg_direct));
+        assert!(!local_a.matches_config(&cfg_direct));
     }
 }

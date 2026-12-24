@@ -5912,6 +5912,220 @@ fn interrupted_missing_summary_forgets_app_snapshot() {
 }
 
 #[test]
+fn expected_backup_target_env_cancels_child_commands_on_mismatch() {
+    use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+
+    let wrong_remote = ExpectedBackupTarget::Remote(Some("copy:other/host/repo".into()))
+        .encode()
+        .unwrap();
+    let matching_remote = ExpectedBackupTarget::Remote(Some("copy:servers/host/repo".into()))
+        .encode()
+        .unwrap();
+    let local_target = ExpectedBackupTarget::Local {
+        folder: Some(fx.local_repo()),
+        host: Some("host".into()),
+    }
+    .encode()
+    .unwrap();
+
+    // Every remote run action cancels before touching the repository when the
+    // child's loaded config resolves to a different remote than bound.
+    for args in [
+        &["backup", "rm", "--remote", FIRST_RUN][..],
+        &["backup", "show", "--remote", FIRST_RUN][..],
+        &["backup", "verify", "--remote"][..],
+        &["restore", "--remote", "--dry-run", FIRST_RUN][..],
+    ] {
+        fx.remote()
+            .env(EXPECTED_TARGET_ENV, &wrong_remote)
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("backup repository changed"));
+    }
+
+    // Local-bound `backup rm` cancels when `backup_keep_local` flips to 0
+    // (which would otherwise redirect unflagged `backup rm` to the remote).
+    fx.remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env(EXPECTED_TARGET_ENV, &local_target)
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("backup repository changed"));
+
+    // Malformed env value fails closed before modifying the repository.
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, "not-valid-json")
+        .args(["backup", "rm", "--remote", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "invalid HOLO_EXPECTED_BACKUP_TARGET",
+        ));
+
+    // Remote FIRST_RUN survived every cancelled attempt and succeeds once the
+    // bound target matches the child's resolved repository.
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["backup", "show", "--remote", FIRST_RUN])
+        .assert()
+        .success();
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["backup", "rm", "--remote", FIRST_RUN])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["backup", "show", "--remote", FIRST_RUN])
+        .assert()
+        .code(1);
+}
+
+#[test]
+fn expected_backup_target_cancels_restore_before_prepare() {
+    use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
+
+    // Leave a pending `backup-stopped` journal so any call to `prepare` would
+    // run `stops::recover` (logging "recovering containers" and calling `docker`).
+    // Both a mismatched `--remote` restore (non-dry-run) and an explicit `--repo`
+    // restore must cancel BEFORE `prepare` or any Restic/Docker invocation.
+    let fx = stop_fixture();
+    fx.create_at(FIRST_RUN)
+        .env("FAKE_STOP_FAIL", "aa")
+        .env("FAKE_START_FAIL", "bb")
+        .assert()
+        .code(1);
+    assert!(fx.path("config/backup-stopped").is_file());
+
+    let probe_log = fx.path("probe-calls.log");
+    for (name, target_bin) in [
+        ("restic", restic_bin().to_path_buf()),
+        ("docker", fake_bin().join("docker")),
+    ] {
+        common::write_executable(
+            &fx.path(&format!("bin/{name}")),
+            format!(
+                "#!/bin/sh\necho \"{name} $*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+                probe_log.display(),
+                target_bin.display()
+            ),
+        );
+    }
+
+    let wrong_remote = ExpectedBackupTarget::Remote(Some("copy:other/host/repo".into()))
+        .encode()
+        .unwrap();
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &wrong_remote)
+        .args(["restore", "--remote", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("backup repository changed")
+                .and(predicate::str::contains("recovering containers").not()),
+        );
+    assert!(fx.path("config/backup-stopped").is_file());
+    assert!(
+        !probe_log.exists(),
+        "restore mismatch ran subprocesses before cancelling: {:?}",
+        fs::read_to_string(&probe_log).ok()
+    );
+
+    fx.holo()
+        .env(EXPECTED_TARGET_ENV, &wrong_remote)
+        .args([
+            "restore",
+            "--repo",
+            &fx.local_repo().display().to_string(),
+            FIRST_RUN,
+        ])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("cannot combine --repo with HOLO_EXPECTED_BACKUP_TARGET")
+                .and(predicate::str::contains("recovering containers").not()),
+        );
+    assert!(fx.path("config/backup-stopped").is_file());
+    assert!(
+        !probe_log.exists(),
+        "restore --repo with expected target ran subprocesses before cancelling: {:?}",
+        fs::read_to_string(&probe_log).ok()
+    );
+}
+
+#[test]
+fn expected_backup_target_env_never_leaks_to_subprocesses() {
+    use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+    let btrfs_state = fx.path("btrfs-state");
+    fs::write(
+        &btrfs_state,
+        format!("root {}\n", fx.path("apps").display()),
+    )
+    .unwrap();
+    let leak_log = fx.path("env-leaks.log");
+    let seen_log = fx.path("seen-bins.log");
+    let matching_remote = ExpectedBackupTarget::Remote(Some("copy:servers/host/repo".into()))
+        .encode()
+        .unwrap();
+    for (name, target_bin) in [
+        ("restic", restic_bin().to_path_buf()),
+        ("rclone", rclone_bin().to_path_buf()),
+        ("docker", fake_bin().join("docker")),
+    ] {
+        common::write_executable(
+            &fx.path(&format!("bin/{name}")),
+            format!(
+                "#!/bin/sh\n\
+                 echo \"{name} $1\" >> \"{}\"\n\
+                 if [ -n \"${{{EXPECTED_TARGET_ENV}+x}}\" ]; then\n\
+                   echo \"{name} $*\" >> \"{}\"\n\
+                 fi\n\
+                 exec \"{}\" \"$@\"\n",
+                seen_log.display(),
+                leak_log.display(),
+                target_bin.display()
+            ),
+        );
+    }
+
+    // Non-dry-run bound restore on simulated btrfs exercises `docker compose`
+    // and `docker context` via `holo-docker-core::exec` as well as `rclone`
+    // and `restic`.
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
+        .args(["restore", "--remote", FIRST_RUN, "alpha"])
+        .assert()
+        .success();
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["backup", "rm", "--remote", FIRST_RUN])
+        .assert()
+        .success();
+    let seen = fs::read_to_string(&seen_log).unwrap();
+    for expected_call in ["restic version", "rclone config", "docker compose"] {
+        assert!(
+            seen.lines().any(|line| line == expected_call),
+            "expected `{expected_call}` to be exercised during bound actions:\n{seen}"
+        );
+    }
+    assert!(
+        !leak_log.exists(),
+        "{EXPECTED_TARGET_ENV} leaked to subprocesses: {:?}",
+        fs::read_to_string(&leak_log).ok()
+    );
+}
+
+#[test]
 fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
     let fx = stop_fixture();
     fx.app("beta");
