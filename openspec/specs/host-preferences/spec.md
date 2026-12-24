@@ -36,7 +36,7 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 
 ### Requirement: Supported keys
 
-holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `backup_remote`, `backup_keep_local`, `backup_keep_remote`, `backup_min_free`, `backup_notify`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, `autoheal_label`, and `template_repos`, and export each as `HOLO_` plus the key in upper case (`HOLO_DATA_DIR`).
+holo SHALL support only `data_dir`, `stacks_dir`, `backup_dir`, `backup_remote`, `backup_keep_local`, `backup_keep_remote`, `backup_keep_daily`, `backup_keep_weekly`, `backup_keep_monthly`, `backup_min_free`, `backup_notify`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, `autoheal_label`, and `template_repos`, as `HOLO_<KEY>`.
 
 #### Scenario: Defaults
 
@@ -53,6 +53,11 @@ holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `backup
 
 - **WHEN** the user runs `holo config set docker_gid 989`
 - **THEN** `holo config get docker_gid` prints `989`, and `docker` and plugins get `HOLO_DOCKER_GID=989`
+
+#### Scenario: GFS retention keys
+
+- **WHEN** the user runs `holo config set backup_keep_daily 7`
+- **THEN** `holo config get backup_keep_daily` prints `7`, and `docker` and plugins get `HOLO_BACKUP_KEEP_DAILY=7`
 
 ### Requirement: Value validation
 
@@ -310,7 +315,7 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 
 ### Requirement: Backup folder
 
-`backup_dir` SHALL name the folder in which `holo backup create` writes its runs and in which `holo restore` and `holo backup ls` look for them. Its default SHALL be `holo-backups` inside the home folder that `HOME` names when holo starts, as an absolute path. When `HOME` is unset or empty, `backup_dir` SHALL have no default, and `holo backup` SHALL fail and say to set it.
+`backup_dir` (`HOLO_BACKUP_DIR`) SHALL name the folder whose `repo` subdirectory holds the local Restic backup repository when `backup_keep_local` is at least `1`. Its default SHALL be `holo-backups` inside the home folder named by `HOME`, as an absolute path. When `HOME` is unset or empty, `backup_dir` SHALL have no default, and local backup or restore commands SHALL fail and say to set it.
 
 #### Scenario: Default from HOME
 
@@ -321,7 +326,7 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 #### Scenario: Set by the user
 
 - **WHEN** the user runs `holo config set backup_dir /srv/backups`
-- **THEN** `holo backup create` writes its runs in `/srv/backups`
+- **THEN** local backups use the Restic repository at `/srv/backups/repo`
 
 ### Requirement: Keys with defaults
 
@@ -354,7 +359,7 @@ Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `backup_keep_local` (`1`),
 
 ### Requirement: Backup retention preferences
 
-`backup_keep_local` SHALL be a whole number from 0 to 1000 (default `1`), and `backup_keep_remote` SHALL be a whole number from 1 to 1000 (default `14`). Setting `backup_keep_local` to `0` while `backup_remote` is unset, or unsetting `backup_remote` while `backup_keep_local` is `0`, SHALL save the change and log a warning that `holo backup create` requires `backup_remote` while `backup_keep_local` is `0`.
+`backup_keep_local` (`HOLO_BACKUP_KEEP_LOCAL`) SHALL be a whole number from `0` to `1000` (default `1`), and `backup_keep_remote` (`HOLO_BACKUP_KEEP_REMOTE`) SHALL be a whole number from `0` to `1000` (default `14`). Setting `backup_keep_local` to `0` while `backup_remote` is unset, or unsetting `backup_remote` while `backup_keep_local` is `0`, SHALL save the change and warn that `holo backup create` requires `backup_remote`.
 
 #### Scenario: Keep more runs
 
@@ -381,8 +386,29 @@ Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `backup_keep_local` (`1`),
 
 #### Scenario: Zero runs
 
-- **WHEN** the user runs `holo config set backup_keep_remote 0` or `holo config set backup_keep_local many`
-- **THEN** holo fails with an error naming the valid range (`1 to 1000` for `backup_keep_remote`, `0 to 1000` for `backup_keep_local`), and leaves the file unchanged
+- **WHEN** the user runs `holo config set backup_keep_remote 1001` or `holo config set backup_keep_local many`
+- **THEN** holo fails with an error naming the valid range (`0 to 1000`), and leaves the file unchanged
+
+### Requirement: GFS backup retention preferences
+
+`backup_keep_daily` (`HOLO_BACKUP_KEEP_DAILY`), `backup_keep_weekly` (`HOLO_BACKUP_KEEP_WEEKLY`), and `backup_keep_monthly` (`HOLO_BACKUP_KEEP_MONTHLY`) SHALL apply to remote retention only (never local), each having no default and accepting `0` to `1000`. Setting or unsetting any remote retention key so that all four of `backup_keep_remote`, `backup_keep_daily`, `backup_keep_weekly`, and `backup_keep_monthly` evaluate to `0` SHALL save the change and log a warning.
+
+#### Scenario: GFS schedule with zero keep-last
+
+- **GIVEN** `backup_keep_daily` is `7`, `backup_keep_weekly` is `4`, and `backup_keep_monthly` is `6`
+- **WHEN** the user runs `holo config set backup_keep_remote 0`
+- **THEN** holo saves `0` and logs no warning
+
+#### Scenario: All remote retention counts set to zero warns
+
+- **GIVEN** `backup_keep_daily`, `backup_keep_weekly`, and `backup_keep_monthly` are unset
+- **WHEN** the user runs `holo config set backup_keep_remote 0`
+- **THEN** holo saves `0` and logs a warning that at least one remote retention count must be at least `1`
+
+#### Scenario: Out-of-range GFS retention value
+
+- **WHEN** the user runs `holo config set backup_keep_daily 1001` or `holo config set backup_keep_monthly many`
+- **THEN** holo fails with an error naming the valid range (`0 to 1000`), and leaves the file unchanged
 
 ### Requirement: Minimum free space preference
 

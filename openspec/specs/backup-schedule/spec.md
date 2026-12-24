@@ -188,7 +188,7 @@ When `backup_notify` is `pushover` and holo runs `backup create --scheduled`, ho
 
 ### Requirement: Notification messages
 
-The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `interrupted on <host>`. It SHALL use Pushover HTML with a bold label per line for the run time and duration, the apps largest first, failed apps by category, the upload, nonzero runs deleted, and the free space. holo SHALL cut a title to 250 and a body to 1,024 characters, counting the closing `…`, and never split a tag. Failed, skipped and interrupted messages SHALL use priority 1, others 0.
+The end message SHALL be titled `Backup finished`, `failed`, `skipped`, or `interrupted on <host>` using Pushover HTML with bold labels for run time/duration, apps largest first (packed added and total bytes), failures, remote status (`direct`, `uploaded`, `upload failed`, `not uploaded`, `not set`), nonzero removals, and `Free in backup_dir` (`backup_keep_local >= 1`). Cut titles at 250 and bodies at 1,024 chars without splitting tags; failed/skipped/interrupted use priority 1, others 0.
 
 #### Scenario: Failed app
 
@@ -198,36 +198,42 @@ The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `inter
 
 #### Scenario: Skipped run
 
-- **GIVEN** a scheduled run that `backup_min_free` skips
+- **GIVEN** a scheduled local run that `backup_min_free` skips
 - **WHEN** holo skips it
-- **THEN** Pushover receives `Backup skipped on <host>` at priority 1, with the free space and minimum, plus the estimate and space left when holo has an estimate
+- **THEN** Pushover receives `Backup skipped on <host>` at priority 1, with the free space and minimum
 - **AND** `holo backup schedule show` shows the last run as `failed`
 
 #### Scenario: Older upload failed
 
-- **GIVEN** a scheduled run uploads its own run, and an older run still fails to upload
+- **GIVEN** a scheduled run copies its own run to remote, and an older local run still fails to copy
 - **WHEN** the run ends
 - **THEN** the end message says this run was uploaded and that 1 older run is not on the remote yet
 
 #### Scenario: Readable summary
 
-- **GIVEN** a scheduled run `20261203T060045Z` that saves `ss` (77.0 MiB) and `dockflare` (3.0 KiB) in 21 seconds, uploads the run, and removes 1 local run and no remote run
+- **GIVEN** a scheduled run `20261223T060045Z` with `backup_keep_local` `1` that saves `ss` (added 12.0 MiB, 77.0 MiB total) and `dockflare` (added 0 B, 3.0 KiB total) in 21 seconds, copies the run to remote, and removes 1 local run
 - **WHEN** the run ends
-- **THEN** Pushover receives the request with `html=1`, and the body has the lines `<b>Run</b> 2026-12-03 06:00 UTC, took 21s`, `<b>Apps</b> 2, 77.0 MiB`, `• ss 77.0 MiB`, `• dockflare 3.0 KiB`, `<b>Remote</b> uploaded`, `<b>Cleanup</b> removed 1 local run` and `<b>Free in backup_dir</b>` with the free space
+- **THEN** Pushover receives the request with `html=1`, and the body has bold labelled lines for `Run`, `Apps`, `Remote` (`uploaded`), `Cleanup`, and `Free in backup_dir`
 
 #### Scenario: More apps than fit
 
 - **GIVEN** a scheduled run that saves 60 apps, in which `plex` fails
 - **WHEN** the run ends
-- **THEN** the body is at most 1,024 characters, keeps the `Failed` line with `plex` and the `Remote`, `Cleanup` and `Free in backup_dir` lines, and shows the largest apps that fit as whole lines, followed by `• … <N> more apps`
+- **THEN** the body is at most 1,024 characters, keeps the `Failed` line with `plex` and the `Remote`, `Cleanup`, and `Free in backup_dir` lines, and shows the largest apps that fit followed by `• … <N> more apps`
 - **AND** a failure list that does not fit ends with `… <N> more`
 
 #### Scenario: Restart failure
 
-- **GIVEN** a scheduled stop-mode run in which Docker cannot start a container of `plex` again after its archive
+- **GIVEN** a scheduled stop-mode run in which Docker cannot start a container of `plex` again after its backup
 - **WHEN** the run ends with exit 1
 - **THEN** Pushover receives `Backup failed on <host>`, and the body has `<b>Failed</b> plex (restart)` and no `plex` app row
 - **AND** `backup-stopped` keeps the container for the next backup or restore
+
+#### Scenario: Direct-to-remote summary reports direct and omits local free space
+
+- **GIVEN** `backup_keep_local` is `0` and a scheduled run streams directly to `backup_remote`, pruning 1 expired remote run
+- **WHEN** the run ends
+- **THEN** Pushover receives `Backup finished on <host>` with `<b>Remote</b> direct`, `<b>Cleanup</b> removed 1 remote run`, and no `Free in backup_dir` line
 
 ### Requirement: Notification failures
 
@@ -274,13 +280,3 @@ When `backup_notify` is set, `holo backup schedule daily` and `weekly` SHALL sen
 - **GIVEN** `backup_notify` is `pushover` and the credentials are right
 - **WHEN** the user runs `holo backup schedule daily`
 - **THEN** the timer is installed, holo says that it sent a Pushover test notification, and exits with 0
-
-### Requirement: Zero local retention cleanup line
-
-When `backup_keep_local` is `0` and local retention removes the local copy of the just-uploaded run, the `Cleanup` line of the Pushover end message SHALL read `removed local copy after upload` (when no older local runs were also removed) or `removed local copy and <N> older local run(s)` (plus ` and <M> remote run(s)` when remote runs were also removed). When the current run stays local, the existing `Cleanup` wording SHALL stay unchanged.
-
-#### Scenario: Summary with zero local retention
-
-- **GIVEN** `backup_keep_local` is `0` and a scheduled run saves `plex`, uploads and verifies it, and removes the local copy of the new run (with no older runs removed)
-- **WHEN** the run ends
-- **THEN** Pushover receives `Backup finished on <host>` whose `Cleanup` line is `<b>Cleanup</b> removed local copy after upload`

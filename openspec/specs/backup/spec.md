@@ -8,29 +8,78 @@ Define how `holo backup` saves the host preferences and stacks and each app's fo
 
 ### Requirement: Back up the host
 
-`holo backup create [<address>…]` SHALL write one run: a folder in `backup_dir` that holds `holo.tar.zst`, one `apps/<name>.tar.zst` for each app it covers, and `manifest.toml`. Without an address, the run SHALL cover supported apps in every registered stack. With addresses (`name` or `stack/name`), it SHALL cover only those services. Every run SHALL include `holo.tar.zst`. holo SHALL exit with 0 when every archive was written and every upload and deletion succeeded.
+`holo backup create [<address>…]` SHALL write one run (`YYYYMMDDTHHMMSSZ`) into `<backup_dir>/repo` when `backup_keep_local >= 1`, or directly into `rclone:<backup_remote>/<host>/repo` when `backup_keep_local` is `0`. Each selected app gets a tagged `kind:app` snapshot of `/apps/<app>` (with `--host <host>` and verified `--parent`), committed by a final `kind:config` snapshot. holo SHALL exit 0 only when all backups, copies, and retention succeed.
 
 #### Scenario: Full run
 
-- **GIVEN** the registered stacks `infra`, with `dockflare`, and `media`, with `plex`, and the folders `/opt/dockflare` and `/opt/plex`
+- **GIVEN** registered stacks `infra` (`dockflare`) and `media` (`plex`) and folders `/opt/dockflare` and `/opt/plex`
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo writes `holo.tar.zst`, `apps/dockflare.tar.zst`, `apps/plex.tar.zst` and `manifest.toml` in a new run folder, and exits with 0
+- **THEN** holo writes `kind:app` snapshots for `dockflare` and `plex` and commits `kind:config` with `manifest.toml`, exiting with 0
 
 #### Scenario: One app
 
 - **WHEN** the user runs `holo backup create plex`
-- **THEN** the run holds `holo.tar.zst` and `apps/plex.tar.zst`, and no other app archive
+- **THEN** the run writes a `kind:app` snapshot for `plex` and a `kind:config` snapshot, and no other app snapshot
 
 #### Scenario: Unknown address
 
 - **WHEN** the user runs `holo backup create nope`
-- **THEN** holo names the address and writes no run
+- **THEN** holo names the address and writes no snapshot
 
 #### Scenario: Retention fails after a good run
 
-- **GIVEN** no `backup_remote`, and an old run that holo cannot delete
-- **WHEN** `holo backup create` writes every archive
-- **THEN** holo warns and names the old run, and exits with 1
+- **GIVEN** no `backup_remote`, and `restic forget` or `restic prune` fails after the new run finishes
+- **WHEN** `holo backup create` finishes all snapshots
+- **THEN** holo warns with the retention error and exits with 1
+
+#### Scenario: Interrupted run stays incomplete
+
+- **WHEN** holo is killed after writing `dockflare` and before committing `kind:config`
+- **THEN** `holo backup ls` lists that run as `incomplete` and `latest` skips it
+
+### Requirement: Restic binary and password
+
+Repository operations SHALL require `restic` (`>= 0.18.0`, resolving `mise` shims and verifying a static Linux binary before stopping containers) and non-empty `RESTIC_PASSWORD` in `holo env` or the environment. Missing/outdated `restic` or missing `RESTIC_PASSWORD` SHALL fail before stopping containers or writing data. holo SHALL never pass `RESTIC_PASSWORD` in CLI flags, container `-e` args, logs, or errors.
+
+#### Scenario: Missing password
+
+- **GIVEN** `RESTIC_PASSWORD` is unset in `env.toml` and in the environment
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo fails before taking a snapshot or stopping containers, and tells the user to set `RESTIC_PASSWORD` with `holo env set RESTIC_PASSWORD` and keep an offline copy
+
+#### Scenario: Missing or outdated restic binary
+
+- **GIVEN** `restic` is absent from `PATH` or reports version `0.17.3`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo fails and says that holo requires `restic` 0.18.0 or newer
+
+#### Scenario: Dynamic restic binary rejected before stopping containers
+
+- **GIVEN** the `restic` binary on `PATH` requires shared libraries
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo fails before stopping any container and says to install the static `restic` release binary
+
+### Requirement: Repository layout and initialization
+
+When `backup_keep_local >= 1`, `<backup_dir>/repo` (mode `0700`) SHALL hold the local Restic v2 repo, with cache and pack temp space outside `backup_dir` (`RESTIC_CACHE_DIR` or `$XDG_CACHE_HOME/holo/restic` and `restic-tmp`). Missing repos SHALL auto-init on `backup create` (copying chunker params from an existing remote repo if present). Non-empty non-repo dirs, wrong passwords (exit 12), and locked repos (exit 11) SHALL fail clearly. Duplicate run timestamps SHALL be rejected.
+
+#### Scenario: First backup initializes the local repository
+
+- **GIVEN** `backup_keep_local` is `1` and `<backup_dir>/repo` does not exist
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo creates `<backup_dir>/repo` with mode `0700`, initializes a Restic v2 repository, and writes the run's snapshots
+
+#### Scenario: Wrong repository password
+
+- **GIVEN** `<backup_dir>/repo` was initialized with another password
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo fails reporting that `RESTIC_PASSWORD` does not unlock the repository, and changes nothing
+
+#### Scenario: Legacy tar runs in backup_dir stay untouched
+
+- **GIVEN** `backup_dir` still holds an older tar folder `20261201T030000Z`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo creates `<backup_dir>/repo`, ignores the legacy folder, and leaves it untouched
 
 ### Requirement: App names
 
@@ -42,34 +91,25 @@ An app name SHALL be one UTF-8 service folder name of at most 228 bytes, with no
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo archives the data of `my_app`, warns that it skips `bad:name`, and includes both service folders in the config archive
 
-### Requirement: Run folder
-
-holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and write it as `<name>.partial` until the run ends. It SHALL then rename it to its name. Run folders SHALL have mode 0700 and their files mode 0600. holo SHALL delete a run only when asked with `holo backup rm` or as "Local retention" says. `holo backup ls`, `show`, `verify` and `restore` SHALL treat a `.partial` folder as incomplete.
-
-#### Scenario: Interrupted run
-
-- **WHEN** holo is killed while it writes a run
-- **THEN** the run folder keeps its `.partial` name, and `holo backup ls` lists it as incomplete
-
 ### Requirement: Manifest
 
-`manifest.toml` SHALL record format 1, holo version, run time, host, `data_dir`, `stacks_dir`, and stack paths. Per archive it SHALL record kind, name, stack, mode, SHA-256, size, bytes read, file and warning counts, patterns with sources, skipped stack files, status, and error. Valid modes are `snapshot`, `stopped`, `live` and `unavailable`. holo SHALL reject newer formats and invalid app or stack names.
+`manifest.toml` inside `kind:config` SHALL record format `2`, holo version, run time, host, redacted `data_dir`, `stacks_dir`, `default_stacks_dir`, `uid`, `gid`, and stacks. Per target it SHALL record kind, name, stack, mode, `snapshot_id` and `canonical_id` (for completed apps), logical bytes, packed added bytes, file/warning counts, redacted rules/sources, raw skipped stack files (masked on `show`), status, and redacted error. holo SHALL reject unsupported formats and invalid names.
 
 #### Scenario: Newer format
 
-- **GIVEN** a run whose manifest has format version 2
-- **WHEN** the user runs `holo backup verify` or `holo restore` on it
+- **GIVEN** a `kind:config` snapshot whose `manifest.toml` has format version `3`
+- **WHEN** the user runs `holo backup show` or `holo restore` on it
 - **THEN** holo fails and says that a newer holo wrote the run
 
 ### Requirement: Backup folder checks
 
-Before a run, holo SHALL create `backup_dir` with mode 0700 when it is missing. It SHALL refuse a `backup_dir` that is inside `data_dir`, inside a registered stack, or inside the folder of the config file, compared as real paths, and write no run.
+When `backup_keep_local >= 1`, holo SHALL create `backup_dir` (mode `0700`) when missing and SHALL refuse a `backup_dir` inside `data_dir`, a registered stack, or the config folder (compared as real paths), or a layout where those protected folders lie inside `<backup_dir>/repo`.
 
 #### Scenario: Backup folder in the data folder
 
-- **GIVEN** `data_dir` is `/opt` and `backup_dir` is `/opt/backups`
+- **GIVEN** `data_dir` is `/opt`, `backup_dir` is `/opt/backups`, and `backup_keep_local` is `1`
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo fails, names both preferences, and writes no run
+- **THEN** holo fails, names both preferences, and writes no snapshot
 
 ### Requirement: App data folders and registered stacks
 
@@ -98,16 +138,6 @@ For every registered app with a valid name, holo SHALL compare the real path of 
 - **GIVEN** `data_dir` is `/opt`, `media` is registered at `/opt/stacks/media`, and the registered app `alpha` has data in `/opt/alpha`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo accepts the layout because the stack shares no app folder
-
-### Requirement: Protected folders inside run folders
-
-For `holo backup create`, `upload`, `download`, and `rm`, holo SHALL refuse a layout where the real path of `data_dir`, the configuration folder or a registered stack is inside a run folder under `backup_dir`, including a `.partial` run. It SHALL name the protected folder, the run folder and `backup_dir`. A protected folder under another child of `backup_dir` is allowed.
-
-#### Scenario: Stack in a run folder
-
-- **GIVEN** `backup_dir` is `/srv/backups` and the registered stack `media` is at `/srv/backups/20000101T000000Z.partial`
-- **WHEN** the user runs `holo backup create` or `holo backup rm 20000101T000000Z.partial`
-- **THEN** holo refuses the layout, explains that it removes old run folders, tells the user to move the stack or change `backup_dir`, and deletes nothing
 
 ### Requirement: Registered stacks must be available
 
@@ -157,45 +187,43 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 
 ### Requirement: Preserve earlier app data when all selected app folders are missing
 
-holo SHALL refuse if all selected app folders are missing and this host's newest healthy local or cached run archived any of them. Recreated folders count as present. holo SHALL refuse if the config file is missing and a healthy local run recorded a stack. For a missing config file, a real run SHALL first recover `backup-stopped` containers before reading `backup_dir`. holo SHALL stop before free space checks, creating `backup_dir`, writing a run or retention. A dry run SHALL warn and exit 0.
+holo SHALL refuse if all selected app folders are missing and this host's active prior state (newest healthy run in `<backup_dir>/repo` when `backup_keep_local >= 1`, or `<config_dir>/backup-state.toml` when `backup_keep_local == 0`) recorded any of them. It SHALL refuse if the config file is missing and a healthy local run recorded a stack, recovering `backup-stopped` first on a real run. It SHALL stop before snapshots, stops, or retention. A dry run SHALL warn and exit 0.
 
 #### Scenario: Data filesystem is unavailable
 
-- **GIVEN** the newest healthy local run for this host holds an archive for `plex`, and `data_dir` is missing or empty
+- **GIVEN** the newest healthy local run for this host recorded `plex`, and `data_dir` is missing or empty
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo reports that no app has a data folder and names the earlier run, exits with 1, and preserves earlier runs
 
 #### Scenario: Missing data in a dry run
 
-- **GIVEN** the newest healthy local run for this host holds an archive for `plex`, and no selected app has a data folder
+- **GIVEN** the newest healthy local run for this host recorded `plex`, and no selected app has a data folder
 - **WHEN** the user runs `holo backup create plex --dry-run`
-- **THEN** holo warns `the run would fail` and names the earlier run, lists no stop, upload or removal, and exits with 0 unless planning fails for an app
+- **THEN** holo warns `the run would fail` and names the earlier run, lists no stop, upload, or removal, and exits with 0 unless planning fails for an app
 
 #### Scenario: First run or earlier run with only configuration
 
-- **GIVEN** no selected app has a data folder, and this host has no earlier healthy local or cached run, or that run holds only configuration
+- **GIVEN** no selected app has a data folder, and this host has no earlier healthy run, or that run holds only configuration
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo writes a healthy run with only the config archive
+- **THEN** holo writes a healthy run with only the `kind:config` snapshot
 
 #### Scenario: One of two app folders is missing
 
-- **GIVEN** the newest healthy local run for this host holds archives of `plex` and `caddy`, and only `caddy` still has a data folder
+- **GIVEN** the newest healthy local run recorded `plex` and `caddy`, and only `caddy` still has a data folder
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo notes that `plex` has no data folder and writes a healthy run with the config and `caddy` archives
+- **THEN** holo notes that `plex` has no data folder and writes a healthy run with `caddy` and `kind:config`
 
 #### Scenario: Config file is missing
 
-- **GIVEN** the config file is missing, the newest healthy local run for this host recorded a registered stack, and there is no `backup-stopped` journal
+- **GIVEN** the config file is missing, the newest healthy local run in `<backup_dir>/repo` recorded a registered stack, and there is no `backup-stopped` journal
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo names the missing file and the earlier run, exits with 1 before writing any files, and preserves earlier runs
-- **AND** holo suggests mounting the filesystem, restoring the config with `holo restore <time> --config`, or writing a new config with `holo config set` or `holo stack add` if the user removed it on purpose
+- **THEN** holo names the missing file and the earlier run, suggests `holo restore <time> --config`, exits with 1, and preserves earlier runs
 
 #### Scenario: Missing config file after an interrupted run
 
-- **GIVEN** the config file is missing, the newest healthy local run for this host recorded a registered stack, and `backup-stopped` lists a stopped container
+- **GIVEN** the config file is missing, the newest healthy local run recorded a stack, and `backup-stopped` lists a stopped container
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo starts the container and removes `backup-stopped` before it reports the missing config file and exits with 1
-- **AND** holo preserves earlier runs and writes no new run
+- **THEN** holo starts the container and removes `backup-stopped` before reporting the missing config file and exiting with 1
 
 #### Scenario: Missing config file and unreadable backup_dir after an interrupted run
 
@@ -206,42 +234,54 @@ holo SHALL refuse if all selected app folders are missing and this host's newest
 
 #### Scenario: Missing config file that set backup_dir
 
-- **GIVEN** the missing config file set `backup_dir` or `hostname`, and no healthy run of this host is in the `backup_dir` that applies without it
+- **GIVEN** the missing config file set `backup_dir` or `hostname`, and no healthy run of this host exists in the default `<backup_dir>/repo`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo finds no earlier run and writes a new run in the `backup_dir` that applies without the file
 
 #### Scenario: Missing config file in a dry run
 
-- **GIVEN** the config file is missing and the newest healthy local run for this host recorded a registered stack
+- **GIVEN** the config file is missing and the newest healthy local run recorded a registered stack
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo warns `the run would fail: <message>` with the same message as a real run, lists no stop, upload or removal, and exits with 0
+- **THEN** holo warns `the run would fail: <message>` with the same message as a real run and exits with 0
 
 #### Scenario: Existing config file has no registered stacks
 
-- **GIVEN** the config file exists and has no registered stack, and the newest healthy local run for this host recorded one or more stacks
+- **GIVEN** the config file exists with no registered stack, and the newest healthy local run recorded stacks
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo writes a healthy run with only the config archive
+- **THEN** holo writes a healthy run with only `kind:config`
 
-### Requirement: Config archive
+### Requirement: Config snapshot
 
-`holo.tar.zst` SHALL hold the config file, `env.toml` when it exists, and the files of every registered stack, including `.env`, `.holo-stack`, `.disabled` and `compose.local.yml`, and SHALL exclude the generated `.compose.auto*.yml` files and their former names `compose.auto*.yml` in the stack root. holo SHALL write it first, as the user. holo SHALL skip a stack file that the user can't read with a warning that names it, and list it in the manifest.
+Each run's `kind:config` snapshot SHALL be backed up with `restic backup .` from a mode-`0700` staging folder holding `manifest.toml`, `config/config.toml`, `config/env.toml` (when present), and stacks (excluding `.compose.auto*.yml`/`compose.auto*.yml`), tagged `state:pending`, and promoted ONLY after exit 0 via `restic tag --retry-lock 30s --json` confirming `changed_snapshots == 1`. Promoted beats leftover `state:pending`; unpromoted counts as incomplete.
 
 #### Scenario: Unreadable stack file
 
-- **GIVEN** a file in a stack folder that the user can't read
+- **GIVEN** a file in a stack folder that the user cannot read
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo warns and names the file, leaves it out of `holo.tar.zst`, lists it in the manifest, and finishes the run
+- **THEN** holo warns and names the file, leaves it out of `kind:config`, lists it in `manifest.toml`, and finishes the run
 
-#### Scenario: Config archive written
+#### Scenario: Config snapshot committed
 
-- **WHEN** holo finishes the config archive
-- **THEN** it logs `✓ archived the config and stacks (<size>)` with the size in the units of `holo backup ls`
+- **WHEN** holo finishes committing the `kind:config` snapshot
+- **THEN** it logs `✓ backed up the config and stacks` with the added and total sizes
 
 #### Scenario: Unreadable stack file with a name that is not UTF-8
 
-- **GIVEN** a file whose name holds the byte `0xE9`, in a stack folder, that the user can't read
+- **GIVEN** an unreadable file in a stack folder whose name holds byte `0xE9`
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo warns and names the file with U+FFFD in place of that byte, lists it in the manifest the same way, and finishes the run
+- **THEN** holo warns and lists the file in `manifest.toml` with U+FFFD in place of that byte, and finishes the run
+
+#### Scenario: Failed config snapshot is not published
+
+- **GIVEN** `restic backup .` for `kind:config` exits with code 3 after writing a snapshot
+- **WHEN** holo handles the exit code
+- **THEN** holo forgets that config snapshot so the run remains unpublished and exits with 1
+
+#### Scenario: Active repository lock fails pre-flight before stopping containers
+
+- **GIVEN** the target repository still holds a non-stale lock after `restic unlock`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo fails before stopping any container or writing snapshots and reports the active lock
 
 ### Requirement: Snapshot
 
@@ -322,45 +362,43 @@ When a snapshot is available and an app's folder is a mount point, contains a mo
 
 ### Requirement: Stop per app
 
-Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
-
-A selected container that uses `--rm` or is paused SHALL fail the app before any stop, also in a dry run.
+Without a snapshot, holo SHALL stop, back up, and restart one app at a time (noting that with `backup_keep_local = 0`, containers stay stopped while the app uploads directly to the remote). It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents, starting providers first. A selected `--rm` or paused container SHALL fail the app before any stop, also in a dry run.
 
 #### Scenario: Stop and start
 
 - **GIVEN** no usable snapshot and the running container `plex` binds `/opt/plex/config`
 - **WHEN** the user runs `holo backup create plex`
-- **THEN** holo runs `docker stop` for `plex`, writes `apps/plex.tar.zst`, runs `docker start` for `plex`, and records the mode `stopped`
+- **THEN** holo runs `docker stop` for `plex`, backs up `plex`, runs `docker start` for `plex`, and records mode `stopped`
 
 #### Scenario: Stop and start under the step
 
 - **GIVEN** no usable snapshot and the running container `plex` binds `/opt/plex/config`
 - **WHEN** holo backs up `plex`
-- **THEN** it logs `→ archiving plex (stopped)`, then the `stopping` and `starting` detail lines under it, then `✓ archived plex (<size>)`
+- **THEN** it logs `→ backing up plex (stopped)`, then the `stopping` and `starting` detail lines under it, then `✓ backed up plex (...)`
 
 #### Scenario: Shared network namespace
 
-- **GIVEN** the container `vpn` binds `/opt/vpn` and the container `client` uses `network_mode: service:vpn`
+- **GIVEN** `vpn` binds `/opt/vpn` and `client` uses `network_mode: service:vpn`
 - **WHEN** holo backs up `vpn` without a snapshot
-- **THEN** holo stops `client`, then `vpn`, and after the archive starts `vpn`, then `client`
+- **THEN** holo stops `client`, then `vpn`, and after the backup starts `vpn`, then `client`
 
 #### Scenario: Container that never stops
 
-- **GIVEN** the container `tunnel` binds `/opt/plex/certs` and has the label `holo.backup.stop: "false"`
+- **GIVEN** `tunnel` binds `/opt/plex/certs` and has `holo.backup.stop: "false"`
 - **WHEN** holo backs up `plex` without a snapshot
 - **THEN** holo doesn't stop `tunnel`
 
 #### Scenario: Docker removes a selected container when it stops
 
-- **GIVEN** `job` runs with `--rm` and has a writable bind in `plex`, and another app can be archived
+- **GIVEN** `job` runs with `--rm` and has a writable bind in `plex`, and another app can be backed up
 - **WHEN** holo runs a stop-per-app backup
-- **THEN** holo names `job`, fails `plex` at the `stop` stage without stopping any of its containers, archives the other app, and exits with 1
+- **THEN** holo names `job`, fails `plex` at the `stop` stage without stopping any of its containers, backs up the other app, and exits with 1
 
 #### Scenario: Paused container
 
-- **GIVEN** the paused container `worker` has a writable bind in `plex`, and another app can be archived
+- **GIVEN** paused container `worker` has a writable bind in `plex`, and another app can be backed up
 - **WHEN** holo runs a stop-per-app backup
-- **THEN** holo names `worker`, says that Docker resumes a paused container to stop it, fails `plex` without stopping any of its containers, archives the other app, and exits with 1
+- **THEN** holo names `worker`, says Docker resumes a paused container to stop it, fails `plex` without stopping any of its containers, backs up the other app, and exits with 1
 
 ### Requirement: Resolve bind sources in stop mode
 
@@ -400,19 +438,19 @@ With `--live`, holo SHALL make no snapshot, stop no container, read the live fol
 
 ### Requirement: Containers come back
 
-holo SHALL journal planned stops in `backup-stopped` beside config and restart them after failure or caught SIGINT/SIGTERM/SIGHUP (keeping inherited ignores), reporting other errors before exit 130; a second signal (except repeated SIGHUP) exits at once, keeping the journal with a rerun hint. Before planning backup or restore, it SHALL try each ID, skip missing ones, warn and keep only failed IDs, ask to fix Docker errors and rerun, and remove it on full recovery. Dry runs leave it alone.
+holo SHALL journal planned stops in `backup-stopped` beside config and restart them after failure or caught SIGINT/SIGTERM/SIGHUP (keeping inherited ignores), signalling `restic` gracefully first so locks release before stopping any bridge, reporting errors before exit 130. A second signal (except repeated SIGHUP) exits at once, keeping the journal with a rerun hint. Before planning backup or restore, holo SHALL recover `backup-stopped` IDs (skipping missing ones). Dry runs leave it alone.
 
 #### Scenario: Ctrl-C during a stop
 
 - **GIVEN** holo stopped `plex` to back it up
 - **WHEN** the user presses Ctrl-C
-- **THEN** holo stops its helper, starts `plex`, keeps the run as `.partial`, and exits with 130
+- **THEN** holo signals `restic` cleanly, waits for lock release, starts `plex`, leaves the run unpublished (`incomplete`), and exits with 130
 
 #### Scenario: Second signal escalates a stuck cleanup
 
-- **GIVEN** a backup or restore received a first SIGINT while stopping or restarting containers and cleanup is still waiting on Docker
+- **GIVEN** a backup or restore received a first SIGINT while stopping or restarting containers and cleanup is still waiting
 - **WHEN** a second SIGINT arrives
-- **THEN** holo force-stops active helpers, keeps `backup-stopped`, prints a hint to rerun `holo backup create` or `holo restore` to restart stopped containers, and exits immediately with 130
+- **THEN** holo force-stops active helpers and bridges, keeps `backup-stopped`, prints a hint to rerun `holo backup create` or `holo restore`, and exits immediately with 130
 
 #### Scenario: Inherited SIGHUP ignore is preserved
 
@@ -422,31 +460,43 @@ holo SHALL journal planned stops in `backup-stopped` beside config and restart t
 
 #### Scenario: Killed during a stop
 
-- **GIVEN** holo was killed after it stopped `plex`, so `backup-stopped` lists `plex`
+- **GIVEN** holo was killed after stopping `plex`, so `backup-stopped` lists `plex`
 - **WHEN** the user next runs `holo backup create` or `holo restore`
 - **THEN** holo first starts `plex` with a note
 
 ### Requirement: Exclusions
 
-holo SHALL leave out of an app's archive the paths that match the union of the `exclude` list in `<stack>/<name>/backup.toml`, the lines of the label `holo.backup.exclude` as the container gets them, and each `--exclude`. Patterns SHALL use `.gitignore` syntax relative to the app's folder. An excluded folder SHALL stay in the archive as an empty folder. holo SHALL reject an invalid pattern before any snapshot or stop, and record each pattern with its source in the manifest.
+holo SHALL enforce `backup.toml`, `holo.backup.exclude`, and `--exclude` via `rules::matcher` in a pre-walk across all modes, writing escaped patterns only to `/var/tmp/holo/excludes` (never CLI args). Excluded dirs/dir-mounts stay empty; file-mounts, FIFOs, and devices warn and skip; sockets skip silently. For mutable sources (`live` and `stopped`), holo SHALL strip raced entries via `restic ls` + `restic rewrite --forget`. Rules redact in `manifest.toml`.
 
 #### Scenario: Patterns from three places
 
-- **GIVEN** `media/plex/backup.toml` with `exclude = ["Cache/"]`, the label `holo.backup.exclude: "*.log"` on the `plex` service, and `--exclude Transcode/`
+- **GIVEN** `media/plex/backup.toml` with `exclude = ["Cache/"]`, `holo.backup.exclude: "*.log"` on `plex`, and `--exclude Transcode/`
 - **WHEN** the user runs `holo backup create plex --exclude Transcode/`
-- **THEN** `apps/plex.tar.zst` holds the `Cache/` and `Transcode/` folders empty, and no `.log` file
+- **THEN** the `plex` snapshot holds `Cache/` and `Transcode/` as empty folders, excludes `*.log`, and keeps a regular file named `Cache` if one exists
 
 #### Scenario: Pattern without a slash
 
 - **GIVEN** the pattern `*.tmp`
 - **WHEN** holo backs up an app with `a.tmp` and `x/y/b.tmp`
-- **THEN** the archive holds neither file
+- **THEN** the snapshot holds neither file
 
 #### Scenario: Dollar sign in an exclude label
 
-- **GIVEN** the label `holo.backup.exclude: "/$$RECYCLE.BIN/"` on a service that binds the app folder, which holds `$RECYCLE.BIN/sample`
+- **GIVEN** the label `holo.backup.exclude: "/$$RECYCLE.BIN/"` on a service binding an app folder with `$RECYCLE.BIN/sample`
 - **WHEN** the user runs `holo backup create`
-- **THEN** the archive holds `$RECYCLE.BIN` as an empty folder without `sample`, and the manifest records the pattern `/$RECYCLE.BIN/`
+- **THEN** the snapshot holds `$RECYCLE.BIN` as an empty folder without `sample`
+
+#### Scenario: Device node in app data is skipped with a warning
+
+- **GIVEN** an app folder contains a character device node `dev/null`
+- **WHEN** holo backs up that app
+- **THEN** holo warns, excludes `dev/null` from the snapshot, and completes the backup so restore succeeds without `CAP_MKNOD`
+
+#### Scenario: Mutable backup enforces exclusions for files created after pre-walk
+
+- **GIVEN** `holo backup create --live` (or stopped mode with a `holo.backup.stop: "false"` container) runs with exclude pattern `*.tmp`, `Cache`, `*` + `!/keep`, or `NewCache/`, and a running process creates a matching file after pre-walk and before Restic scans its folder
+- **WHEN** the backup finishes
+- **THEN** the committed snapshot excludes the newly created matching entry while keeping excluded directories empty and leaking no paths into process arguments
 
 ### Requirement: Skip an app
 
@@ -524,8 +574,7 @@ A backup and its dry run SHALL change none of a stack's generated files. holo SH
 
 ### Requirement: Helper container
 
-holo SHALL archive and unpack app data in a container that runs holo's own binary as root: `docker run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges` with only the capabilities the step needs, from a local image that holo makes with `docker import` from an empty archive when it is missing.
-holo SHALL use `--mount type=bind` with quoted source and target fields for every helper bind so Docker rejects a missing source.
+holo SHALL run app backups and restores in `holo-helper:empty` using static `holo` and `restic` with `--rm -i --pull never --log-driver none --network none --read-only --cap-drop ALL --security-opt no-new-privileges`. Backups SHALL mount source at `/apps/<app>`, use disk `TMPDIR`, send password/excludes on stdin, drop UID/GID and groups with ambient `CAP_DAC_READ_SEARCH`, and pass `--host`, `--parent`/`--force`, `--with-atime`, `--pack-size 64`, and `device-id-for-hardlinks=true`.
 
 #### Scenario: First run
 
@@ -547,9 +596,21 @@ holo SHALL use `--mount type=bind` with quoted source and target fields for ever
 
 #### Scenario: Binary that can't run in the helper
 
-- **GIVEN** a holo binary that needs shared libraries
-- **WHEN** the helper container fails to start it
+- **GIVEN** a `holo` or `restic` binary that needs shared libraries
+- **WHEN** holo checks helper binaries before starting
 - **THEN** holo fails and says to use the static release binary
+
+#### Scenario: Stable path across btrfs snapshots
+
+- **GIVEN** two consecutive snapshot-mode backups of `plex` from different `.holo-snapshot-<time>` directories
+- **WHEN** holo backs up `plex` on the second run
+- **THEN** both snapshots record `/apps/plex` with the host name, holo passes the prior `plex` snapshot as `--parent`, and unchanged files are skipped without re-reading
+
+#### Scenario: Repository files stay owned by the host user
+
+- **GIVEN** `/opt/db/secret.key` is owned by root with mode `0600` and `backup_keep_local` is `1`
+- **WHEN** the user runs `holo backup create db`
+- **THEN** `db` is backed up successfully and every file created in `<backup_dir>/repo`, cache, and pack temp belongs to the host user
 
 ### Requirement: Helper labels
 
@@ -563,62 +624,47 @@ holo SHALL label each helper container `holo.managed=true` and `holo.helper=1`. 
 
 ### Requirement: Helper command in the debug log
 
-With `-v`, holo SHALL log each helper's full `docker run` command with stored environment values masked at debug level before it starts the helper.
+With `-v`, holo SHALL log each helper's `docker run` command with stored environment values masked at debug level before starting it. Neither `RESTIC_PASSWORD` nor exclude patterns SHALL appear on the `docker run` command line.
 
 #### Scenario: Helper command at debug level
 
 - **GIVEN** the app `plex` has a data folder
 - **WHEN** the user runs `holo -v backup create plex`
-- **THEN** a debug line shows `docker run --rm -i` with both `--mount type=bind,"source=…",…` fields and `__helper archive`
+- **THEN** a debug line shows `docker run --rm -i` with `--mount type=bind` and `__helper restic-backup`
 
 #### Scenario: A resolved exclusion contains a stored value
 
 - **GIVEN** a Compose label resolves to an exclusion containing a value from `holo env`
 - **WHEN** the user runs `holo -v backup create`
-- **THEN** the debug line masks that value and the archive still excludes the matching path
-
-### Requirement: Archive contents
-
-An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL start with the app folder and keep owners, modes, exact times, extended attributes, ACLs, hard links and sparse files. holo SHALL warn and skip each attribute with `=` or a line feed in its name. It SHALL skip sockets, warn for FIFOs and devices, and archive mounted folders empty with a warning. It SHALL warn for changed or missing entries, skip entries missing before their headers, and fail if the app root disappears.
-
-#### Scenario: Readable without holo
-
-- **WHEN** the user runs `zstd -d < apps/plex.tar.zst | tar -x -C /tmp/plex`
-- **THEN** the files of `/opt/plex` appear in `/tmp/plex`
-
-#### Scenario: Extended attribute value contains a line feed
-
-- **GIVEN** an extended attribute whose value contains a line feed (`0x0A`)
-- **WHEN** holo writes the app archive
-- **THEN** it stores the value as lowercase hex in `HOLO.xattr.hex.<name>`
-- **AND** GNU tar skips that attribute during extraction and warns about the unknown keyword
-
-#### Scenario: Root-owned file
-
-- **GIVEN** `/opt/ss/config.toml` is owned by root with mode 0600
-- **WHEN** holo backs up `ss`
-- **THEN** the archive holds the file with owner 0 and mode 0600
-
-#### Scenario: App archive written
-
-- **WHEN** holo finishes an app archive
-- **THEN** it logs `✓ archived <app> (<size>)` with the size in the units of `holo backup ls`
+- **THEN** the debug line contains no stored value and the backup still excludes the matching path
 
 ### Requirement: Failed apps
 
-When one app fails, holo SHALL delete its partial archive, go on with the others, record the app as failed with its error in the manifest, finish the run under its final name, and exit with 1, naming each failed app. When the disk of `backup_dir` is full, holo SHALL end the run at once, clean up, keep the folder `.partial`, and exit with 1. Workers aborted because another worker hit disk-full SHALL NOT be recorded as failed apps.
+When an app exits non-zero—including exit code `3` unless every Restic error record is a vanished file/dir strictly below `/apps/<app>` (which counts as complete with warnings)—holo SHALL mark the app failed, forget any partial snapshot for it, continue with other apps, commit `kind:config` as failed, flag deferred prune, and exit 1. On local `backup_dir` disk full (`ENOSPC`), holo SHALL stop without committing `kind:config` and exit 1.
 
 #### Scenario: One app fails
 
-- **GIVEN** the archive of `plex` fails
+- **GIVEN** backing up `plex` fails while `caddy` succeeds
 - **WHEN** the user runs `holo backup create`
-- **THEN** the other apps are written, the manifest marks `plex` as failed, and holo exits with 1
+- **THEN** `caddy` is backed up, `manifest.toml` marks `plex` as failed, and holo exits with 1
 
 #### Scenario: Disk full in parallel archiving does not record aborted siblings as failed
 
-- **GIVEN** parallel archiving is active and one worker encounters disk full (`ENOSPC`) while sibling workers are signalled to abort
+- **GIVEN** a local backup encounters disk full (`ENOSPC`) on `backup_dir`
 - **WHEN** the run cleans up and exits
-- **THEN** sibling workers aborted by the `ENOSPC` signal are not recorded as independent app failures, and the run reports disk full cleanly
+- **THEN** holo stops without committing `kind:config` and reports disk full cleanly
+
+#### Scenario: Unreadable file exit code 3 fails the app and preserves healthy runs
+
+- **GIVEN** `backup_keep_local` is `1` with an earlier healthy run, and `plex/db.sqlite` returns `EIO` or `EACCES` so `restic backup` exits 3
+- **WHEN** holo processes the result
+- **THEN** holo marks `plex` as failed, forgets its incomplete snapshot, marks the run failed so the earlier healthy run is preserved, and exits with 1
+
+#### Scenario: Vanished live file exit code 3 completes with warnings
+
+- **GIVEN** a temporary file strictly below `/apps/plex` disappears during a live read so `restic backup` exits 3 reporting only `no such file or directory`
+- **WHEN** holo processes the result
+- **THEN** `plex` is recorded as complete with warnings and holo logs the sanitized warning details
 
 ### Requirement: One run at a time
 
@@ -632,40 +678,46 @@ When one app fails, holo SHALL delete its partial archive, go on with the others
 
 ### Requirement: Dry run
 
-With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL print the mode line only when the plan has an app. It SHALL make no snapshot, stop no container, and write no run folder.
+With `--dry-run`, `holo backup create` SHALL print the target repository, mode and reason, each app with folder, masked exclusions, and containers to stop, skipped apps, warnings, free space when `backup_keep_local >= 1`, and planned local removals without calling `rclone`. It SHALL make no snapshot, stop no container, and write no repository data or lock files.
 
 #### Scenario: Plan only
 
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo prints the plan, runs no `docker stop` and no `btrfs` command, and creates no run folder
+- **THEN** holo prints the plan, runs no `docker stop` and no `btrfs` command, and writes no repository data
 
 #### Scenario: Retention in the plan
 
-- **GIVEN** `backup_keep_local` is `2`, no `backup_remote`, and three healthy runs in `backup_dir`
+- **GIVEN** `backup_keep_local` is `2`, no `backup_remote`, and three healthy runs in `<backup_dir>/repo`
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo lists the two oldest runs as runs that a healthy run would remove, and deletes nothing
+- **THEN** holo lists the two oldest runs that a healthy run would forget, and modifies nothing
 
 #### Scenario: Remote in the plan
 
 - **GIVEN** `backup_remote` is set
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo notes that the run would be uploaded to `<backup_remote>/<host>`, and runs no `rclone` command
+- **THEN** holo notes the remote repository `<backup_remote>/<host>/repo` and runs no `rclone` command
+
+#### Scenario: Direct-to-remote dry run
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is `holo_backup:`
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo notes that snapshots stream directly to `holo_backup:<host>/repo`, skips local `backup_dir` free space checks, and exits with 0
 
 ### Requirement: List runs
 
-`holo backup ls` SHALL list readable runs in `backup_dir` on stdout, newest first. Each line SHALL give the name, age, state (`complete`, `failed: <n>` or `incomplete`), count (`1 app` or `<n> apps`), size and modes. The size SHALL sum the archives for a finished run and the files for a partial run. Sizes SHALL use binary units with one decimal, or bytes below 1 KiB. holo SHALL warn about unreadable runs and continue the list.
+`holo backup ls [--json]` SHALL list runs of this host in the active repository (`<backup_dir>/repo` when `backup_keep_local >= 1`, or `rclone:<backup_remote>/<host>/repo` when `backup_keep_local` is `0`) using `--no-lock`, newest first, with name, age, state (`complete`, `failed: <n>`, or `incomplete`), app count, logical size, and modes. Runs of other hosts SHALL be omitted. If the repository does not exist, holo SHALL print nothing and exit 0.
 
 #### Scenario: Runs listed
 
-- **GIVEN** a complete run and an interrupted one
+- **GIVEN** the active repository holds a complete run and an interrupted run lacking `kind:config`
 - **WHEN** the user runs `holo backup ls`
-- **THEN** stdout lists both, and marks the interrupted one `incomplete`
+- **THEN** stdout lists both runs newest first and marks the interrupted one `incomplete`
 
 #### Scenario: Unreadable run omitted
 
-- **GIVEN** a readable run and a finished run folder without a manifest
+- **GIVEN** the active repository holds a readable run and a `kind:config` snapshot with invalid summary metadata
 - **WHEN** the user runs `holo backup ls`
-- **THEN** holo warns that the list leaves out the unreadable run, prints the readable run and its total, and exits with 0
+- **THEN** holo warns that the list leaves out the unreadable run, prints the readable run and total, and exits with 0
 
 ### Requirement: Run list layout
 
@@ -679,23 +731,68 @@ Each run line of `holo backup ls`, with or without `--remote` or `--all`, SHALL 
 
 ### Requirement: Total of the runs
 
-After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>`, with `1 run` for one listed run, and the sum of the sizes on the lines above. It SHALL print no total line when the list is empty.
+After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>` (with `1 run` for one listed run, plus stored repository size when available). It SHALL print no total line when the list is empty.
 
 #### Scenario: Total of the runs
 
-- **GIVEN** two runs of 1.0 GiB each in `backup_dir`
+- **GIVEN** the active repository holds two runs of 1.0 GiB logical size each
 - **WHEN** the user runs `holo backup ls`
-- **THEN** each line shows `1.0 GiB`, and the last line is `total  2 runs  2.0 GiB`
+- **THEN** each line shows `1.0 GiB` and the last line prints `total  2 runs` with the total size
 
-### Requirement: Verify a run
+### Requirement: Verify repository
 
-`holo backup verify [<run>]` SHALL check, for the given run or `latest`, each archive's SHA-256 against the manifest and read every archive to its end, checking member paths, types, and metadata required by restore. It SHALL exit with 0 when all pass, and fail naming each archive that doesn't.
+`holo backup verify [--remote] [--host <host>] [--read-data | --read-data-subset <spec>]` SHALL take the backup lock and run `restic check` against the active repository (remote when `--remote` or `--host` is given, or when `backup_keep_local` is `0`; local `<backup_dir>/repo` when `backup_keep_local >= 1`). It SHALL forward `--read-data` or `--read-data-subset`, exit 0 on pass, and fail with Restic's error otherwise.
 
-#### Scenario: Damaged archive
+#### Scenario: Verify local repository structure
 
-- **GIVEN** `apps/plex.tar.zst` was changed after the run
-- **WHEN** the user runs `holo backup verify`
-- **THEN** holo fails and names `apps/plex.tar.zst`
+- **WHEN** `backup_keep_local` is `1` and the user runs `holo backup verify`
+- **THEN** holo takes the backup lock, runs `restic check` against `<backup_dir>/repo`, and exits with 0 when it passes
+
+#### Scenario: Sampled data verification on remote
+
+- **GIVEN** `backup_remote` is set
+- **WHEN** the user runs `holo backup verify --remote --read-data-subset 5%`
+- **THEN** holo takes the backup lock and runs `restic check --read-data-subset 5%` against `rclone:<backup_remote>/<host>/repo`
+
+#### Scenario: Verify another host implies remote
+
+- **GIVEN** `backup_keep_local` is `1` and `backup_remote` is `r2:holo-backups`
+- **WHEN** the user runs `holo backup verify --host old-host`
+- **THEN** holo checks `rclone:r2:holo-backups/old-host/repo`, not the local repository
+
+#### Scenario: Damaged repository fails verification
+
+- **GIVEN** a packfile in the repository is corrupted
+- **WHEN** the user runs `holo backup verify --read-data`
+- **THEN** `restic check` fails and holo exits with 1 reporting the verification error
+
+### Requirement: Prune unreferenced repository data
+
+`holo backup prune [--remote] [--max-unused <spec>] [--dry-run]` SHALL take `backup.lock` and run `restic prune` against the active repo (defaulting `--max-unused` to `5%`). Before writes, holo SHALL read `was_pending` then persist `prune_pending = true` in `backup-state.toml`. Maintenance SHALL prune if `was_pending`, forgets, failures, or rewrites occurred (not `restic tag` promotion), clearing on prune or clean `!was_pending` finish; never prune during exit 130.
+
+#### Scenario: Manual prune on the remote
+
+- **GIVEN** `backup_remote` is set
+- **WHEN** the user runs `holo backup prune --remote --max-unused 0`
+- **THEN** holo runs `restic prune --max-unused 0` against the remote repository and reports the outcome
+
+#### Scenario: Automatic prune after forgetting expired runs
+
+- **GIVEN** retention forgets snapshots of 2 expired runs
+- **WHEN** forgetting finishes
+- **THEN** holo runs `restic prune --max-unused 5%` on that repository
+
+#### Scenario: No prune when a healthy run forgets nothing
+
+- **GIVEN** a healthy run finishes with no pending deferred prune and retention finds no expired runs
+- **WHEN** retention finishes
+- **THEN** holo skips `restic prune`
+
+#### Scenario: Interrupted run defers prune to next locked backup
+
+- **GIVEN** a backup was interrupted by Ctrl-C or `SIGKILL` mid-write
+- **WHEN** the user next runs `holo backup create` or `holo backup upload`
+- **THEN** holo runs `restic prune --max-unused 5%` during maintenance without delaying the earlier interrupt exit 130
 
 ### Requirement: Secrets stay out of output
 
@@ -768,97 +865,97 @@ For each container that a backup leaves running only because of `holo.backup.sto
 
 #### Scenario: Label keeps a container running
 
-- **GIVEN** the container `tunnel` binds `/opt/plex/certs` and has the label `holo.backup.stop: "false"`
+- **GIVEN** the container `tunnel` binds `/opt/plex/certs` and has `holo.backup.stop: "false"`
 - **WHEN** the user runs `holo backup create plex --dry-run`, or the backup without a snapshot
 - **THEN** holo prints that it keeps `tunnel` running because of `holo.backup.stop`
 
 ### Requirement: Free space in the dry run
 
-The dry run SHALL give the free space of `backup_dir` in binary units with one decimal, such as `38.2 GiB`, and say when the run would create that folder.
+When `backup_keep_local >= 1`, the dry run SHALL give the free space of `backup_dir` in binary units with one decimal, such as `38.2 GiB`, and say when the run would create that folder. When `backup_keep_local` is `0`, the dry run SHALL omit `backup_dir` free space because no local repository is written.
 
 #### Scenario: New backup folder
 
-- **GIVEN** `backup_dir` doesn't exist yet
+- **GIVEN** `backup_keep_local` is `1` and `backup_dir` doesn't exist yet
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo prints the free space in binary units and says that the run will create `backup_dir`
 
 ### Requirement: Local retention
 
-After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs of this host in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs of this host, holo SHALL delete nothing. For `backup_keep_local` `0`, see Zero local retention.
+When `backup_keep_local >= 1`, after `backup create` or `backup upload`, holo SHALL apply keep-last only (`backup_keep_local`, ignoring remote GFS keys) to healthy runs of this host in `<backup_dir>/repo`, plus at most the newest `2` failed/incomplete runs newer than the oldest kept healthy run (or newest `2` when zero healthy runs exist). Expired runs SHALL unpublish `kind:config` first, then forget app snapshots and prune `--max-unused 5%`, never touching other hosts or non-repo files.
 
 #### Scenario: Old runs removed
 
-- **GIVEN** `backup_keep_local` is `2`, no `backup_remote`, and the healthy runs `20261201T030000Z`, `20261202T030000Z` and `20261203T030000Z`
-- **WHEN** `holo backup create` writes the healthy run `20261204T030000Z`
-- **THEN** holo removes `20261201T030000Z` and `20261202T030000Z`, logs `· removed run <name>` for each, and keeps the two newest runs
+- **GIVEN** `backup_keep_local` is `2`, no `backup_remote`, and healthy runs `20261201T030000Z`, `20261202T030000Z`, and `20261203T030000Z` in `<backup_dir>/repo`
+- **WHEN** `holo backup create` writes healthy run `20261204T030000Z`
+- **THEN** holo unpublishes and forgets `20261201T030000Z` and `20261202T030000Z`, prunes `<backup_dir>/repo`, logs `· removed run <name>` for each, and keeps the two newest runs
 
 #### Scenario: Failed runs do not count
 
-- **GIVEN** `backup_keep_local` is `2`, and the runs `20261201T030000Z` (healthy) and `20261202T030000Z` (failed: 1)
-- **WHEN** `holo backup create` writes the failed run `20261203T030000Z`
-- **THEN** holo removes nothing, because only one run is healthy
+- **GIVEN** `backup_keep_local` is `2` and runs `20261201T030000Z` (healthy) and `20261202T030000Z` (failed: 1)
+- **WHEN** `holo backup create` writes failed run `20261203T030000Z`
+- **THEN** holo forgets nothing because only one run is healthy
 
 #### Scenario: Old interrupted run
 
-- **GIVEN** `backup_keep_local` is `1`, a folder `20261201T030000Z.partial`, and the healthy run `20261202T030000Z`
-- **WHEN** `holo backup create` writes the healthy run `20261203T030000Z`
-- **THEN** holo removes the `.partial` folder and `20261202T030000Z`
+- **GIVEN** `backup_keep_local` is `1`, an incomplete run `20261201T030000Z` (no `kind:config`), and healthy run `20261202T030000Z`
+- **WHEN** `holo backup create` writes healthy run `20261203T030000Z`
+- **THEN** holo forgets both `20261201T030000Z` and `20261202T030000Z` and prunes the repository
 
 #### Scenario: Other folders stay
 
-- **GIVEN** `backup_dir` holds a folder `keep-me` and a file `notes.txt`
+- **GIVEN** `backup_dir` holds a folder `keep-me` and a file `notes.txt` alongside `repo`
 - **WHEN** retention runs
 - **THEN** holo leaves both in place
 
 ### Requirement: Local retention in the dry run
 
-A dry run SHALL list the local removals that the real run would make and SHALL delete nothing. A plan with a failed app SHALL count as an unhealthy new run, so it pushes out no healthy run. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command; when `backup_keep_local` is `0`, a healthy plan SHALL also report that the new run will be removed locally after the remote listing and verified upload succeed.
+A dry run SHALL list the local runs in `<backup_dir>/repo` that a healthy new run would forget without calling `rclone` or modifying repositories. With `backup_keep_local` `0`, it SHALL note that snapshots stream directly to `<backup_remote>/<host>/repo` with no local repository.
 
 #### Scenario: Preview local removals with a remote set
 
-- **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, and there is one older healthy local run of this host
+- **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, and `<backup_dir>/repo` holds one older healthy run of this host
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo names the older run as a local removal if the remote listing and uploads succeed, runs no rclone command, and leaves the older run in place
+- **THEN** holo names the older run as a local removal if the remote copy succeeds, runs no `rclone` command, and changes nothing
 
 #### Scenario: Preview zero local retention with a remote set
 
 - **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo notes that the run would be uploaded to `<backup_remote>/<host>` and that the new run would be removed locally after the remote listing and verified upload succeed, runs no rclone command, and deletes nothing
+- **THEN** holo notes that snapshots stream directly to `<backup_remote>/<host>/repo` with no local repository, runs no `rclone` command, and changes nothing
 
 #### Scenario: Retention after a planning failure
 
-- **GIVEN** `backup_keep_local` is `1`, one healthy local run of this host, and an app whose data folder is a link
+- **GIVEN** `backup_keep_local` is `1`, one healthy local run, and an app whose data folder is a link
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo lists no local removal, keeps the healthy run, and exits with 1
+- **THEN** holo lists no local removal and exits with 1
 
 ### Requirement: Runs that are not on the remote stay
 
-While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only if it is uploaded or outside the remote window. If the host listing fails, holo SHALL delete no local run. Local retention SHALL keep and note each run whose manifest names another host. If finished local runs of this host in the remote window still need upload, holo SHALL warn once with that count and how many retention kept. Zero local retention uses confirmed remote runs.
+When `backup_keep_local >= 1` and `backup_remote` is set, local retention SHALL forget a finished run of this host only if it is confirmed uploaded on the remote (matched by canonical ID `original.unwrap_or(id)` + tags) or outside the remote window. If listing the remote fails, holo SHALL forget no local run. Uncopied finished runs in the remote window SHALL produce one warning telling the user to run `holo backup upload`.
 
 #### Scenario: Upload failed
 
-- **GIVEN** `backup_keep_local` is `2`, `backup_remote` set, and the upload of `20261201T030000Z` failed earlier
-- **WHEN** a later `holo backup create` cannot upload it either
-- **THEN** holo keeps `20261201T030000Z`, reports the pending upload count and the count kept from deletion, and ends the warning with “Run `holo backup upload` when the remote works.”
+- **GIVEN** `backup_keep_local` is `2`, `backup_remote` is set, and copying `20261201T030000Z` failed
+- **WHEN** a later `holo backup create` cannot copy it either
+- **THEN** holo keeps `20261201T030000Z` in `<backup_dir>/repo`, warns with the pending count, and says to run `holo backup upload`
 
 #### Scenario: Old interrupted run with a remote
 
-- **GIVEN** `backup_keep_local` is `1`, `backup_remote` set, a folder `20261201T030000Z.partial`, and the healthy run `20261202T030000Z`
-- **WHEN** `holo backup create` writes a healthy run
-- **THEN** holo removes the `.partial` folder, because it can never be uploaded, and does not warn about it
+- **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, an incomplete run `20261201T030000Z`, and healthy run `20261202T030000Z`
+- **WHEN** `holo backup create` writes and copies a newer healthy run
+- **THEN** holo forgets the incomplete run locally without warning about pending upload
 
 #### Scenario: Run of an old host name
 
-- **GIVEN** `hostname` changed from `old` to `new`, and an old run whose manifest names `old`
+- **GIVEN** `hostname` changed from `old` to `new` and `<backup_dir>/repo` holds runs of `old`
 - **WHEN** local retention runs
-- **THEN** holo keeps that run and notes that it belongs to the host `old`
+- **THEN** holo leaves runs of `old` untouched
 
 #### Scenario: Two catch-ups in a row
 
-- **GIVEN** `backup_keep_local` is `1`, `backup_keep_remote` is `2`, and three healthy local runs that are not uploaded
+- **GIVEN** `backup_keep_local` is `1`, `backup_keep_remote` is `2`, and three healthy local runs not yet copied
 - **WHEN** `holo backup create` runs twice with a working remote
-- **THEN** holo uploads only the runs in the window, never uploads a run twice, and after each command keeps one local run and two uploaded runs
+- **THEN** holo copies only runs in the remote window, never duplicates runs, and keeps one local and two remote runs
 
 ### Requirement: Retention failures
 
@@ -901,8 +998,8 @@ On a terminal, holo SHALL update one line for the oldest running step at most fi
 #### Scenario: Scheduled run
 
 - **GIVEN** a scheduled `holo backup create` whose log goes to the journal
-- **WHEN** archiving an app takes two minutes
-- **THEN** the journal holds about four progress detail lines under `→ archiving <app>`, and no control characters
+- **WHEN** backing up an app takes two minutes
+- **THEN** the journal holds about four progress detail lines under `→ backing up <app>`, and no control characters
 
 #### Scenario: Warning during progress
 
@@ -910,174 +1007,92 @@ On a terminal, holo SHALL update one line for the oldest running step at most fi
 - **WHEN** holo logs a warning during the step
 - **THEN** the warning appears on its own line, and the progress line continues below it
 
-### Requirement: Space check before a backup
+### Requirement: Backup progress
 
-Before it stops any container or writes any archive, `holo backup create` SHALL estimate the size of the new run from the newest healthy run for this host in `backup_dir` (or `backup-last-run.toml` if none is local): the size of its `holo.tar.zst` plus the size of each selected app's archive in it. When the free space of `backup_dir` is smaller than that estimate, holo SHALL fail, name both sizes, and write no run. When it has no earlier run to estimate from, holo SHALL note so and go on.
+While `restic backup` runs for an app, the progress line SHALL read Restic's `--json` status updates and show bytes done, total scanned bytes when known, speed, and estimated time left. When an app finishes, holo SHALL log `✓ backed up <app> (added <packed_added>, <total> total)` in binary units.
 
-#### Scenario: Disk too small
+#### Scenario: Incremental app backup output
 
-- **GIVEN** the newest healthy run holds a 380.0 GiB archive of `plex`, and `backup_dir` has 200.0 GiB free
+- **GIVEN** `plex` has 40.0 GiB of data of which 120.0 MiB packed was added since the previous run
+- **WHEN** holo finishes backing up `plex`
+- **THEN** stderr logs `✓ backed up plex (added 120.0 MiB, 40.0 GiB total)`
+
+### Requirement: Local minimum free space
+
+When `backup_keep_local >= 1` and `backup_min_free > 0`, holo SHALL skip `holo backup create` before stopping containers or writing snapshots if `backup_dir` currently has less than `backup_min_free` free space, warning with both sizes and exiting 1. In a dry run, holo SHALL warn `the run would be skipped` and exit 0. When `backup_keep_local` is `0`, holo SHALL skip this local space check.
+
+#### Scenario: Local disk below minimum free space
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_min_free` is `50G`, and `backup_dir` has `30.0 GiB` free
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo fails with an error that names 200.0 GiB free and about 380.0 GiB needed, stops no container, and writes no run
+- **THEN** holo warns that `backup_dir` has `30.0 GiB` free, less than `backup_min_free` `50.0 GiB`, stops no container, writes no snapshot, and exits with 1
 
-#### Scenario: Estimate in a dry run
+#### Scenario: Direct-to-remote skips local backup_dir space check
 
-- **GIVEN** an earlier healthy run in `backup_dir`
+- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, `backup_min_free` is `50G`, and `backup_dir` has `1.0 GiB` free
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo streams directly to the remote without skipping for `backup_min_free`
+
+#### Scenario: Dry run would skip on low local space
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_min_free` is `50G`, and `backup_dir` has `30.0 GiB` free
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo prints the estimated size of the run next to the free space of `backup_dir`
-
-#### Scenario: Disk too small in a dry run
-
-- **GIVEN** the estimate for the new run exceeds the free space of `backup_dir`
-- **WHEN** the user runs `holo backup create --dry-run` and the rest of the preview succeeds
-- **THEN** holo prints the free space and the estimate, with no space left after the run. It warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, lists no stop, upload or removal, writes no run, and exits with 0
-
-### Requirement: Archive progress
-
-While holo archives an app, the progress line SHALL count the compressed bytes that holo has written. Its total SHALL be an estimate: the size of that app's complete archive in the newest healthy run for this host in `backup_dir` (or from `backup-last-run.toml` when no healthy run for this host is in `backup_dir`). Without such a run, the line SHALL show the bytes done and the speed only.
-
-#### Scenario: First backup of an app
-
-- **GIVEN** no earlier run in `backup_dir` or cached metadata holds an archive of `plex`
-- **WHEN** holo archives `plex`
-- **THEN** the progress line shows the bytes done and the speed, without a total
-
-#### Scenario: Later backup
-
-- **GIVEN** the newest healthy run holds a 38.2 GiB archive of `plex`
-- **WHEN** holo archives `plex`
-- **THEN** the progress line shows `of ~38.2 GiB`
-
-### Requirement: Minimum free space
-
-After the space check passes, if free space in `backup_dir` minus the estimate (or 0 without one) falls below `backup_min_free`, holo SHALL skip the backup before stopping containers. It SHALL warn with the free space and minimum, plus the estimate and space left when it has an estimate. It SHALL write no run, upload nothing, delete no run, and exit with 1. A result equal to the minimum SHALL proceed.
-
-#### Scenario: Margin too small
-
-- **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 150.0 GiB free, and the estimate is 80.0 GiB
-- **WHEN** the user runs `holo backup create`
-- **THEN** holo warns `skipped the backup: backup_dir has 150.0 GiB free, the new run needs about 80.0 GiB, which would leave 70.0 GiB, less than backup_min_free 100.0 GiB. Free space, or lower backup_min_free`, stops no container, writes no run, and exits with 1
-
-#### Scenario: First run
-
-- **GIVEN** `backup_min_free` is `100G`, no earlier run, and `backup_dir` has 60.0 GiB free
-- **WHEN** the user runs `holo backup create`
-- **THEN** holo notes that there is no earlier run and warns `skipped the backup: backup_dir has 60.0 GiB free, less than backup_min_free 100.0 GiB. Free space, or lower backup_min_free`
-
-#### Scenario: Enough margin
-
-- **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 300.0 GiB free, and the estimate is 80.0 GiB
-- **WHEN** the user runs `holo backup create`
-- **THEN** the backup runs
-
-#### Scenario: Run that cannot fit
-
-- **GIVEN** `backup_min_free` is set, and the estimate is larger than the free space
-- **WHEN** the user runs `holo backup create`
-- **THEN** holo fails with the error of the space check, not with a skip
-
-### Requirement: Minimum free space in a dry run
-
-`holo backup create --dry-run` SHALL print an estimated run size only when it has an estimate. It SHALL print space left after the run only when it has an estimate, `backup_min_free` is above 0 and the estimate fits. When the real run would skip, it SHALL warn `the run would be skipped` with the same sizes, list no containers to stop and no runs to upload or remove, and exit with 0 unless planning fails.
-
-#### Scenario: Dry run that would skip
-
-- **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 150.0 GiB free, and the estimate is 80.0 GiB
-- **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo prints `70.0 GiB left after the run`, warns that the run would be skipped, lists no stop, upload or removal, and exits with 0
-
-#### Scenario: Dry run without an estimate
-
-- **GIVEN** `backup_min_free` is set, and there is no earlier run for this host
-- **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo prints the free space at `backup_dir` and notes that there is no earlier run to estimate the size
-
-#### Scenario: Dry run with no minimum
-
-- **GIVEN** `backup_min_free` is 0 and an estimate fits in the free space
-- **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo prints the free space and estimate, with no space left after the run
+- **THEN** holo warns `the run would be skipped` naming `30.0 GiB` and `50.0 GiB`, lists no stops or removals, and exits with 0
 
 ### Requirement: Show backup run details
 
-`holo backup show [RUN]` SHALL read a finished run's manifest (name, path, or `latest`, default `latest`) without taking the backup lock, and print its metadata (including recorded run time independent of folder name), archive rows, errors, warnings, exclusions, and skipped paths on stdout. Stored `holo env` values SHALL be masked in `data_dir`, exclusion patterns and sources, skipped paths, and archive errors in plain-text and JSON output. It SHALL refuse `.partial` runs as incomplete.
+`holo backup show [RUN] [--remote] [--host <host>] [--json]` SHALL read `manifest.toml` from `kind:config` (default `latest`) with `--no-lock` and without taking `backup.lock`, targeting the active repo (remote when `--remote`/`--host` is given or `backup_keep_local` is `0`). It SHALL print metadata, target rows, errors, warnings, exclusions, and skipped paths on stdout with stored secrets redacted, refusing incomplete runs.
 
 #### Scenario: Inspect latest run
 
-- **GIVEN** `backup_dir` contains a finished run with config and app archives
+- **GIVEN** the active repository holds a finished run with config and app snapshots
 - **WHEN** the user runs `holo backup show`
-- **THEN** stdout shows the run's metadata (time, state, host, holo version, `data_dir`, owner, stacks, total size) and each archive's target, status, mode, size, and file count
+- **THEN** stdout shows run metadata and each target's status, mode, snapshot ID, added size, logical size, and file count
 
 #### Scenario: Inspect run with failure and exclusions
 
-- **GIVEN** a finished run has an archive with exclusion rules, skipped paths, or a recorded error
+- **GIVEN** a finished run has exclusions, skipped paths, or a failed app
 - **WHEN** the user runs `holo backup show <run>`
 - **THEN** stdout includes the exclusion rules, skipped paths, and error details
 
 #### Scenario: Plain-text show masks stored secrets in paths and sources
 
-- **GIVEN** a stored `holo env` secret value appears in `data_dir`, an exclusion source, or a skipped path of a finished run
+- **GIVEN** a stored `holo env` secret value appeared in `data_dir`, an exclusion source, or a skipped path at backup time (even if rotated later or viewed on another host)
 - **WHEN** the user runs `holo backup show <run>` without `--json`
-- **THEN** the secret value is masked wherever it appears on stdout
+- **THEN** the secret value stays redacted wherever it appears on stdout
 
 #### Scenario: Incomplete run
 
-- **GIVEN** `backup_dir` contains `20261201T030000Z.partial`
-- **WHEN** the user runs `holo backup show 20261201T030000Z.partial`
+- **GIVEN** a run timestamp has app snapshots without a `kind:config` snapshot
+- **WHEN** the user runs `holo backup show <run>`
 - **THEN** holo fails with an error that the run is incomplete
 
-### Requirement: Remove a local backup run
+#### Scenario: Inspect remote run directly
 
-`holo backup rm <RUN>` SHALL remove only a local run folder (`YYYYMMDDTHHMMSSZ` or `YYYYMMDDTHHMMSSZ.partial`) from `backup_dir` while holding the backup lock, and SHALL never modify `backup_remote`. It SHALL refuse `latest`, paths outside `backup_dir`, symbolic links, non-directories, missing runs, and layouts where a protected folder lies inside a run folder.
+- **GIVEN** `backup_remote` holds finished run `20261223T030000Z`
+- **WHEN** the user runs `holo backup show 20261223T030000Z --remote`
+- **THEN** stdout prints its details directly from the remote `kind:config` snapshot
 
-#### Scenario: Remove a finished local run
+### Requirement: Remove a backup run
 
-- **GIVEN** `backup_dir` contains `20261201T030000Z`
-- **WHEN** the user runs `holo backup rm 20261201T030000Z`
-- **THEN** holo removes `backup_dir/20261201T030000Z` and logs that it removed the local run
+`holo backup rm <RUN> [--remote]` SHALL take the backup lock, refuse `latest` and non-timestamp names, unpublish `<RUN>` first by forgetting its `kind:config` snapshot, then forget all remaining `kind:app` snapshots of `<RUN>` belonging to this host from the active repository (remote when `--remote` is given or `backup_keep_local` is `0`), and run `restic prune --max-unused 5%`. Without `--remote` under `backup_keep_local >= 1`, it SHALL never touch `backup_remote`.
 
-#### Scenario: Remove a partial local run
+#### Scenario: Remove a local run from the repository
 
-- **GIVEN** `backup_dir` contains `20261201T030000Z.partial`
-- **WHEN** the user runs `holo backup rm 20261201T030000Z.partial`
-- **THEN** holo removes `backup_dir/20261201T030000Z.partial`
+- **GIVEN** `backup_keep_local` is `1` and `<backup_dir>/repo` holds snapshots for run `20261223T030000Z`
+- **WHEN** the user runs `holo backup rm 20261223T030000Z`
+- **THEN** holo forgets `kind:config` first, then the app snapshots, prunes `<backup_dir>/repo`, and logs the removal
 
-#### Scenario: Refuse latest or path traversal
+#### Scenario: Remove a remote run explicitly
+
+- **GIVEN** `backup_remote` holds snapshots for run `20261223T030000Z`
+- **WHEN** the user runs `holo backup rm 20261223T030000Z --remote`
+- **THEN** holo unpublishes and forgets `20261223T030000Z` on the remote, prunes it, and leaves `<backup_dir>/repo` untouched
+
+#### Scenario: Refuse latest or invalid run name
 
 - **WHEN** the user runs `holo backup rm latest` or `holo backup rm ../other`
-- **THEN** holo fails without taking the lock or deleting anything
-
-#### Scenario: Refuse a symbolic link
-
-- **GIVEN** `backup_dir/20261201T030000Z` is a symbolic link to another directory
-- **WHEN** the user runs `holo backup rm 20261201T030000Z`
-- **THEN** holo fails without removing the link or its target
-
-### Requirement: Unaligned sparse extents
-
-When a sparse file reports a non-final non-empty data extent whose length is not a multiple of 512 bytes, holo SHALL fall back to archiving that file as a regular entry so GNU tar, `holo backup verify`, and `holo restore` can read the archive.
-
-#### Scenario: Unaligned sparse extent falls back cleanly
-
-- **GIVEN** a sparse file reports a non-final data extent whose length is not a multiple of 512 bytes
-- **WHEN** holo writes the app archive
-- **THEN** holo writes the file as a readable regular entry so `holo backup verify` and `holo restore` accept the archive
-
-### Requirement: Crash-safe local run removal
-
-Before deleting archive files from a local backup run folder during retention or `holo backup rm`, holo SHALL unlink `manifest.toml` and sync the run folder so an interrupted deletion cannot leave a damaged run counted as healthy.
-
-#### Scenario: Partial deletion invalidates the run first
-
-- **GIVEN** deletion of an old run fails after `manifest.toml` is removed while archive files remain undeletable
-- **WHEN** retention runs again later
-- **THEN** the half-deleted run is not counted as healthy and does not push out intact backups
-
-#### Scenario: Interrupted rm leaves no valid manifest
-
-- **GIVEN** `holo backup rm 20261201T030000Z` fails partway through deleting archive files
-- **WHEN** the user runs `holo backup ls`
-- **THEN** `20261201T030000Z` is no longer listed as a healthy run because `manifest.toml` was removed first
+- **THEN** holo fails without taking the lock or modifying any repository
 
 ### Requirement: Backup signal handler restoration
 
@@ -1099,16 +1114,6 @@ When matching container references (such as `network_mode: container:<id-or-name
 - **WHEN** a dependent container uses `network_mode: container:db`
 - **THEN** holo resolves the provider to the container named `db` rather than failing as ambiguous
 
-### Requirement: Live extended attribute races
-
-When an extended attribute of a live file grows between its size check and read, holo SHALL retry with a larger buffer up to a bounded number of attempts. When an extended attribute vanishes before its value is read, holo SHALL skip it with a warning rather than failing the archive.
-
-#### Scenario: Vanished extended attribute during archive
-
-- **GIVEN** an extended attribute listed on a file disappears before its value is read
-- **WHEN** holo archives the app
-- **THEN** holo warns and skips that extended attribute while completing the app archive
-
 ### Requirement: Zero local retention requires a backup remote
 
 When `backup_keep_local` is `0` and `backup_remote` is unset, `holo backup create` (with or without `--dry-run`) SHALL fail before stopping containers, writing any run, or deleting any local run, naming `backup_remote` and `backup_keep_local`.
@@ -1119,46 +1124,34 @@ When `backup_keep_local` is `0` and `backup_remote` is unset, `holo backup creat
 - **WHEN** the user runs `holo backup create` or `holo backup create --dry-run`
 - **THEN** holo fails before stopping any container, writing any run, or deleting any local run, and the error names `backup_remote` and `backup_keep_local`
 
-### Requirement: Zero local retention
+### Requirement: Direct-to-remote backups under zero local retention
 
-When `backup_keep_local` is `0` and `backup_remote` is set, local retention SHALL delete a finished run of this host only if it is confirmed uploaded or, with no failed archive check in this pass, strictly older than the newest `backup_keep_remote` confirmed healthy remote runs. `.partial` and manifestless folders SHALL be deleted only with no failed check and a strictly newer healthy remote run. Without a remote listing, it SHALL delete nothing.
+When `backup_keep_local` is `0` and `backup_remote` is set, the remote repository `rclone:<backup_remote>/<host>/repo` SHALL be the active repository for `create`, `ls`, `show`, `verify`, `prune`, `rm`, and `restore`. `holo backup create` SHALL stream snapshots directly to the remote without creating `<backup_dir>/repo`. If a leftover `<backup_dir>/repo` exists from earlier use, holo SHALL warn without treating it as active.
 
-#### Scenario: Zero local retention removes local copy after verified upload
+#### Scenario: Direct-to-remote run creates no local repository
 
-- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
-- **WHEN** `holo backup create` writes a run, uploads it to `backup_remote`, and passes post-upload verification (the content check of the upload and the remote `manifest.toml` verification)
-- **THEN** holo removes the local run folder (and any older uploaded local runs of this host), leaving `backup_dir` free of those runs, and logs `· removed run <name>` for each
-
-#### Scenario: Zero local retention removes older partial run once a newer healthy run is on the remote
-
-- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, and `backup_dir` holds `20261201T030000Z.partial`
-- **WHEN** `holo backup create` writes and uploads the healthy run `20261202T030000Z`
-- **THEN** holo removes both `20261201T030000Z.partial` and `20261202T030000Z` locally
-
-#### Scenario: Upload or verification fails with zero local retention
-
-- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
-- **WHEN** `holo backup create` writes a run, and its upload (such as a Google Drive daily upload limit) or post-upload check fails
-- **THEN** holo keeps the run in `backup_dir`, warns that 1 local run is not on the remote yet and that local retention kept 1 of them, tells the user to run `holo backup upload` when the remote works, and exits with 1
-
-#### Scenario: Archive check failure keeps older un-uploaded local run under zero local retention
-
-- **GIVEN** `backup_keep_local` is `0`, `backup_keep_remote` is `1`, the remote has no confirmed healthy run, `backup_dir` holds an older healthy local run A and a newer local run B whose archive changed after the backup
-- **WHEN** the user runs `holo backup upload`
-- **THEN** holo warns that B failed its check, deletes neither A nor B, and exits with 1
-
-### Requirement: Cached last healthy run estimate
-
-When `backup_keep_local` is `0`, holo SHALL save non-secret per-host run size and stack/app metadata in `backup-last-run.toml` beside the config file (mode `0600`, atomic symlink-safe write) after a healthy run and before `remote::maintain` deletes local runs. When `backup_dir` holds a healthy local run for this host, holo SHALL use it; otherwise it SHALL fall back to `backup-last-run.toml` (ignoring corrupt or symlinked files with a warning) without invoking `rclone`.
-
-#### Scenario: Estimate survives empty backup_dir under zero local retention
-
-- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, an earlier healthy run for this host had a 250.0 GiB archive of `plex` and was removed locally after verified upload so `backup_dir` is empty, and `backup_min_free` is `100G`
-- **WHEN** `backup_dir` has 300.0 GiB free and the user runs `holo backup create --dry-run` or `holo backup create`
-- **THEN** holo uses the cached 250.0 GiB estimate without invoking `rclone`, reports the estimated run size and 50.0 GiB left after the run, and skips the backup because 50.0 GiB is below `backup_min_free`
-
-#### Scenario: Data filesystem is unavailable when backup_dir is empty under zero local retention
-
-- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, an earlier healthy run archived `plex` and was removed locally after verified upload so `backup_dir` is empty (while `backup-last-run.toml` holds its metadata), and `data_dir` is missing or empty
+- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is `holo_backup:`, and `backup_dir` does not exist
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo reports that no app has a data folder and names the cached earlier run, stops no container, writes no run, and exits with 1
+- **THEN** holo backs up directly to `rclone:holo_backup:<host>/repo`, applies remote retention, and leaves `backup_dir` uncreated
+
+#### Scenario: Leftover local repo does not shadow remote latest
+
+- **GIVEN** `backup_keep_local` was switched from `1` to `0`, `<backup_dir>/repo` holds an older run, and `backup_remote` holds a newer run
+- **WHEN** the user runs `holo backup ls` or `holo restore latest`
+- **THEN** holo warns about the leftover `<backup_dir>/repo` and uses the remote repository
+
+### Requirement: Last healthy run state cache
+
+When `backup_keep_local` is `0`, holo SHALL save non-secret per-host run metadata (timestamp, stack presence, and app names) in `<config_dir>/backup-state.toml` (mode `0600`, atomic symlink-safe write, refusing paths that collide with `config.toml`) after each healthy run. Under `backup_keep_local = 0`, missing-data checks SHALL read `backup-state.toml` (ignoring corrupt or symlinked files with a warning) without calling `rclone`.
+
+#### Scenario: Missing data directory detected under zero local retention
+
+- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, `<config_dir>/backup-state.toml` records that a previous healthy run backed up `plex`, and `data_dir` is empty
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo reports that no app has a data folder and names the earlier run, stops no container, writes no snapshot, and exits with 1
+
+#### Scenario: Config file named backup-state.toml is refused
+
+- **GIVEN** `HOLO_CONFIG` points at a file named `backup-state.toml` and `backup_keep_local` is `0`
+- **WHEN** the user runs `holo backup create` or `holo backup upload`
+- **THEN** holo fails naming `backup-state.toml` without overwriting the config file
