@@ -10,6 +10,8 @@ use std::os::unix::fs::{
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
@@ -20,7 +22,7 @@ use tempfile::TempDir;
 use tracing::debug;
 
 use crate::rclone;
-use crate::signals::{Interrupt, Ticket};
+use crate::signals::{Cancelled, Interrupt, Ticket};
 
 /// Minimum supported `restic` release (`--exclude-xattr`, exit codes 10/11/12,
 /// and `RESTIC_FEATURES=device-id-for-hardlinks=true`).
@@ -35,6 +37,7 @@ pub(crate) const PACK_SIZE_MIB: &str = "64";
 pub(crate) const COMPRESSION: &str = "auto";
 pub(crate) const RETRY_LOCK: &str = "30s";
 pub(crate) const HARDLINK_FEATURE: &str = "device-id-for-hardlinks=true";
+const MAX_PARALLEL_ROOT_CHECKS: usize = 4;
 
 /// Inherited `RESTIC_*` variables stripped from every child `restic` command
 /// so user shell settings cannot conflict with holo's repository or password.
@@ -1413,45 +1416,40 @@ impl Restic {
         parse_ls_json(&output.stdout)
     }
 
-    /// Checks whether `/apps/<app_name>` exists as a directory in `snap_id`
-    /// by reading only the `/apps` tree blob (never `/apps/<app_name>`'s
-    /// subtree). Falls back to `/` only when reading `/apps` fails so a
-    /// missing `/apps` directory returns `Ok(false)` without masking corrupt
-    /// repositories or unreadable `/apps` blobs.
-    pub(crate) fn has_app_root_dir(
+    /// Verifies that `/apps/<app_name>` exists as a directory in every
+    /// `(snap_id, app_name)` entry using shallow `cat tree <snap_id>:/apps`
+    /// reads (never loading `/apps/<app_name>`'s subtree). Runs up to
+    /// [`MAX_PARALLEL_ROOT_CHECKS`] concurrent `restic` calls for multi-app
+    /// plans while returning the earliest failing entry deterministically.
+    pub(crate) fn verify_app_root_dirs(
         &self,
         config: &Config,
         repo: &str,
-        snap_id: &str,
-        app_name: &str,
+        checks: &[(&str, &str)],
         interrupt: Option<&Interrupt>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
+        if checks.is_empty() {
+            return Ok(());
+        }
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        match self.cat_json(
+        let ctx = RootCheckCtx {
+            restic: self,
             config,
             repo,
-            &pass,
-            "tree",
-            &format!("{snap_id}:/apps"),
+            pass: &pass,
             interrupt,
-        ) {
-            Ok(apps_tree) => Ok(tree_contains_dir(&apps_tree, app_name.as_bytes())),
-            Err(apps_err) => {
-                let root_tree = self.cat_json(
-                    config,
-                    repo,
-                    &pass,
-                    "tree",
-                    &format!("{snap_id}:/"),
-                    interrupt,
-                )?;
-                if !tree_contains_dir(&root_tree, b"apps") {
-                    return Ok(false);
-                }
-                Err(apps_err)
-            }
+        };
+        run_bounded_parallel(
+            checks,
+            MAX_PARALLEL_ROOT_CHECKS,
+            || interrupt.is_some_and(Interrupt::cancelled),
+            |&(snap_id, app_name)| ctx.verify_one(snap_id, app_name),
+        )?;
+        if let Some(interrupt) = interrupt {
+            interrupt.check()?;
         }
+        Ok(())
     }
 
     /// Lists every node under `app_root` with exact lossless raw path bytes.
@@ -2618,6 +2616,146 @@ fn walk_raw_tree(
     Ok(())
 }
 
+struct RootCheckCtx<'a> {
+    restic: &'a Restic,
+    config: &'a Config,
+    repo: &'a str,
+    pass: &'a Path,
+    interrupt: Option<&'a Interrupt>,
+}
+
+impl RootCheckCtx<'_> {
+    fn verify_one(&self, snap_id: &str, app_name: &str) -> Result<()> {
+        let found = match self.has_app_root_dir(snap_id, app_name) {
+            Ok(found) => found,
+            Err(err) if err.is::<Cancelled>() => return Err(err),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("check snapshot {snap_id} for app `{app_name}`"));
+            }
+        };
+        ensure!(
+            found,
+            "snapshot {snap_id} for app `{app_name}` does not contain /apps/{app_name}"
+        );
+        Ok(())
+    }
+
+    /// Checks whether `/apps/<app_name>` exists as a directory in `snap_id`
+    /// by reading only the `/apps` tree blob (never `/apps/<app_name>`'s
+    /// subtree). Falls back to `/` only when reading `/apps` fails so a
+    /// missing `/apps` directory returns `Ok(false)` without masking corrupt
+    /// repositories or unreadable `/apps` blobs.
+    fn has_app_root_dir(&self, snap_id: &str, app_name: &str) -> Result<bool> {
+        match self.restic.cat_json(
+            self.config,
+            self.repo,
+            self.pass,
+            "tree",
+            &format!("{snap_id}:/apps"),
+            self.interrupt,
+        ) {
+            Ok(apps_tree) => Ok(tree_contains_dir(&apps_tree, app_name.as_bytes())),
+            Err(apps_err) => {
+                if let Some(interrupt) = self.interrupt {
+                    interrupt.check()?;
+                }
+                let root_tree = self.restic.cat_json(
+                    self.config,
+                    self.repo,
+                    self.pass,
+                    "tree",
+                    &format!("{snap_id}:/"),
+                    self.interrupt,
+                )?;
+                if !tree_contains_dir(&root_tree, b"apps") {
+                    return Ok(false);
+                }
+                Err(apps_err)
+            }
+        }
+    }
+}
+
+struct ParallelState {
+    next: AtomicUsize,
+    earliest_err: AtomicUsize,
+    outcomes: Mutex<Vec<Option<Result<()>>>>,
+}
+
+fn run_bounded_parallel<T: Sync>(
+    items: &[T],
+    max_workers: usize,
+    cancelled: impl Fn() -> bool + Sync,
+    work: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items.len() == 1 || max_workers <= 1 {
+        for item in items {
+            if cancelled() {
+                return Err(Cancelled.into());
+            }
+            work(item)?;
+        }
+        return Ok(());
+    }
+    let state = ParallelState {
+        next: AtomicUsize::new(0),
+        earliest_err: AtomicUsize::new(usize::MAX),
+        outcomes: Mutex::new((0..items.len()).map(|_| None).collect()),
+    };
+    let workers = items.len().min(max_workers);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| run_parallel_worker(items, &state, &cancelled, &work));
+        }
+    });
+    if cancelled() {
+        return Err(Cancelled.into());
+    }
+    collect_parallel_outcomes(state.outcomes)
+}
+
+fn run_parallel_worker<T>(
+    items: &[T],
+    state: &ParallelState,
+    cancelled: &(impl Fn() -> bool + Sync),
+    work: &(impl Fn(&T) -> Result<()> + Sync),
+) {
+    loop {
+        if cancelled() {
+            break;
+        }
+        let idx = state.next.fetch_add(1, Ordering::Relaxed);
+        if idx >= items.len() || idx >= state.earliest_err.load(Ordering::Acquire) {
+            break;
+        }
+        let res = work(&items[idx]);
+        if res.is_err() {
+            state.earliest_err.fetch_min(idx, Ordering::AcqRel);
+        }
+        if let Ok(mut guard) = state.outcomes.lock() {
+            guard[idx] = Some(res);
+        }
+    }
+}
+
+fn collect_parallel_outcomes(outcomes: Mutex<Vec<Option<Result<()>>>>) -> Result<()> {
+    let slots = outcomes
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("parallel worker tracker failed"))?;
+    for slot in slots {
+        match slot {
+            Some(Ok(())) => {}
+            Some(Err(err)) => return Err(err),
+            None => bail!("parallel check did not complete"),
+        }
+    }
+    Ok(())
+}
+
 fn tree_contains_dir(blob: &RawTreeBlob, target: &[u8]) -> bool {
     blob.nodes.as_deref().unwrap_or(&[]).iter().any(|entry| {
         entry.kind == "dir"
@@ -3369,5 +3507,71 @@ mod tests {
         assert!(!tree_contains_dir(&blob, "raw\u{FFFD}".as_bytes()));
         assert!(!tree_contains_dir(&blob, b"not-a-dir"));
         assert!(!tree_contains_dir(&blob, b"missing"));
+    }
+
+    #[test]
+    fn run_bounded_parallel_bounds_workers_preserves_earliest_error_and_cancels() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        // 1. Concurrent execution capped at max_workers.
+        let items = [0usize, 1, 2, 3, 4, 5];
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let barrier = Barrier::new(3);
+        run_bounded_parallel(
+            &items,
+            3,
+            || false,
+            |&idx| {
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                if idx < 3 {
+                    barrier.wait();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                active.fetch_sub(1, Ordering::AcqRel);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(peak.load(Ordering::Acquire), 3);
+
+        // 2. Deterministic earliest-index error even when index 1 fails before index 0,
+        //    and trailing queued items after earliest_err never run.
+        let idx1_failed = AtomicBool::new(false);
+        let ran: Vec<AtomicBool> = (0..6).map(|_| AtomicBool::new(false)).collect();
+        let err = run_bounded_parallel(
+            &items,
+            2,
+            || false,
+            |&idx| {
+                ran[idx].store(true, Ordering::Release);
+                if idx == 1 {
+                    idx1_failed.store(true, Ordering::Release);
+                    bail!("err-1");
+                }
+                if idx == 0 {
+                    while !idx1_failed.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    bail!("err-0");
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("err-0"), "{err:#}");
+        for (idx, flag) in ran.iter().enumerate().skip(2) {
+            assert!(
+                !flag.load(Ordering::Acquire),
+                "index {idx} should not run after index 1 failed"
+            );
+        }
+
+        // 3. Cancellation short-circuits with Cancelled.
+        let cancel_err = run_bounded_parallel(&items, 2, || true, |_| Ok(())).unwrap_err();
+        assert!(cancel_err.is::<Cancelled>(), "{cancel_err:#}");
     }
 }

@@ -7536,22 +7536,7 @@ fn assert_no_app_ls_calls(logged: &str, label: &str) {
 }
 
 fn assert_preload_ls_failure_leaves_config_and_apps_untouched(fx: &Fixture, state: &Path) {
-    let snaps_out = Command::new(restic_bin())
-        .env("RESTIC_PASSWORD", RESTIC_PASS)
-        .args([
-            "-r",
-            fx.path("backups/repo").to_str().unwrap(),
-            "snapshots",
-            "--json",
-            "--tag",
-            &format!("app:beta,run:{FIRST_RUN}"),
-        ])
-        .output()
-        .unwrap();
-    assert!(snaps_out.status.success());
-    let snaps: Vec<serde_json::Value> = serde_json::from_slice(&snaps_out.stdout).unwrap();
-    assert_eq!(snaps.len(), 1, "expected 1 beta snapshot in {FIRST_RUN}");
-    let beta_snap = snaps[0]["id"].as_str().unwrap();
+    let beta_snap = find_run_app_snap(&fx.path("backups/repo"), "beta", FIRST_RUN);
 
     fx.write("stack/alpha/compose.yml", "services: {}\n# live-sentinel\n");
     fx.write("apps/alpha/deep/sub/file.bin", "LIVE-ALPHA-SENTINEL");
@@ -7585,5 +7570,164 @@ fn assert_preload_ls_failure_leaves_config_and_apps_untouched(fx: &Fixture, stat
         "failed preload listing must not exchange earlier apps"
     );
     assert!(!has_restore_wrapper(&fx.path("apps")));
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn find_run_app_snap(repo: &Path, app: &str, run: &str) -> String {
+    let out = Command::new(restic_bin())
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .args([
+            "-r",
+            repo.to_str().unwrap(),
+            "snapshots",
+            "--json",
+            "--tag",
+            &format!("app:{app},run:{run}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let snaps: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(snaps.len(), 1, "expected 1 {app} snapshot in {run}");
+    snaps[0]["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn backup_show_closed_pipe_and_parallel_restore_plan_cat_tree() {
+    let fx = Fixture::new();
+    for app in ["alpha", "beta", "gamma"] {
+        fx.app(app);
+    }
+    fx.create_at(FIRST_RUN).assert().success();
+    assert_closed_pipe_backup_commands(&fx);
+    assert_parallel_restore_cat_tree_overlap(&fx);
+    assert_parallel_restore_cat_tree_deterministic_error(&fx);
+}
+
+fn assert_closed_pipe_backup_commands(fx: &Fixture) {
+    fs::set_permissions(
+        fx.path("config/env.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for args in [
+        &["backup", "show", "latest"][..],
+        &["backup", "show", "latest", "--json"][..],
+        &["backup", "ls"][..],
+        &["backup", "ls", "--json"][..],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = fx
+            .holo()
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "`holo {}` failed on closed stdout pipe: {stderr}",
+            args.join(" ")
+        );
+        assert!(
+            stderr.is_empty(),
+            "`holo {}` printed stderr on closed stdout pipe: {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+fn assert_parallel_restore_cat_tree_overlap(fx: &Fixture) {
+    let active_dir = fx.path("cat-active");
+    fs::create_dir_all(&active_dir).unwrap();
+    let overlap_file = fx.path("cat-overlap");
+    let parallel_wrapper = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+           *\" cat tree \"*\":/apps \"*)\n\
+             active='{}/'\"$$\"\n\
+             : > \"$active\"\n\
+             i=0\n\
+             while [ \"$i\" -lt 60 ]; do\n\
+               if [ -f '{}' ]; then break; fi\n\
+               count=$(ls -1 '{}' 2>/dev/null | wc -l)\n\
+               if [ \"$count\" -ge 2 ]; then : > '{}'; break; fi\n\
+               sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             rm -f \"$active\"\n\
+             ;;\n\
+         esac\n\
+         exec '{}' \"$@\"\n",
+        active_dir.display(),
+        overlap_file.display(),
+        active_dir.display(),
+        overlap_file.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &parallel_wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+    let dry = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        overlap_file.exists(),
+        "expected concurrent `restic cat tree` executions during multi-app restore planning"
+    );
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_parallel_restore_cat_tree_deterministic_error(fx: &Fixture) {
+    let alpha_snap = find_run_app_snap(&fx.path("backups/repo"), "alpha", FIRST_RUN);
+    let beta_snap = find_run_app_snap(&fx.path("backups/repo"), "beta", FIRST_RUN);
+    let beta_failed = fx.path("beta-failed");
+    let order_wrapper = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+           *\" cat tree \"*\" {beta_snap}:/apps \"*)\n\
+             : > '{}'\n\
+             echo 'beta-fast-fail' >&2\n\
+             exit 1\n\
+             ;;\n\
+           *\" cat tree \"*\" {alpha_snap}:/apps \"*)\n\
+             i=0\n\
+             while [ \"$i\" -lt 60 ] && [ ! -f '{}' ]; do\n\
+               sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo 'alpha-slow-fail' >&2\n\
+             exit 1\n\
+             ;;\n\
+         esac\n\
+         exec '{}' \"$@\"\n",
+        beta_failed.display(),
+        beta_failed.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &order_wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+    let ordered = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&ordered.stderr);
+    assert_eq!(ordered.status.code(), Some(1), "{err}");
+    assert!(beta_failed.exists(), "expected beta to fail first");
+    assert!(
+        err.contains("for app `alpha`")
+            && err.contains("alpha-slow-fail")
+            && !err.contains("beta-fast-fail"),
+        "expected deterministic earliest-app error (alpha): {err}"
+    );
     let _ = fs::remove_file(fx.path("bin/restic"));
 }

@@ -981,8 +981,6 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
 }
 
 struct PlanContext<'a> {
-    restic: &'a Restic,
-    current: &'a Config,
     target: &'a RepoTarget,
     group: &'a GroupedRun,
     data: &'a Path,
@@ -992,7 +990,6 @@ struct PlanContext<'a> {
     time: &'a str,
     stacks: &'a [(&'a String, &'a PathBuf)],
     config_paths: Vec<PathBuf>,
-    interrupt: Option<&'a Interrupt>,
 }
 
 impl PlanContext<'_> {
@@ -1022,19 +1019,6 @@ impl PlanContext<'_> {
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
         protect_config(&self.config_paths, name, &paths.live)?;
         paths.check(self.host)?;
-        ensure!(
-            self.restic
-                .has_app_root_dir(
-                    self.current,
-                    &self.target.restic_arg(),
-                    &snap.id,
-                    name,
-                    self.interrupt,
-                )
-                .with_context(|| format!("check snapshot {} for app `{name}`", snap.id))?,
-            "snapshot {} for app `{name}` does not contain /apps/{name}",
-            snap.id
-        );
         let seed_eligible = self.data_is_btrfs && extract::directory(&paths.live)?;
         Ok(AppRestore {
             name: name.clone(),
@@ -1196,8 +1180,6 @@ fn plan_apps(
     let time = manifest::now()?;
     let data_is_btrfs = holo_sys::btrfs::is_btrfs_statfs(data).unwrap_or(false);
     let ctx = PlanContext {
-        restic,
-        current,
         target,
         group,
         data,
@@ -1207,12 +1189,16 @@ fn plan_apps(
         time: &time,
         stacks,
         config_paths: active_config_paths(current)?,
-        interrupt,
     };
     let apps: Vec<AppRestore> = selected
         .into_iter()
         .map(|archive| ctx.plan_app(archive))
         .collect::<Result<_>>()?;
+    let root_checks: Vec<(&str, &str)> = apps
+        .iter()
+        .map(|app| (app.snap_id.as_str(), app.name.as_str()))
+        .collect();
+    restic.verify_app_root_dirs(current, &target.restic_arg(), &root_checks, interrupt)?;
     let free = manifest::free_space(data)?;
     let space = plan_space(
         &apps,
