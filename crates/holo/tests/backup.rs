@@ -7405,6 +7405,28 @@ fn btrfs_restore_dry_run_uses_cat_tree_app_root_and_missing_app_hints_newest_run
         root_err.contains("does not contain /apps/alpha"),
         "{root_err}"
     );
+
+    // Unreadable /apps tree errors during planning must fail closed (even when
+    // `/` is readable) and still name the app.
+    let fail_cat = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" cat tree \"*\":/apps \"*) echo 'simulated unreadable /apps tree' >&2; exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        restic_bin().display()
+    );
+    fx.write("bin/restic", &fail_cat);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+    let unreadable = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "beta", "--dry-run"])
+        .output()
+        .unwrap();
+    let unreadable_err = String::from_utf8_lossy(&unreadable.stderr);
+    assert_eq!(unreadable.status.code(), Some(1), "{unreadable_err}");
+    assert!(
+        unreadable_err.contains("for app `beta`")
+            && unreadable_err.contains("simulated unreadable /apps tree")
+            && !unreadable_err.contains("does not contain /apps/beta"),
+        "{unreadable_err}"
+    );
 }
 
 fn assert_missing_app_hints(fx: &Fixture) {
@@ -7417,7 +7439,7 @@ fn assert_missing_app_hints(fx: &Fixture) {
     assert_eq!(missing_in_latest.status.code(), Some(1), "{missing_err}");
     assert!(
         missing_err.contains(&format!(
-            "app `alpha` was not in run {SECOND_RUN}; newest run with `alpha` is {FIRST_RUN}"
+            "app `alpha` was not in run {SECOND_RUN}; newest candidate run tagged with `alpha` is {FIRST_RUN}"
         )),
         "{missing_err}"
     );
@@ -7431,7 +7453,7 @@ fn assert_missing_app_hints(fx: &Fixture) {
     assert_eq!(never_backed_up.status.code(), Some(1), "{nope_err}");
     assert!(
         nope_err.contains(&format!("app `nope` was not in run {SECOND_RUN}"))
-            && !nope_err.contains("newest run with"),
+            && !nope_err.contains("newest candidate run"),
         "{nope_err}"
     );
 }

@@ -934,7 +934,7 @@ fn missing_app_in_run_message(
         .max();
     match newest {
         Some(other) => format!(
-            "app `{address}` was not in run {}; newest run with `{address}` is {other}",
+            "app `{address}` was not in run {}; newest candidate run tagged with `{address}` is {other}",
             scope.run_time
         ),
         None => format!("app `{address}` was not in run {}", scope.run_time),
@@ -996,13 +996,15 @@ impl PlanContext<'_> {
         protect_config(&self.config_paths, name, &paths.live)?;
         paths.check(self.host)?;
         ensure!(
-            self.restic.has_app_root_dir(
-                self.current,
-                &self.target.restic_arg(),
-                &snap.id,
-                name,
-                self.interrupt,
-            )?,
+            self.restic
+                .has_app_root_dir(
+                    self.current,
+                    &self.target.restic_arg(),
+                    &snap.id,
+                    name,
+                    self.interrupt,
+                )
+                .with_context(|| format!("check snapshot {} for app `{name}`", snap.id))?,
             "snapshot {} for app `{name}` does not contain /apps/{name}",
             snap.id
         );
@@ -1952,11 +1954,11 @@ mod tests {
 
         assert_eq!(
             missing_app_in_run_message("plex", &groups, &scope),
-            "app `plex` was not in run 20261224T202559Z; newest run with `plex` is 20261224T144305Z"
+            "app `plex` was not in run 20261224T202559Z; newest candidate run tagged with `plex` is 20261224T144305Z"
         );
         assert_eq!(
             missing_app_in_run_message("other/plex", &groups, &scope),
-            "app `other/plex` was not in run 20261224T202559Z; newest run with `other/plex` is 20261224T120000Z"
+            "app `other/plex` was not in run 20261224T202559Z; newest candidate run tagged with `other/plex` is 20261224T120000Z"
         );
         assert_eq!(
             missing_app_in_run_message("missing/plex", &groups, &scope),

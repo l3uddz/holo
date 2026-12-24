@@ -2618,8 +2618,6 @@ fn walk_raw_tree(
     Ok(())
 }
 
-/// Decodes a Restic tree node name encoded with Go's `strconv.Quote` (without
-/// outer quotes) back into exact raw OS filename bytes.
 fn tree_contains_dir(blob: &RawTreeBlob, target: &[u8]) -> bool {
     blob.nodes.as_deref().unwrap_or(&[]).iter().any(|entry| {
         entry.kind == "dir"
@@ -2627,6 +2625,8 @@ fn tree_contains_dir(blob: &RawTreeBlob, target: &[u8]) -> bool {
     })
 }
 
+/// Decodes a Restic tree node name encoded with Go's `strconv.Quote` (without
+/// outer quotes) back into exact raw OS filename bytes.
 pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
     let bytes = quoted.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

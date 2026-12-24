@@ -107,11 +107,11 @@ Before applying a plan, holo SHALL verify static `restic >= 0.18.0` and `RESTIC_
 - **WHEN** the user runs `holo restore latest nope`
 - **THEN** holo fails, names `nope`, and changes nothing
 
-#### Scenario: App missing from selected run hints newest published run
+#### Scenario: App missing from selected run hints newest candidate run
 
-- **GIVEN** the newest published run backed up only `tautulli` and an earlier published run `20261224T144305Z` for the same host backed up `plex`
+- **GIVEN** the newest published run backed up only `tautulli` and an earlier published run `20261224T144305Z` for the same host is tagged with `plex`
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** holo fails naming `plex`, the selected run, and `20261224T144305Z` as the newest run with `plex`, and changes nothing
+- **THEN** holo fails naming `plex`, the selected run, and `20261224T144305Z` as the newest candidate run tagged with `plex`, and changes nothing
 
 #### Scenario: Service whose compose.yml links outside the stack
 
