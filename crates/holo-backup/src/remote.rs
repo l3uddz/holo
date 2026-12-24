@@ -44,7 +44,8 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
 
     let keep_local = repo::keep_local_count(config)?;
     if keep_local == 0 {
-        return run_upload_remote_only(
+        note!("no local runs await upload (backup_keep_local is 0); applying remote retention");
+        return apply_remote_only_retention(
             config,
             &restic,
             &remote_target,
@@ -58,8 +59,16 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
     let local_path = repo::local_repo_path(config)?;
     let local_target = RepoTarget::Local(local_path);
     if !repo::validate_existing(&restic, config, &local_target, interrupt)? {
-        note!("no local runs of host {host} await upload");
-        return Ok(ExitCode::SUCCESS);
+        note!("no local runs of host {host} await upload; applying remote retention");
+        return apply_remote_only_retention(
+            config,
+            &restic,
+            &remote_target,
+            &host,
+            policy,
+            &tz,
+            interrupt,
+        );
     }
     let sync = sync_local_to_remote(&restic, config, &host, &local_target, interrupt, None)?;
     let has_incomplete = !sync.unconfirmed_remote.is_empty() || !sync.damaged_local.is_empty();
@@ -87,7 +96,7 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
     Ok(ExitCode::from(u8::from(failed)))
 }
 
-fn run_upload_remote_only(
+fn apply_remote_only_retention(
     config: &Config,
     restic: &Restic,
     remote_target: &RepoTarget,
@@ -97,7 +106,6 @@ fn run_upload_remote_only(
     interrupt: &Interrupt,
 ) -> Result<ExitCode> {
     state::check_state_path(config)?;
-    note!("no local runs await upload (backup_keep_local is 0); applying remote retention");
     if !repo::validate_existing(restic, config, remote_target, interrupt)? {
         return Ok(ExitCode::SUCCESS);
     }

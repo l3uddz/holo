@@ -296,6 +296,14 @@ pub(crate) fn sync_local_to_remote(
         state::mark_prune_pending(config, true)?
     };
 
+    let initial_verify_error = plan.confirmed_remote.had_verification_error
+        || verified_local.had_verification_error
+        || has_cross_repo_conflict;
+    let remote_repair = if initial_verify_error {
+        RemoteRepair::Refused
+    } else {
+        RemoteRepair::Allowed
+    };
     let copy_outcome = copy_pending_runs(
         restic,
         config,
@@ -306,6 +314,7 @@ pub(crate) fn sync_local_to_remote(
         &mut remote_groups,
         &verified_local.manifests,
         &plan.sync_plan,
+        remote_repair,
         interrupt,
     )?;
     record_sync_summary(
@@ -314,10 +323,7 @@ pub(crate) fn sync_local_to_remote(
         &copy_outcome.uploaded_times,
         &plan.sync_plan.uploads,
     );
-    let prior_verify_error = plan.confirmed_remote.had_verification_error
-        || verified_local.had_verification_error
-        || copy_outcome.manifest_error
-        || has_cross_repo_conflict;
+    let prior_verify_error = initial_verify_error || copy_outcome.manifest_error;
     let remote_expiry = finalize_remote_expiry(
         restic,
         config,
@@ -594,6 +600,12 @@ fn prepare_remote_groups(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteRepair {
+    Allowed,
+    Refused,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_pending_runs(
     restic: &Restic,
@@ -605,6 +617,7 @@ fn copy_pending_runs(
     remote_groups: &mut Vec<GroupedRun>,
     verified_manifests: &BTreeMap<String, Manifest>,
     sync_plan: &retention::RemoteSyncPlan,
+    remote_repair: RemoteRepair,
     interrupt: &Interrupt,
 ) -> Result<CopyBatchOutcome> {
     let mut failed = false;
@@ -631,7 +644,15 @@ fn copy_pending_runs(
             .find(|g| g.host == host && g.time == *run_time);
         step!("uploading {run_time}");
         match copy_one_run(
-            restic, config, local_arg, remote_arg, local_run, remote_run, manifest, interrupt,
+            restic,
+            config,
+            local_arg,
+            remote_arg,
+            local_run,
+            remote_run,
+            manifest,
+            remote_repair,
+            interrupt,
         ) {
             Ok((updated_groups, did_forget)) => {
                 *remote_groups = updated_groups;
@@ -684,6 +705,7 @@ fn ensure_remote_config_compatible(
     run_time: &str,
     local_cfg: &crate::restic::Snapshot,
     remote_run: Option<&GroupedRun>,
+    remote_repair: RemoteRepair,
 ) -> Result<()> {
     let Some(rem) = remote_run else {
         return Ok(());
@@ -699,6 +721,12 @@ fn ensure_remote_config_compatible(
             rem_cfg.canonical_id(),
             local_cfg.canonical_id()
         );
+        if !repo::config_matches(local_cfg, rem_cfg) {
+            anyhow::ensure!(
+                remote_repair == RemoteRepair::Allowed,
+                "refusing to repair remote config snapshot for run {run_time} because another run could not be verified"
+            );
+        }
     }
     Ok(())
 }
@@ -716,6 +744,7 @@ fn copy_one_run(
     local_run: &GroupedRun,
     remote_run: Option<&GroupedRun>,
     manifest: &Manifest,
+    remote_repair: RemoteRepair,
     interrupt: &Interrupt,
 ) -> Result<(Vec<GroupedRun>, bool)> {
     anyhow::ensure!(
@@ -729,7 +758,7 @@ fn copy_one_run(
             local_run.time
         )
     })?;
-    ensure_remote_config_compatible(&local_run.time, cfg, remote_run)?;
+    ensure_remote_config_compatible(&local_run.time, cfg, remote_run, remote_repair)?;
     let authorized_apps = authorized_app_snapshots(local_run, manifest)?;
     let missing_apps: Vec<String> = authorized_apps
         .iter()
@@ -762,7 +791,7 @@ fn copy_one_run(
     });
     let mut forgot_remote = false;
     if !cfg_already {
-        ensure_remote_config_compatible(&local_run.time, cfg, verified_remote)?;
+        ensure_remote_config_compatible(&local_run.time, cfg, verified_remote, remote_repair)?;
         if let Some(rem_cfg) = verified_remote.and_then(|rem| rem.config.as_ref()) {
             restic.forget(
                 config,
@@ -1049,6 +1078,7 @@ fn read_manifest_from_repo(
 
 enum ManifestAppsCheck {
     Complete,
+    IdentityMismatch,
     MissingApp(String),
     SummaryTagMismatch,
     MalformedOrCountMismatch,
@@ -1059,6 +1089,9 @@ fn check_manifest_apps(
     manifest: &Manifest,
     tags: &repo::ConfigSummaryTags,
 ) -> ManifestAppsCheck {
+    if manifest.host != run.host || manifest.time != run.time {
+        return ManifestAppsCheck::IdentityMismatch;
+    }
     if *tags != crate::config_snapshot::expected_summary_tags(manifest) {
         return ManifestAppsCheck::SummaryTagMismatch;
     }
@@ -1204,6 +1237,9 @@ fn manifest_mismatch_reason(
 ) -> Option<String> {
     match check_manifest_apps(group, manifest, tags) {
         ManifestAppsCheck::Complete => None,
+        ManifestAppsCheck::IdentityMismatch => {
+            Some("manifest host or timestamp does not match run tags".to_owned())
+        }
         ManifestAppsCheck::MissingApp(app) => Some(format!("missing manifest app `{app}`")),
         ManifestAppsCheck::SummaryTagMismatch => {
             Some("config summary tags do not match manifest".to_owned())

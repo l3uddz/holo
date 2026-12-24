@@ -4833,6 +4833,233 @@ fn remote_tag_repair_runs_prune_before_clearing_prune_pending() {
     );
 }
 
+#[test]
+fn retagged_run_timestamp_cannot_inspect_or_displace_healthy_backup() {
+    let fx = Fixture::new();
+    // Create an older config-only run at FIRST_RUN, then a healthy app run at SECOND_RUN.
+    fx.remote_create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "5")
+        .assert()
+        .success();
+    fx.app("alpha");
+    fx.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "5")
+        .assert()
+        .success();
+
+    // Retag FIRST_RUN's remote config snapshot with a timestamp newer than SECOND_RUN.
+    let first_remote_cfg = find_run_config_snapshot_id(&fx, &fx.remote_repo("host"), FIRST_RUN);
+    fx.restic_raw(
+        &fx.remote_repo("host"),
+        &[
+            "tag",
+            &first_remote_cfg,
+            "--remove",
+            &format!("run:{FIRST_RUN}"),
+            "--add",
+            &format!("run:{THIRD_RUN}"),
+        ],
+    );
+
+    // `backup show` must reject the retagged run as incomplete, and `backup upload`
+    // with keep_remote=1 must NOT delete healthy SECOND_RUN on the remote.
+    fx.remote()
+        .args(["backup", "show", THIRD_RUN, "--remote", "--json"])
+        .assert()
+        .code(1);
+    fx.remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .assert()
+        .code(1);
+    let shown = fx
+        .remote()
+        .args(["backup", "show", SECOND_RUN, "--remote", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        shown.status.success(),
+        "healthy SECOND_RUN was displaced: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+}
+
+#[test]
+fn failed_dump_without_stderr_never_leaks_archived_env_secret() {
+    let fx = Fixture::new();
+    let old_secret = "archived-dump-secret-918273";
+    fx.holo()
+        .args(["env", "set", "API_TOKEN", old_secret])
+        .assert()
+        .success();
+    fx.create_at(FIRST_RUN).assert().success();
+    // Rotate the secret so current config masking cannot catch the archived value.
+    fx.holo()
+        .args(["env", "set", "API_TOKEN", "rotated-new-token"])
+        .assert()
+        .success();
+
+    let cfg_id = find_run_config_snapshot_id(&fx, &fx.local_repo(), FIRST_RUN);
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {cfg_id} /config/env.toml \"*)\n\
+                 \"{}\" \"$@\" 2>/dev/null\n\
+                 exit 1 ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display(),
+            restic_bin().display()
+        ),
+    );
+    let out = fx
+        .holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .output()
+        .unwrap();
+    fs::remove_file(&wrapper).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stderr.contains(old_secret) && !stdout.contains(old_secret),
+        "archived secret leaked on dump failure:\nstderr={stderr}\nstdout={stdout}"
+    );
+}
+
+#[test]
+fn malformed_rclone_config_never_leaks_credentials_in_diagnostics() {
+    let fx = Fixture::new();
+    let rclone_cred = "rclone-only-secret-cred-6453";
+    fx.write(
+        "rclone.conf",
+        &format!("[copy]\ntype = s3\npassword =\n{rclone_cred}\n"),
+    );
+
+    let ls_out = fx
+        .remote()
+        .args(["backup", "ls", "--remote"])
+        .output()
+        .unwrap();
+    let ls_err = String::from_utf8_lossy(&ls_out.stderr);
+    assert_eq!(ls_out.status.code(), Some(1), "{ls_err}");
+    assert!(
+        !ls_err.contains(rclone_cred),
+        "rclone.conf secret leaked in `backup ls --remote`: {ls_err}"
+    );
+    assert!(ls_err.contains("<redacted>"), "{ls_err}");
+
+    // Also verify verbose `backup upload` (which runs direct `rclone config redacted`).
+    let up_out = fx
+        .remote()
+        .args(["-v", "backup", "upload"])
+        .output()
+        .unwrap();
+    let up_err = String::from_utf8_lossy(&up_out.stderr);
+    assert!(
+        !up_err.contains(rclone_cred),
+        "rclone.conf secret leaked in `-v backup upload`: {up_err}"
+    );
+}
+
+#[test]
+fn manifest_verification_error_refuses_destructive_remote_tag_repair() {
+    let fx = seed_two_mirrored_two_app_runs();
+    // Damage FIRST_RUN's remote `bytes:` tag (same canonical_id, mismatched summary tag).
+    let snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    let first_cfg = snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == "kind:config")
+                && tags.iter().any(|t| t == &format!("run:{FIRST_RUN}"))
+        })
+        .unwrap();
+    let first_remote_id = first_cfg["id"].as_str().unwrap();
+    let old_bytes = first_cfg["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|t| t.as_str().filter(|s| s.starts_with("bytes:")))
+        .unwrap();
+    fx.restic_raw(
+        &fx.remote_repo("host"),
+        &[
+            "tag",
+            first_remote_id,
+            "--remove",
+            old_bytes,
+            "--add",
+            "bytes:999999999",
+        ],
+    );
+
+    // Fail SECOND_RUN's local manifest dump once so verification fails before copy.
+    let second_local_cfg = find_run_config_snapshot_id(&fx, &fx.local_repo(), SECOND_RUN);
+    let wrapper = write_fail_once_dump_wrapper(&fx, &second_local_cfg, "fail-second-for-repair");
+    let up = fx.remote().args(["backup", "upload"]).output().unwrap();
+    let up_err = String::from_utf8_lossy(&up.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(up.status.code(), Some(1), "{up_err}");
+    assert!(
+        up_err.contains("refusing to repair remote config snapshot"),
+        "{up_err}"
+    );
+    // FIRST_RUN's remote config snapshot must still exist (was never forgotten).
+    let remote_after: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    assert!(
+        remote_after.as_array().unwrap().iter().any(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == "kind:config")
+                && tags.iter().any(|t| t == &format!("run:{FIRST_RUN}"))
+        }),
+        "FIRST_RUN remote config was deleted despite verification error: {remote_after}"
+    );
+}
+
+#[test]
+fn upload_with_missing_local_repo_still_applies_remote_retention() {
+    let fx = seed_two_mirrored_two_app_runs();
+    fs::remove_dir_all(fx.local_repo()).unwrap();
+
+    let out = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("no local runs of host"),
+        "expected missing-local note: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("removed run {FIRST_RUN} from the remote")),
+        "expected FIRST_RUN expired remotely: {stderr}"
+    );
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .code(1);
+    fx.remote()
+        .args(["backup", "show", SECOND_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+}
+
 fn ls_all_json(fx: &Fixture) -> serde_json::Value {
     let out = fx
         .remote()

@@ -441,13 +441,15 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
 
 /// Masks all stored/overridden `holo env` secrets (from `config` and optional
 /// `extra_mask`), `password`, and any `RESTIC_PASSWORD` in one union-interval
-/// pass so overlapping secrets never leave exposed fragments.
+/// pass so overlapping secrets never leave exposed fragments, and scrubs raw
+/// `rclone.conf` line contents from rclone config parse diagnostics.
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
     password: &str,
     text: &str,
 ) -> String {
+    let scrubbed = redact_rclone_config_error(text);
     let env_pass = env::var("RESTIC_PASSWORD").unwrap_or_default();
     let mut secrets = config.secret_values();
     if let Some(extra) = extra_mask {
@@ -459,7 +461,57 @@ pub(crate) fn sanitize(
     if !env_pass.is_empty() {
         secrets.push(&env_pass);
     }
-    holo_log::mask_text_with(text, &secrets)
+    holo_log::mask_text_with(&scrubbed, &secrets)
+}
+
+fn redact_rclone_config_error(text: &str) -> std::borrow::Cow<'_, str> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("could not parse line:") && !lower.contains("failed to load config file") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, newline) = chunk.strip_suffix('\n').map_or((chunk, ""), |l| (l, "\n"));
+        out.push_str(&redact_rclone_config_line(line));
+        out.push_str(newline);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn redact_rclone_config_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let lower = line.to_ascii_lowercase();
+    let parse_needle = "could not parse line:";
+    if let Some(idx) = lower.find(parse_needle) {
+        let end = idx + parse_needle.len();
+        return std::borrow::Cow::Owned(format!("{} <redacted>", &line[..end]));
+    }
+    let load_needle = "failed to load config file";
+    if let Some(start) = lower.find(load_needle)
+        && let Some(rel_colon) = lower[start + load_needle.len()..].find(": ")
+    {
+        let prefix_end = start + load_needle.len() + rel_colon + 2;
+        let reason = lower[prefix_end..].trim();
+        if !is_safe_rclone_config_reason(reason) {
+            return std::borrow::Cow::Owned(format!(
+                "{}invalid configuration (content redacted)",
+                &line[..prefix_end]
+            ));
+        }
+    }
+    std::borrow::Cow::Borrowed(line)
+}
+
+fn is_safe_rclone_config_reason(lower_reason: &str) -> bool {
+    matches!(
+        lower_reason,
+        "empty section name not allowed"
+            | "config file is encrypted"
+            | "permission denied"
+            | "no such file or directory"
+            | "is a directory"
+    ) || lower_reason.ends_with(": permission denied")
+        || lower_reason.ends_with(": no such file or directory")
+        || lower_reason.ends_with(": is a directory")
 }
 
 /// Removes conflicting `RESTIC_*` variables and applies sanitized `rclone`
@@ -544,11 +596,30 @@ impl Restic {
     }
 
     fn check_status(&self, config: &Config, operation: &str, output: &Output) -> Result<()> {
+        self.check_status_with_stdout(config, operation, output, &output.stdout)
+    }
+
+    fn check_status_stderr_only(
+        &self,
+        config: &Config,
+        operation: &str,
+        output: &Output,
+    ) -> Result<()> {
+        self.check_status_with_stdout(config, operation, output, &[])
+    }
+
+    fn check_status_with_stdout(
+        &self,
+        config: &Config,
+        operation: &str,
+        output: &Output,
+        stdout: &[u8],
+    ) -> Result<()> {
         if output.status.success() {
             return Ok(());
         }
         let code = output.status.code();
-        let detail_text = primary_error(config, &self.password, &output.stderr, &output.stdout);
+        let detail_text = primary_error(config, &self.password, &output.stderr, stdout);
         match code {
             Some(EXIT_WRONG_PASSWORD) => {
                 bail!("RESTIC_PASSWORD does not unlock the repository ({operation})")
@@ -681,7 +752,7 @@ impl Restic {
         let mut cmd = self.base_command(repo, &pass);
         cmd.args(["dump", "--no-lock", snap_id, file_path]);
         let output = Self::run_captured(&mut cmd, interrupt, None)?;
-        self.check_status(config, "dump", &output)?;
+        self.check_status_stderr_only(config, "dump", &output)?;
         Ok(output.stdout)
     }
 
@@ -698,7 +769,7 @@ impl Restic {
         let mut cmd = self.base_command(repo, &pass);
         cmd.args(["ls", "--no-lock", "--json", snap_id]);
         let output = Self::run_captured(&mut cmd, interrupt, None)?;
-        self.check_status(config, "ls", &output)?;
+        self.check_status_stderr_only(config, "ls", &output)?;
         parse_ls_json(&output.stdout)
     }
 
@@ -787,7 +858,7 @@ impl Restic {
         let mut cmd = self.base_command(repo, pass);
         cmd.args(["--quiet", "cat", kind, "--no-lock", object]);
         let output = Self::run_captured(&mut cmd, interrupt, None)?;
-        self.check_status(config, "cat tree", &output)?;
+        self.check_status_stderr_only(config, "cat tree", &output)?;
         let json_slice = output
             .stdout
             .iter()
@@ -1790,5 +1861,37 @@ mod tests {
             );
         }
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn sanitize_redacts_rclone_config_parse_lines_and_keeps_safe_os_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let bad_line = "rclone: 2026/12/24 05:45:11 CRITICAL: Failed to load config file \"/tmp/rclone.conf\": could not parse line: raw-rclone-cred-999";
+        let scrubbed = sanitize(&config, None, "", bad_line);
+        assert!(!scrubbed.contains("raw-rclone-cred-999"), "{scrubbed}");
+        assert!(
+            scrubbed.ends_with("could not parse line: <redacted>"),
+            "{scrubbed}"
+        );
+
+        let unknown_parse = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": unexpected token raw-rclone-cred-888";
+        let scrubbed_unknown = sanitize(&config, None, "", unknown_parse);
+        assert!(
+            !scrubbed_unknown.contains("raw-rclone-cred-888"),
+            "{scrubbed_unknown}"
+        );
+        assert!(
+            scrubbed_unknown.contains("invalid configuration (content redacted)"),
+            "{scrubbed_unknown}"
+        );
+
+        let safe_os = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": open /tmp/rclone.conf: permission denied";
+        assert_eq!(sanitize(&config, None, "", safe_os), safe_os);
+
+        // Payload commands passing empty stdout must never echo stdout secrets.
+        let empty_err = format_primary_error(&config, "", b"", b"", false);
+        assert_eq!(empty_err, "no diagnostic output");
     }
 }
