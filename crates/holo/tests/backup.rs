@@ -1207,14 +1207,7 @@ fn verify_prune_rm_and_show_work_for_local_and_remote_and_mask_rotated_secrets()
         .success();
 
     // prune (--dry-run and real).
-    fx.holo()
-        .args(["backup", "prune", "--dry-run"])
-        .assert()
-        .success();
-    fx.remote()
-        .args(["backup", "prune", "--remote", "--max-unused", "0"])
-        .assert()
-        .success();
+    assert_prune_output_phrasing(&fx);
 
     // rm refuses `latest` before taking backup.lock.
     let lock = fs::File::create(fx.path("config/backup.lock")).unwrap();
@@ -1232,11 +1225,8 @@ fn verify_prune_rm_and_show_work_for_local_and_remote_and_mask_rotated_secrets()
         .stderr(predicate::str::contains("backup"));
     drop(lock);
 
-    // rm removes local run without touching remote.
-    fx.holo()
-        .args(["backup", "rm", FIRST_RUN])
-        .assert()
-        .success();
+    // rm removes local run without touching remote and logs a single completion line.
+    assert_rm_single_completion_line(&fx, false);
     fx.holo()
         .args(["backup", "ls"])
         .assert()
@@ -1247,6 +1237,96 @@ fn verify_prune_rm_and_show_work_for_local_and_remote_and_mask_rotated_secrets()
         .assert()
         .success()
         .stdout(predicate::str::contains(FIRST_RUN));
+
+    // Remote rm also emits only its single completion line (no duplicate expiry note).
+    assert_rm_single_completion_line(&fx, true);
+}
+
+fn assert_prune_output_phrasing(fx: &Fixture) {
+    let ops_log = fx.path("prune-ops.log");
+    let restic_wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &restic_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            ops_log.display(),
+            restic_bin().display()
+        ),
+    );
+    fx.write("config/backup-state.toml", "local_prune_pending = false\n");
+
+    let dry_prune = fx
+        .holo()
+        .args(["backup", "prune", "--dry-run"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry_prune.stderr);
+    assert!(dry_prune.status.success(), "{dry_err}");
+    assert!(
+        dry_err.contains("checking prune plan for backup repository")
+            && dry_err.contains("prune dry run:")
+            && !dry_err.contains("pruning backup repository")
+            && !dry_err.contains("pruned repository"),
+        "prune --dry-run must report dry-run phrasing, not mutating wording:\n{dry_err}"
+    );
+    let dry_ops = fs::read_to_string(&ops_log).unwrap();
+    assert!(
+        dry_ops
+            .lines()
+            .any(|line| line.contains(" prune ") && line.contains("--dry-run")),
+        "prune --dry-run must pass --dry-run to restic:\n{dry_ops}"
+    );
+    let state_after_dry = fs::read_to_string(fx.path("config/backup-state.toml")).unwrap();
+    assert!(
+        state_after_dry.contains("local_prune_pending = false")
+            && !state_after_dry.contains("local_prune_pending = true"),
+        "prune --dry-run must not set local_prune_pending:\n{state_after_dry}"
+    );
+
+    fs::write(&ops_log, "").unwrap();
+    let real_prune = fx
+        .remote()
+        .args(["backup", "prune", "--remote", "--max-unused", "0"])
+        .output()
+        .unwrap();
+    let real_err = String::from_utf8_lossy(&real_prune.stderr);
+    assert!(real_prune.status.success(), "{real_err}");
+    assert!(
+        real_err.contains("pruning backup repository")
+            && real_err.contains("pruned repository")
+            && !real_err.contains("prune dry run"),
+        "real prune must report pruning/pruned wording:\n{real_err}"
+    );
+    let real_ops = fs::read_to_string(&ops_log).unwrap();
+    assert!(
+        real_ops.lines().any(|line| line.contains(" prune ")
+            && line.contains("--max-unused 0")
+            && !line.contains("--dry-run")),
+        "real prune must invoke restic prune without --dry-run:\n{real_ops}"
+    );
+    fs::remove_file(&restic_wrapper).unwrap();
+}
+
+fn assert_rm_single_completion_line(fx: &Fixture, remote: bool) {
+    let mut cmd = if remote { fx.remote() } else { fx.holo() };
+    cmd.args(["backup", "rm", FIRST_RUN]);
+    if remote {
+        cmd.arg("--remote");
+    }
+    let out = cmd.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let expected = if remote {
+        format!("removed run {FIRST_RUN} from rclone:")
+    } else {
+        format!("removed run {FIRST_RUN} from ")
+    };
+    assert!(err.contains(&expected), "missing `{expected}`:\n{err}");
+    assert_eq!(
+        err.matches(&format!("removed run {FIRST_RUN}")).count(),
+        1,
+        "backup rm must not print a duplicate removed-run line:\n{err}"
+    );
 }
 
 #[test]
@@ -1612,6 +1692,32 @@ mod notifications {
         assert!(
             body.contains("<b>Free in backup_dir</b> 12.0 GiB"),
             "{body}"
+        );
+
+        assert_scheduled_local_expiry_logs_and_notifies(&fx, &server);
+    }
+
+    fn assert_scheduled_local_expiry_logs_and_notifies(fx: &Fixture, server: &Server) {
+        let second = fx
+            .create_at(SECOND_RUN)
+            .arg("--scheduled")
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .output()
+            .unwrap();
+        let second_err = String::from_utf8_lossy(&second.stderr);
+        assert!(second.status.success(), "{second_err}");
+        assert!(
+            second_err.contains(&format!("removed run {FIRST_RUN}")),
+            "expected local expiry note:\n{second_err}"
+        );
+        let second_msgs = server.received(2);
+        let second_body = &second_msgs[1].form["message"];
+        assert!(
+            second_body.contains("<b>Cleanup</b> removed 1 local run"),
+            "expected local cleanup count in Pushover summary:\n{second_body}"
         );
     }
 
@@ -6157,6 +6263,129 @@ fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
         ls["runs"].as_array().unwrap().len(),
         0,
         "aborted run must not publish kind:config or back up beta: {ls}"
+    );
+}
+
+#[test]
+fn restore_start_hint_omits_disabled_services_and_disabled_stacks() {
+    let fx = Fixture::new();
+    let root = fx.0.root().display();
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{root}/apps\"\n\
+             backup_dir = \"{root}/backups\"\n\
+             [stacks]\n\
+             apps = \"{root}/apps-stack\"\n\
+             media = \"{root}/stack\"\n\
+             paused = \"{root}/paused\"\n"
+        ),
+    );
+    fx.write("apps-stack/.holo-stack", "");
+    fx.write("apps-stack/alpha/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/data.txt", "alpha data\n");
+    fx.app("beta");
+    fx.app("delta");
+    fx.write("stack/beta/.disabled", "");
+    fx.write("paused/.holo-stack", "");
+    fx.write("paused/.disabled", "");
+    fx.write("paused/gamma/compose.yml", "services: {}\n");
+    fx.write("apps/gamma/data.txt", "gamma data\n");
+
+    fx.create_at(FIRST_RUN).assert().success();
+
+    // Disabled service and disabled stack print no `holo docker up` hint.
+    for app in ["beta", "gamma"] {
+        let err = run_restore_stderr(&fx, &["restore", "latest", app, "--apps", "--discard-old"]);
+        assert!(
+            !err.contains("holo docker up"),
+            "disabled `{app}` must not produce a start hint:\n{err}"
+        );
+    }
+
+    // Mixed restore preserves stack/app order and omits disabled stacks/services.
+    let err_mixed = run_restore_stderr(
+        &fx,
+        &[
+            "restore",
+            "latest",
+            "delta",
+            "alpha",
+            "beta",
+            "gamma",
+            "--apps",
+            "--discard-old",
+        ],
+    );
+    assert_single_hint(
+        &err_mixed,
+        "run `holo docker up apps media` to start alpha, delta",
+    );
+
+    // Running container binding alpha restarts and prints no `holo docker up` hint.
+    fx.write("running", "aa\n");
+    fx.write(
+        "inspected",
+        &format!(
+            "{}\n",
+            container_line(
+                "aa",
+                "alpha-ctr",
+                &serde_json::json!([{"Type": "bind", "Source": fx.path("apps/alpha"), "RW": true}]),
+                "default",
+                None,
+            )
+        ),
+    );
+    let err_restarted = run_restore_stderr(
+        &fx,
+        &["restore", "latest", "alpha", "--apps", "--discard-old"],
+    );
+    assert!(
+        !err_restarted.contains("holo docker up"),
+        "restarted container must not produce a start hint:\n{err_restarted}"
+    );
+    fx.write("running", "");
+    fx.write("inspected", "");
+
+    // Config-written restore prints Hint::Deploy regardless of disabled apps.
+    let cfg = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    fx.write(
+        "config/config.toml",
+        &format!("backup_keep_local = 5\n{cfg}"),
+    );
+    let err_deploy = run_restore_stderr(
+        &fx,
+        &["restore", "latest", "--overwrite-config", "--discard-old"],
+    );
+    assert_single_hint(
+        &err_deploy,
+        "run `holo docker up` when ready to deploy the restored stacks",
+    );
+}
+
+fn run_restore_stderr(fx: &Fixture, args: &[&str]) -> String {
+    let out = fx.holo().args(args).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    err
+}
+
+fn assert_single_hint(stderr: &str, expected: &str) {
+    let hint_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("holo docker up"))
+        .collect();
+    assert_eq!(
+        hint_lines.len(),
+        1,
+        "expected exactly one hint line:\n{stderr}"
+    );
+    assert!(
+        hint_lines[0].trim_end().ends_with(expected),
+        "expected line ending with `{expected}`, got `{}`",
+        hint_lines[0]
     );
 }
 

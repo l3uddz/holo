@@ -309,6 +309,10 @@ acl = private
 no_check_bucket = true
 ```
 
+Keep `no_check_bucket = true` if you use a bucket-scoped R2 API token, because
+rclone otherwise checks or creates the bucket before uploading, and scoped
+tokens reject `CreateBucket` with `403 AccessDenied`.
+
 Then point holo at the bucket (and optional prefix):
 
 ```sh
@@ -662,8 +666,10 @@ notes `old data is in <path>`. Pass `--discard-old` to remove it after the
 containers restart.
 
 A restore stops the app's containers and restarts them afterward. If no
-container of an app was running, holo starts nothing and tells you which stack
-to start with `holo docker up <stack>`.
+container of an enabled app in an enabled stack was running, holo starts
+nothing and tells you which stack to start with `holo docker up <stack>`.
+Disabled services and services in disabled stacks receive no `holo docker up`
+hint.
 
 Each restore lists leftover folders in `data_dir`:
 

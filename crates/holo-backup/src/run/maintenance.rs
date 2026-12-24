@@ -1476,32 +1476,101 @@ pub(crate) fn apply_expiry_and_prune(
     interrupt: &Interrupt,
     summary: Option<&mut Summary>,
 ) -> Result<bool> {
-    let (config_ids, app_ids, expired_names) = collect_expiry_ids(groups, expired, host);
+    let (failed, expired_names) = run_expiry_and_prune(&ExpiryRun {
+        restic,
+        config,
+        repo_arg,
+        groups,
+        expired,
+        host,
+        needs_prune,
+        is_remote,
+        interrupt,
+    })?;
+    if !failed {
+        log_expired_runs(&expired_names, is_remote, summary);
+    }
+    Ok(failed)
+}
+
+/// Parameters for unpublishing, forgetting, and pruning one explicit run.
+pub(crate) struct RemoveRun<'a> {
+    pub restic: &'a Restic,
+    pub config: &'a Config,
+    pub target: &'a RepoTarget,
+    pub groups: &'a [GroupedRun],
+    pub run: &'a str,
+    pub host: &'a str,
+    pub interrupt: &'a Interrupt,
+}
+
+/// Unpublishes, forgets, and prunes a single explicit `run` of `host` for
+/// `holo backup rm`, without emitting the retention-expiry `note!` line.
+pub(crate) fn remove_run_and_prune(req: &RemoveRun<'_>) -> Result<bool> {
+    let expired = BTreeSet::from([req.run.to_owned()]);
+    let repo_arg = req.target.restic_arg();
+    let (failed, _) = run_expiry_and_prune(&ExpiryRun {
+        restic: req.restic,
+        config: req.config,
+        repo_arg: &repo_arg,
+        groups: req.groups,
+        expired: &expired,
+        host: req.host,
+        needs_prune: true,
+        is_remote: req.target.is_remote(),
+        interrupt: req.interrupt,
+    })?;
+    Ok(failed)
+}
+
+struct ExpiryRun<'a> {
+    restic: &'a Restic,
+    config: &'a Config,
+    repo_arg: &'a str,
+    groups: &'a [GroupedRun],
+    expired: &'a BTreeSet<String>,
+    host: &'a str,
+    needs_prune: bool,
+    is_remote: bool,
+    interrupt: &'a Interrupt,
+}
+
+fn run_expiry_and_prune(req: &ExpiryRun<'_>) -> Result<(bool, Vec<String>)> {
+    let (config_ids, app_ids, expired_names) =
+        collect_expiry_ids(req.groups, req.expired, req.host);
     let will_forget = !config_ids.is_empty() || !app_ids.is_empty();
     if will_forget {
-        state::mark_prune_pending(config, is_remote)?;
+        state::mark_prune_pending(req.config, req.is_remote)?;
     }
-    let needs_prune = needs_prune || will_forget;
+    let needs_prune = req.needs_prune || will_forget;
     if !config_ids.is_empty()
-        && let Err(err) = restic.forget(config, repo_arg, &config_ids, None, interrupt)
+        && let Err(err) =
+            req.restic
+                .forget(req.config, req.repo_arg, &config_ids, None, req.interrupt)
     {
-        interrupt.check()?;
+        req.interrupt.check()?;
         warn!(
             "cannot forget expired config snapshots: {}",
-            crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+            crate::restic::sanitize(req.config, None, req.restic.password(), &format!("{err:#}"))
         );
-        return Ok(true);
+        return Ok((true, Vec::new()));
     }
-    if let Err(err) = finish_phase2(restic, config, repo_arg, &app_ids, needs_prune, interrupt) {
-        interrupt.check()?;
+    if let Err(err) = finish_phase2(
+        req.restic,
+        req.config,
+        req.repo_arg,
+        &app_ids,
+        needs_prune,
+        req.interrupt,
+    ) {
+        req.interrupt.check()?;
         warn!(
             "cannot prune expired snapshots: {}",
-            crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+            crate::restic::sanitize(req.config, None, req.restic.password(), &format!("{err:#}"))
         );
-        return Ok(true);
+        return Ok((true, Vec::new()));
     }
-    log_expired_runs(&expired_names, is_remote, summary);
-    Ok(false)
+    Ok((false, expired_names))
 }
 
 struct ConfirmedRemote {
