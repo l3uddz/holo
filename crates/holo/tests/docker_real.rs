@@ -2351,6 +2351,8 @@ struct RealReflinkHashes {
     big: String,
     corrupt: String,
     db: String,
+    unchanged_db: String,
+    extra_nocow: String,
     fixed_sec: i64,
 }
 
@@ -2369,6 +2371,16 @@ fn seed_real_btrfs_reflink_tree(app_dir: &Path) -> RealReflinkHashes {
         &app_dir.join("config/Databases/library.db"),
         64 * 1024,
         0xfedc_ba98_7654_3210,
+    );
+    let unchanged_db = write_incompressible_file(
+        &app_dir.join("config/Databases/unchanged.db"),
+        64 * 1024,
+        0x4444_5555_6666_7777,
+    );
+    let extra_nocow = write_incompressible_file(
+        &app_dir.join("extra_nocow.db"),
+        64 * 1024,
+        0x8888_9999_aaaa_bbbb,
     );
     let fixed_time = Timespec {
         tv_sec: 1_735_787_045,
@@ -2394,8 +2406,24 @@ fn seed_real_btrfs_reflink_tree(app_dir: &Path) -> RealReflinkHashes {
         big,
         corrupt,
         db,
+        unchanged_db,
+        extra_nocow,
         fixed_sec: fixed_time.tv_sec,
     }
+}
+
+fn rewrite_as_live_nocow_file(path: &Path) {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+
+    let bytes = fs::read(path).unwrap();
+    let tmp = path.with_extension("nocow-tmp");
+    let mut file = fs::File::create(&tmp).unwrap();
+    holo_sys::btrfs::set_nocow(file.as_fd()).unwrap();
+    file.write_all(&bytes).unwrap();
+    drop(file);
+    fs::rename(&tmp, path).unwrap();
+    assert_real_nocow(path, true);
 }
 
 fn mutate_real_btrfs_reflink_tree(
@@ -2429,6 +2457,10 @@ fn mutate_real_btrfs_reflink_tree(
         64 * 1024,
         0x0bad_f00d_1111_2222,
     );
+    // Keep `config/Databases/unchanged.db` identical and `+C`, and mark live
+    // `extra_nocow.db` `+C` with identical bytes so accidental reflinking would
+    // leave shared extents detectable by `btrfs filesystem du`.
+    rewrite_as_live_nocow_file(&app_dir.join("extra_nocow.db"));
     fs::remove_dir_all(app_dir.join("become-dir")).unwrap();
     fs::write(app_dir.join("become-dir"), b"live-file").unwrap();
     fs::remove_file(app_dir.join("become-link")).unwrap();
@@ -2461,6 +2493,11 @@ fn assert_real_btrfs_reflink_result(
         ("big.bin", hashes.big.as_str()),
         ("corrupt.bin", hashes.corrupt.as_str()),
         ("config/Databases/library.db", hashes.db.as_str()),
+        (
+            "config/Databases/unchanged.db",
+            hashes.unchanged_db.as_str(),
+        ),
+        ("extra_nocow.db", hashes.extra_nocow.as_str()),
     ] {
         assert_eq!(sha256_file(&app_dir.join(rel)), expected, "sha256 {rel}");
     }
@@ -2489,14 +2526,20 @@ fn assert_real_btrfs_extent_sharing(app_dir: &Path, replaced: &Path) {
         shared_big >= 200 * 1024 * 1024,
         "expected >= 200 MiB shared extents on real btrfs, got {shared_big}"
     );
-    let db_live = app_dir.join("config/Databases/library.db");
-    let db_old = replaced.join("config/Databases/library.db");
-    assert_real_nocow(&db_live, true);
-    assert_eq!(
-        btrfs_shared_bytes(&db_live, &db_old),
-        0,
-        "+C database must never share extents with live/replaced copy"
-    );
+    for (rel, expect_nocow) in [
+        ("config/Databases/library.db", true),
+        ("config/Databases/unchanged.db", true),
+        ("extra_nocow.db", false),
+    ] {
+        let live = app_dir.join(rel);
+        let old = replaced.join(rel);
+        assert_real_nocow(&live, expect_nocow);
+        assert_eq!(
+            btrfs_shared_bytes(&live, &old),
+            0,
+            "+C file {rel} must never share extents with live/replaced copy"
+        );
+    }
 }
 
 fn setup_real_btrfs_reflink_stack(fx: &Fixture, data: &Path) -> String {

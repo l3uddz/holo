@@ -106,8 +106,12 @@ pub(crate) fn write_seed_file_list(
         if !is_seed_candidate(node, nocow_dirs) {
             continue;
         }
-        writer.write_all(&node.raw_rel)?;
-        writer.write_all(&[0])?;
+        writer
+            .write_all(&node.raw_rel)
+            .with_context(|| format!("write seed file list {}", path.display()))?;
+        writer
+            .write_all(&[0])
+            .with_context(|| format!("write seed file list {}", path.display()))?;
         count += 1;
     }
     writer
@@ -863,5 +867,63 @@ mod tests {
         assert!(cancel_outcome.interrupted);
         assert_eq!(cancel_outcome.seeded_files, 0);
         assert!(!cancel_wrap.join("apps").exists());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_from_live_screens_special_files_with_statat_without_opening_fifo() {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("plex");
+        let wrap = root.join(".plex.restore-fifo");
+        let list_dir = root.join("list");
+        for d in [&live, &wrap, &list_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let fifo = live.join("live.fifo");
+        at::mkfifoat(CWD, &fifo, Mode::RWXU).unwrap();
+        let state = root.join("btrfs-state");
+        fs::write(&state, format!("root {}\n", root.display())).unwrap();
+        write_seed_file_list(
+            &list_dir,
+            &[dir_node(b""), file_node(b"live.fifo", 128)],
+            &[],
+        )
+        .unwrap();
+
+        let watch_fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&watch_fd, &fifo, WatchFlags::OPEN).unwrap();
+        let interrupted = AtomicBool::new(false);
+        let outcome = holo_sys::btrfs::with_test_state(&state, || {
+            seed_from_live(
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &wrap,
+                    app_name: "plex",
+                    list_path: &list_dir.join(SEED_LIST_FILE),
+                    nocow_dirs: &[],
+                },
+                &interrupted,
+                |_, _| {},
+            )
+            .unwrap()
+        });
+        assert_eq!(outcome.seeded_files, 0);
+        assert_eq!(outcome.skipped_files, 1);
+
+        let mut buf = [0_u8; 256];
+        let before = rustix::io::read(&watch_fd, &mut buf);
+        assert_eq!(
+            before.unwrap_err(),
+            Errno::AGAIN,
+            "FIFO must be screened by statat without calling openat"
+        );
+
+        // Positive control: opening the FIFO directly does trigger IN_OPEN.
+        let _opened = at::openat(CWD, &fifo, LIVE_FILE_FLAGS, Mode::empty()).unwrap();
+        let after = rustix::io::read(&watch_fd, &mut buf).unwrap();
+        assert!(after > 0, "expected IN_OPEN on direct FIFO open");
     }
 }

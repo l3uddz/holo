@@ -2010,7 +2010,13 @@ impl RestoreStreamState {
         match val["message_type"].as_str() {
             Some("status") => self.consume_status(&val, on_event),
             Some("summary") if self.phase != RestoreMeterPhase::Check => {
-                self.result.summary = parse_restore_summary(line);
+                if let Some(summary) = parse_restore_summary(line) {
+                    if self.phase == RestoreMeterPhase::Verify && summary.bytes_restored > 0 {
+                        self.phase = RestoreMeterPhase::Restore;
+                        on_event(RestoreStreamEvent::StartPhase(RestoreMeterPhase::Restore));
+                    }
+                    self.result.summary = Some(summary);
+                }
             }
             _ => {}
         }
@@ -3240,5 +3246,50 @@ mod tests {
             })
         );
         assert!(result.summary.is_none());
+    }
+
+    #[test]
+    fn fast_seeded_restore_summary_announces_restore_phase_only_when_bytes_restored() {
+        let changed = concat!(
+            r#"{"holo_event":"phase","phase":"seed"}"#,
+            "\n",
+            r#"{"holo_event":"phase","phase":"restore"}"#,
+            "\n",
+            r#"{"message_type":"summary","total_bytes":42,"bytes_restored":42,"bytes_skipped":0}"#,
+            "\n",
+        );
+        let mut changed_events = Vec::new();
+        let changed_res =
+            stream_restore_json_with(changed.as_bytes(), true, |ev| changed_events.push(ev));
+        assert_eq!(
+            changed_events,
+            vec![
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Seed),
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Verify),
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Restore),
+            ]
+        );
+        assert_eq!(changed_res.summary.unwrap().bytes_restored, 42);
+
+        let unchanged = concat!(
+            r#"{"holo_event":"phase","phase":"seed"}"#,
+            "\n",
+            r#"{"holo_event":"phase","phase":"restore"}"#,
+            "\n",
+            r#"{"message_type":"summary","bytes_skipped":500,"files_skipped":3}"#,
+            "\n",
+        );
+        let mut unchanged_events = Vec::new();
+        let unchanged_res = stream_restore_json_with(unchanged.as_bytes(), true, |ev| {
+            unchanged_events.push(ev);
+        });
+        assert_eq!(
+            unchanged_events,
+            vec![
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Seed),
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Verify),
+            ]
+        );
+        assert_eq!(unchanged_res.summary.unwrap().bytes_skipped, 500);
     }
 }

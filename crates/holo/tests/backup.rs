@@ -7225,3 +7225,107 @@ fn btrfs_reflink_sigint_cancels_all_restore_helper_phases_and_cleans_stage() {
         );
     }
 }
+
+#[test]
+fn btrfs_reflink_sigint_and_sigterm_forward_to_running_restic_children() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.write("apps/alpha/data.bin", &"R".repeat(12 * 1024));
+    fx.create_at(FIRST_RUN).assert().success();
+    let state = fx.path("btrfs-state");
+    write_btrfs_root_state(&state, &fx.path("apps"), "");
+
+    let real_restic = restic_bin();
+    let wrapper = format!(
+        r#"#!/bin/sh
+case " $* " in
+  *" restore "*)
+    is_dry=0
+    case " $* " in *" --dry-run "*) is_dry=1 ;; esac
+    if [ "${{BLOCK_RESTIC_DRY_RUN:-}}" = "$is_dry" ]; then
+      sleep 60 >/dev/null 2>&1 &
+      spid=$!
+      trap 'kill "$spid" 2>/dev/null; printf "INT\n" > "$BLOCK_RESTIC_GOT"; exit 130' INT
+      trap 'kill "$spid" 2>/dev/null; printf "TERM\n" > "$BLOCK_RESTIC_GOT"; exit 143' TERM
+      touch "$BLOCK_RESTIC_READY"
+      wait "$spid"
+      exit 1
+    fi
+    ;;
+esac
+exec '{}' "$@"
+"#,
+        real_restic.display()
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (label, dry_flag, sig) in [
+        ("check-int", "1", Signal::INT),
+        ("check-term", "1", Signal::TERM),
+        ("restore-int", "0", Signal::INT),
+        ("restore-term", "0", Signal::TERM),
+    ] {
+        assert_blocked_restic_receives_sigint(&fx, &state, label, dry_flag, sig);
+    }
+}
+
+fn assert_blocked_restic_receives_sigint(
+    fx: &Fixture,
+    state: &Path,
+    label: &str,
+    dry_flag: &str,
+    sig: Signal,
+) {
+    let ready = fx.path(&format!("block-{label}.ready"));
+    let got = fx.path(&format!("block-{label}.got"));
+    let _ = fs::remove_file(&ready);
+    let _ = fs::remove_file(&got);
+    let _ = fs::remove_file(fx.path("docker.log"));
+    let child = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .env("HOLO_TEST_FREE_SPACE", "4096")
+        .env("HOLO_TEST_FS_CAPACITY", "20000")
+        .env("BLOCK_RESTIC_DRY_RUN", dry_flag)
+        .env("BLOCK_RESTIC_READY", &ready)
+        .env("BLOCK_RESTIC_GOT", &got)
+        .args(["restore", "latest", "alpha"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "blocking restic child never started for `{label}`"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let signaled_at = Instant::now();
+    kill_process(Pid::from_child(&child), sig).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let elapsed = signaled_at.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{label}:\n{stderr}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "{label} took {elapsed:?} to exit after signal:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&got).unwrap().trim(),
+        "INT",
+        "{label}: restore helper must forward SIGINT to active restic child"
+    );
+    assert!(!has_restore_wrapper(&fx.path("apps")), "{label}");
+    assert_eq!(
+        fs::read(fx.path("apps/alpha/data.bin")).unwrap(),
+        vec![b'R'; 12 * 1024]
+    );
+    let docker_log = fs::read_to_string(fx.path("docker.log")).unwrap_or_default();
+    assert!(
+        !docker_log.lines().any(|line| line.starts_with("stop ")),
+        "{label}: containers must not be stopped:\n{docker_log}"
+    );
+}

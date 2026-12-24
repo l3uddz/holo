@@ -390,4 +390,48 @@ mod tests {
         remove_empty_wrapper(&wrap).unwrap();
         assert!(!wrap.exists());
     }
+
+    #[test]
+    fn remap_owners_and_walk_stop_promptly_when_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_root = dir.path().join("app");
+        fs::create_dir_all(app_root.join("child")).unwrap();
+        fs::write(app_root.join("child/leaf.txt"), b"data").unwrap();
+        // Differing non-matching owner IDs exercise the full walk without chown.
+        let remap = Remap {
+            from: Owner {
+                uid: u32::MAX - 2,
+                gid: u32::MAX - 2,
+            },
+            to: Owner {
+                uid: u32::MAX - 1,
+                gid: u32::MAX - 1,
+            },
+        };
+
+        let mut dirs = Vec::new();
+        assert!(
+            !walk_remap_dir(&app_root, remap, &mut dirs, &AtomicBool::new(false)).unwrap(),
+            "uninterrupted walk must complete"
+        );
+        assert_eq!(dirs.len(), 1);
+
+        let mut interrupted_dirs = Vec::new();
+        assert!(
+            walk_remap_dir(
+                &app_root,
+                remap,
+                &mut interrupted_dirs,
+                &AtomicBool::new(true)
+            )
+            .unwrap(),
+            "walk_remap_dir must return true immediately when interrupted"
+        );
+        assert!(
+            interrupted_dirs.is_empty(),
+            "interrupted walk must not descend into child directories"
+        );
+        assert!(remap_owners(&app_root, remap, &AtomicBool::new(true)).unwrap());
+        assert!(!remap_owners(&app_root, remap, &AtomicBool::new(false)).unwrap());
+    }
 }

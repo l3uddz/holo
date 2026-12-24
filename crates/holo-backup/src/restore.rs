@@ -86,6 +86,7 @@ struct AppRestore {
     nodes: Option<Vec<RawLsNode>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct OversizedApp {
     name: String,
     bytes: u64,
@@ -108,24 +109,6 @@ struct SpaceShortfall {
     needs_config_first: bool,
     on_btrfs: bool,
     oversized: Vec<OversizedApp>,
-}
-
-impl PartialEq for OversizedApp {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.bytes == other.bytes && self.has_live == other.has_live
-    }
-}
-
-impl Eq for OversizedApp {}
-
-impl std::fmt::Debug for OversizedApp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OversizedApp")
-            .field("name", &self.name)
-            .field("bytes", &self.bytes)
-            .field("has_live", &self.has_live)
-            .finish()
-    }
 }
 
 impl SpaceShortfall {
@@ -200,19 +183,41 @@ impl SpaceShortfall {
             .filter(|app| app.has_live)
             .map(|app| app.name.as_str())
             .collect();
-        let individual = match live_names.as_slice() {
-            [only] => format!("restore {only} individually to reuse unchanged live data on btrfs"),
-            _ => "restore each oversized app individually to reuse unchanged live data on btrfs"
-                .to_owned(),
-        };
-        match (self.needs_config_first, has_smaller) {
-            (true, true) => format!(
-                "restore config first with --config, then {individual} and restore other apps separately"
-            ),
-            (true, false) => format!("restore config first with --config, then {individual}"),
-            (false, true) => format!("{individual}, and restore other apps separately"),
-            (false, false) => individual,
+        let absent_names: Vec<&str> = self
+            .oversized
+            .iter()
+            .filter(|app| !app.has_live)
+            .map(|app| app.name.as_str())
+            .collect();
+        let individual = format!(
+            "restore {} individually to reuse unchanged live data on btrfs",
+            live_names.join(", ")
+        );
+        let mut clauses = vec![individual];
+        if has_smaller {
+            clauses.push("restore other apps separately".to_owned());
         }
+        if !absent_names.is_empty() {
+            clauses.push(format!(
+                "free space in data_dir before restoring {}",
+                absent_names.join(", ")
+            ));
+        }
+        let body = join_hint_clauses(&clauses);
+        if self.needs_config_first {
+            format!("restore config first with --config, then {body}")
+        } else {
+            body
+        }
+    }
+}
+
+fn join_hint_clauses(clauses: &[String]) -> String {
+    match clauses {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first}, and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
 
@@ -1674,6 +1679,44 @@ mod tests {
             ),
         ];
         assert_shortfall_cases(data, &cases);
+
+        let mixed = SpaceShortfall {
+            needed: 400 * GIB,
+            free: 50 * GIB,
+            total_apps: 4,
+            any_live: true,
+            needs_config_first: false,
+            on_btrfs: true,
+            oversized: vec![
+                OversizedApp {
+                    name: "plex".to_owned(),
+                    bytes: 200 * GIB,
+                    has_live: true,
+                },
+                OversizedApp {
+                    name: "radarr".to_owned(),
+                    bytes: 100 * GIB,
+                    has_live: true,
+                },
+                OversizedApp {
+                    name: "sonarr".to_owned(),
+                    bytes: 90 * GIB,
+                    has_live: false,
+                },
+            ],
+        };
+        assert_shortfall_cases(
+            data,
+            &[(
+                mixed,
+                &[
+                    "restore plex, radarr individually to reuse unchanged live data on btrfs",
+                    "restore other apps separately",
+                    "free space in data_dir before restoring sonarr",
+                ],
+                &["each oversized app"],
+            )],
+        );
     }
 
     fn assert_shortfall_cases(data: &Path, cases: &[(SpaceShortfall, &[&str], &[&str])]) {
