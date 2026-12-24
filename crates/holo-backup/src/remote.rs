@@ -17,7 +17,7 @@ use crate::repo::{self, GroupedRun, RepoTarget, UploadPlace};
 use crate::restic::Restic;
 use crate::retention::{self, RemotePolicy, RepoRun};
 use crate::run::maintenance::{
-    apply_expiry_and_prune, classify_upload_accurate, sync_local_to_remote,
+    apply_expiry_and_prune, inspect_upload_status, sync_local_to_remote,
 };
 use crate::run::{state, warn_leftover_local};
 use crate::signals::Interrupt;
@@ -300,22 +300,36 @@ fn ls_all(config: &Config, host: &str, json: bool) -> Result<ExitCode> {
     times.sort_by(|a, b| b.cmp(a));
 
     let local_arg = local_target.as_ref().map(RepoTarget::restic_arg);
+    let remote_arg = remote_target.restic_arg();
     let mut rows = Vec::new();
     for time in times {
         match (local_by_time.get(&time), remote_by_time.get(&time)) {
             (Some(local), remote) => {
-                let upload_place = match local_arg.as_deref() {
+                let (upload_place, local_complete) = match local_arg.as_deref() {
                     Some(arg) => {
-                        classify_upload_accurate(&restic, config, arg, local, remote, None)?
+                        let check = inspect_upload_status(
+                            &restic,
+                            config,
+                            arg,
+                            Some(&remote_arg),
+                            local,
+                            remote,
+                            None,
+                        )?;
+                        (check.place, check.local_complete)
                     }
-                    None => repo::classify_upload(local, remote),
+                    None => (repo::classify_upload(local, remote), true),
                 };
                 let place = match upload_place {
                     UploadPlace::LocalOnly => "local",
                     UploadPlace::Synced => "local+remote",
                     UploadPlace::RemoteIncomplete => "local+remote(incomplete)",
                 };
-                rows.push(LsRow::from_group(local, place));
+                let mut row = LsRow::from_group(local, place);
+                if !local_complete && row.state == "complete" {
+                    "incomplete".clone_into(&mut row.state);
+                }
+                rows.push(row);
             }
             (None, Some(remote)) => rows.push(LsRow::from_group(remote, "remote")),
             (None, None) => {}

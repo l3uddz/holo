@@ -278,8 +278,8 @@ impl Containers {
 
 fn collect_mask_secrets(config: &Config) -> Vec<String> {
     let mut secrets: Vec<String> = config
-        .variable_names()
-        .filter_map(|name| config.variable(name).map(|(value, _)| value))
+        .secret_values()
+        .into_iter()
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .collect();
@@ -288,18 +288,12 @@ fn collect_mask_secrets(config: &Config) -> Vec<String> {
     {
         secrets.push(pw);
     }
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets
 }
 
 fn mask_secrets(secrets: &[String], text: &str) -> String {
-    let mut out = text.to_owned();
-    for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret, "********");
-        }
-    }
-    out
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    holo_config::mask_in_text(text, &refs)
 }
 
 impl Container {

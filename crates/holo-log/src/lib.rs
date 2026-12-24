@@ -14,6 +14,8 @@
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io::{self, IsTerminal as _};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
@@ -25,6 +27,83 @@ use tracing_subscriber::registry::LookupSpan;
 mod progress;
 
 pub use progress::{Progress, Total};
+
+const STARS: &str = "********";
+
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+static SECRET_SCOPES: Mutex<Vec<(u64, Vec<String>)>> = Mutex::new(Vec::new());
+
+/// RAII guard that removes its registered secrets from log masking on drop.
+pub struct SecretMaskGuard {
+    id: u64,
+}
+
+impl Drop for SecretMaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut scopes) = SECRET_SCOPES.lock() {
+            scopes.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+/// Registers `secrets` to be redacted across all `holo-log` stderr output,
+/// progress lines, and [`mask_text`] calls until the returned guard drops.
+#[must_use]
+pub fn mask_secrets(secrets: impl IntoIterator<Item = String>) -> SecretMaskGuard {
+    let values: Vec<String> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+    let id = NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed);
+    if !values.is_empty()
+        && let Ok(mut scopes) = SECRET_SCOPES.lock()
+    {
+        scopes.push((id, values));
+    }
+    SecretMaskGuard { id }
+}
+
+/// Replaces every occurrence of any non-empty secret in `text` with `********`.
+/// Overlapping matches are redacted across their full union.
+#[must_use]
+pub fn mask_in_text(text: &str, secrets: &[&str]) -> String {
+    if secrets.is_empty() {
+        return text.to_owned();
+    }
+    let mut masked = String::with_capacity(text.len());
+    let mut hidden_until = 0;
+    for (start, ch) in text.char_indices() {
+        let length = secrets
+            .iter()
+            .copied()
+            .filter(|secret| !secret.is_empty() && text[start..].starts_with(*secret))
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        if start >= hidden_until {
+            if length == 0 {
+                masked.push(ch);
+            } else {
+                masked.push_str(STARS);
+            }
+        }
+        hidden_until = hidden_until.max(start + length);
+    }
+    masked
+}
+
+/// Redacts every currently registered secret in `text`.
+#[must_use]
+pub fn mask_text(text: &str) -> String {
+    let Ok(scopes) = SECRET_SCOPES.lock() else {
+        return text.to_owned();
+    };
+    if scopes.is_empty() {
+        return text.to_owned();
+    }
+    let secrets: Vec<&str> = scopes
+        .iter()
+        .flat_map(|(_, values)| values.iter().map(String::as_str))
+        .collect();
+    mask_in_text(text, &secrets)
+}
 
 #[doc(hidden)]
 pub mod __private {
@@ -94,7 +173,8 @@ pub fn init(level: LevelFilter) {
 #[must_use]
 pub fn error_line(message: &str) -> String {
     let colour = colour(io::stderr().is_terminal(), std::env::var_os("NO_COLOR"));
-    format!("{}{message}\n", Mark::Error.prefix(colour))
+    let masked = mask_text(message);
+    format!("{}{masked}\n", Mark::Error.prefix(colour))
 }
 
 /// Strips a leading log icon and its space from a plain log line, returning
@@ -464,5 +544,20 @@ mod tests {
         let mut empty = Vec::new();
         write_rows(&mut empty, &[]).unwrap();
         assert_eq!(empty, b"");
+    }
+
+    #[test]
+    fn mask_secrets_guard_merges_overlapping_secrets_and_cleans_up_on_drop() {
+        let token = "holo-log-unit-tok";
+        let super_secret = "prefix-holo-log-unit-tok-suffix";
+        let sample = format!("path/{super_secret}/x");
+        {
+            let _guard = mask_secrets([token.to_owned(), super_secret.to_owned()]);
+            assert_eq!(mask_text(&sample), "path/********/x");
+            assert!(error_line(&sample).contains("path/********/x"));
+            assert!(!error_line(&sample).contains("prefix"));
+            assert!(!error_line(&sample).contains("suffix"));
+        }
+        assert_eq!(mask_text(&sample), sample);
     }
 }

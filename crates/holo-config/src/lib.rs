@@ -28,7 +28,7 @@ pub use crate::cli::{
     ConfigArgs, STACK_DISABLED_MARKER, is_stack_enabled, run, write_preferences, write_stacks,
     write_stacks_json,
 };
-pub use crate::env::{FILE_NAME as ENV_FILE_NAME, mask, shown};
+pub use crate::env::{FILE_NAME as ENV_FILE_NAME, mask, mask_in_text, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
 use crate::file::default_path;
 pub use crate::file::{dangling_link_error, read_or_empty};
@@ -401,18 +401,24 @@ impl Config {
         self.variables.iter().map(|(name, _)| name)
     }
 
+    /// Returns every stored `holo env` value and every active environment
+    /// override so callers can redact both together.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<&str> {
+        self.variables
+            .iter()
+            .map(|(_, value)| value)
+            .chain(self.variable_overrides.values())
+            .collect()
+    }
+
     /// Replaces occurrences of stored `holo env` values (and their active
     /// environment overrides) in `text` with eight `*`, keeping surrounding
     /// text visible.
     #[must_use]
     pub fn mask_stored_values(&self, text: &str) -> String {
-        let secrets: Vec<&str> = self
-            .variables
-            .iter()
-            .map(|(_, value)| value)
-            .chain(self.variable_overrides.values())
-            .collect();
-        env::mask_in_text(text, &secrets)
+        let secrets = self.secret_values();
+        mask_in_text(text, &secrets)
     }
 
     /// Stores `value` as `name` after checking both, and saves `env.toml`

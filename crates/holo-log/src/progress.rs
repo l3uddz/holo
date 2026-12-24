@@ -330,7 +330,8 @@ fn draw(text: &str) {
     let stderr = io::stderr();
     let columns = rustix::termios::tcgetwinsize(&stderr)
         .map_or(80, |size| if size.ws_col == 0 { 80 } else { size.ws_col });
-    let line = format!("{}{text}", Mark::Detail.prefix(false));
+    let masked = crate::mask_text(text);
+    let line = format!("{}{masked}", Mark::Detail.prefix(false));
     // Leave the final column empty so the line cannot wrap. A byte limit
     // also leaves room for terminals that show the middle dot as wide.
     let mut end = line.len().min(usize::from(columns).saturating_sub(1));
@@ -366,10 +367,18 @@ impl io::Write for LogWriter {
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         // tracing sends the whole formatted event in one write_all.
-        if let Ok(screen) = SCREEN.lock() {
-            screen.log(&mut io::stderr().lock(), bytes)
+        let masked_buf;
+        let out_bytes = if let Ok(text) = std::str::from_utf8(bytes) {
+            masked_buf = crate::mask_text(text);
+            masked_buf.as_bytes()
         } else {
-            io::stderr().write_all(bytes)
+            masked_buf = crate::mask_text(&String::from_utf8_lossy(bytes));
+            masked_buf.as_bytes()
+        };
+        if let Ok(screen) = SCREEN.lock() {
+            screen.log(&mut io::stderr().lock(), out_bytes)
+        } else {
+            io::stderr().write_all(out_bytes)
         }
     }
 

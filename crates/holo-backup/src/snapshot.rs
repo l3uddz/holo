@@ -36,8 +36,8 @@ impl Snapshot {
             Ok(stderr) => {
                 log_stderr(&stderr, mask);
                 let mut secrets: Vec<String> = config
-                    .variable_names()
-                    .filter_map(|name| config.variable(name).map(|(value, _)| value))
+                    .secret_values()
+                    .into_iter()
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned)
                     .collect();
@@ -81,17 +81,8 @@ impl Drop for Snapshot {
 }
 
 fn mask_list(secrets: &[String], text: &str) -> String {
-    let mut out = text.to_owned();
-    let mut ordered: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for secret in ordered {
-        out = out.replace(secret, "********");
-    }
-    out
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    holo_config::mask_in_text(text, &refs)
 }
 
 pub(crate) struct Host {

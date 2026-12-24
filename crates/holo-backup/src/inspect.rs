@@ -59,15 +59,17 @@ pub(crate) fn show(
     enrich_config_archive(&mut manifest, cfg_snap);
     let extra_secrets =
         config_snapshot::snapshot_env_secrets(&restic, config, &repo_arg, &cfg_snap.id, None)?;
+    let _archived_mask = holo_log::mask_secrets(extra_secrets.clone());
     let mask = |text: &str| mask_with_secrets(config, restic.password(), &extra_secrets, text);
 
     let mut out = io::stdout().lock();
-    if json {
-        write_run_json(&mut out, &group.time, &manifest, mask)?;
+    let res = if json {
+        write_run_json(&mut out, &group.time, &manifest, mask)
     } else {
         write_run(&mut out, &group.time, &manifest, table::now(), mask)
-            .context("failed to write to stdout")?;
-    }
+            .context("failed to write to stdout")
+    };
+    crate::mask_command_error(res)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -177,13 +179,21 @@ pub(crate) fn enrich_config_archive(manifest: &mut Manifest, cfg_snap: &Snapshot
 }
 
 fn mask_with_secrets(config: &Config, password: &str, extra: &[String], text: &str) -> String {
-    let mut masked = restic::sanitize(config, None, password, text);
-    for secret in extra {
-        if !secret.is_empty() {
-            masked = masked.replace(secret.as_str(), "********");
-        }
+    let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
+    let mut secrets = config.secret_values();
+    if !password.is_empty() {
+        secrets.push(password);
     }
-    masked
+    if !env_pass.is_empty() {
+        secrets.push(&env_pass);
+    }
+    secrets.extend(
+        extra
+            .iter()
+            .map(String::as_str)
+            .filter(|secret| !secret.is_empty()),
+    );
+    holo_config::mask_in_text(text, &secrets)
 }
 
 fn check_run_name(run: &str) -> Result<()> {
@@ -199,13 +209,13 @@ struct ShowJson<'a> {
     run: &'a str,
     time: &'a str,
     state: String,
-    host: &'a str,
+    host: String,
     version: &'a str,
     format: u32,
     data_dir: String,
     uid: u32,
     gid: u32,
-    stacks: Vec<&'a str>,
+    stacks: Vec<String>,
     total_bytes: u64,
     total_added_bytes: u64,
     archives: Vec<ArchiveJson<'a>>,
@@ -215,8 +225,8 @@ struct ShowJson<'a> {
 struct ArchiveJson<'a> {
     target: String,
     kind: Kind,
-    name: &'a str,
-    stack: Option<&'a str>,
+    name: String,
+    stack: Option<String>,
     status: Status,
     mode: &'a str,
     snapshot_id: Option<&'a str>,
@@ -256,10 +266,10 @@ fn write_run_json(
         .archives
         .iter()
         .map(|archive| ArchiveJson {
-            target: archive_target(archive),
+            target: mask(&archive_target(archive)),
             kind: archive.kind,
-            name: &archive.name,
-            stack: archive.stack.as_deref(),
+            name: mask(&archive.name),
+            stack: archive.stack.as_deref().map(&mask),
             status: archive.status,
             mode: &archive.mode,
             snapshot_id: archive.snapshot_id.as_deref(),
@@ -288,13 +298,13 @@ fn write_run_json(
         run: name,
         time: &manifest.time,
         state: run_state(manifest),
-        host: &manifest.host,
+        host: mask(&manifest.host),
         version: &manifest.version,
         format: manifest.format,
         data_dir: mask(&manifest.data_dir.display().to_string()),
         uid: manifest.uid,
         gid: manifest.gid,
-        stacks: manifest.stacks.iter().map(|s| s.name.as_str()).collect(),
+        stacks: manifest.stacks.iter().map(|s| mask(&s.name)).collect(),
         total_bytes,
         total_added_bytes,
         archives,
@@ -325,14 +335,14 @@ fn write_run(
         row("run", name.to_owned()),
         row("time", table::name_and_age(&manifest.time, now)),
         row("state", run_state(manifest)),
-        row("host", manifest.host.clone()),
+        row("host", mask(&manifest.host)),
         row(
             "holo",
             format!("{} (format {})", manifest.version, manifest.format),
         ),
         row("data_dir", mask(&manifest.data_dir.display().to_string())),
         row("owner", format!("{}:{}", manifest.uid, manifest.gid)),
-        row("stacks", stacks_list(manifest)),
+        row("stacks", stacks_list(manifest, &mask)),
         row(
             "total",
             format!(
@@ -347,7 +357,11 @@ fn write_run(
         return Ok(());
     }
     writeln!(out)?;
-    let archives: Vec<Vec<String>> = manifest.archives.iter().map(archive_row).collect();
+    let archives: Vec<Vec<String>> = manifest
+        .archives
+        .iter()
+        .map(|archive| archive_row(archive, &mask))
+        .collect();
     holo_log::write_rows(out, &archives)?;
     write_details(out, &manifest.archives, &mask)
 }
@@ -369,14 +383,14 @@ fn run_state(manifest: &Manifest) -> String {
     }
 }
 
-fn stacks_list(manifest: &Manifest) -> String {
+fn stacks_list(manifest: &Manifest, mask: &impl Fn(&str) -> String) -> String {
     if manifest.stacks.is_empty() {
         return "-".to_owned();
     }
     manifest
         .stacks
         .iter()
-        .map(|stack| stack.name.as_str())
+        .map(|stack| mask(&stack.name))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -398,7 +412,7 @@ fn short_id(id: Option<&str>) -> String {
     }
 }
 
-fn archive_row(archive: &Archive) -> Vec<String> {
+fn archive_row(archive: &Archive, mask: &impl Fn(&str) -> String) -> Vec<String> {
     let status = match archive.status {
         Status::Complete => "complete",
         Status::Failed => "failed",
@@ -409,7 +423,7 @@ fn archive_row(archive: &Archive) -> Vec<String> {
         format!("{} files", archive.files)
     };
     vec![
-        archive_target(archive),
+        mask(&archive_target(archive)),
         status.to_owned(),
         archive.mode.clone(),
         short_id(archive.snapshot_id.as_deref()),
@@ -433,7 +447,7 @@ fn write_details(
             writeln!(out)?;
             separated = true;
         }
-        let target = archive_target(archive);
+        let target = mask(&archive_target(archive));
         if let Some(err) = &archive.error {
             writeln!(out, "{target} error: {}", mask(err))?;
         }

@@ -135,6 +135,12 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     };
     let restic = prepare_restic(args, config, interrupt.as_ref())?;
     let (target, group, manifest) = load_restore_run(args, config, &restic, interrupt.as_ref())?;
+    let mut extra_secrets =
+        load_archived_secrets(&restic, config, &target, &group, interrupt.as_ref())?;
+    if !restic.password().is_empty() {
+        extra_secrets.push(restic.password().to_owned());
+    }
+    let _archived_mask = holo_log::mask_secrets(extra_secrets);
     let remap = Remap {
         from: Owner {
             uid: manifest.uid,
@@ -142,19 +148,49 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         },
         to: Owner::current(config),
     };
-    let Some(interrupt) = interrupt else {
-        let plan = Plan::build(
+    let res = if let Some(interrupt) = interrupt {
+        let result = restore(
+            args, config, &restic, &target, &group, &manifest, remap, &interrupt,
+        );
+        interrupt.finish("restore", result).map(|(status, hint)| {
+            print_hint(config, hint);
+            status
+        })
+    } else {
+        Plan::build(
             args, config, &restic, &target, &group, &manifest, remap, None,
-        )?;
-        plan.preview(config, args.discard_old)?;
-        return Ok(plan.status());
+        )
+        .and_then(|plan| {
+            plan.preview(config, args.discard_old)?;
+            Ok(plan.status())
+        })
     };
-    let result = restore(
-        args, config, &restic, &target, &group, &manifest, remap, &interrupt,
+    // Mask errors BEFORE `_archived_mask` drops so rotated archived secrets are
+    // also redacted in any returned error (including `Interrupted::failure`).
+    crate::mask_command_error(res)
+}
+
+fn load_archived_secrets(
+    restic: &Restic,
+    config: &Config,
+    target: &RepoTarget,
+    group: &GroupedRun,
+    interrupt: Option<&Interrupt>,
+) -> Result<Vec<String>> {
+    let Some(cfg_snap) = group.config.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let read = config_snapshot::snapshot_env_secrets(
+        restic,
+        config,
+        &target.restic_arg(),
+        &cfg_snap.id,
+        interrupt,
     );
-    let (status, hint) = interrupt.finish("restore", result)?;
-    print_hint(config, hint);
-    Ok(status)
+    match interrupt {
+        Some(int) => int.finish("restore", read),
+        None => read,
+    }
 }
 
 fn prepare_restic(

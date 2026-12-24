@@ -200,6 +200,7 @@ enum HelperCommand {
 ///
 /// Returns an error when the requested operation cannot finish.
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
+    let _mask_guard = register_log_secrets(config);
     let res = match &args.command {
         BackupCommand::Create(args) => run::create(config, version, args),
         BackupCommand::Ls {
@@ -235,7 +236,7 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
         } => inspect::show(config, run, *remote, host.as_deref(), *json),
         BackupCommand::Rm { run, remote } => inspect::rm(config, run, *remote),
     };
-    mask_command_error(config, res)
+    mask_command_error(res)
 }
 
 /// Restores host settings, stacks or app data from a backup run.
@@ -244,17 +245,36 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
 ///
 /// Returns an error when the run, its snapshots, or a restore operation fails.
 pub fn run_restore(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
-    mask_command_error(config, restore::run(args, config))
+    let _mask_guard = register_log_secrets(config);
+    mask_command_error(restore::run(args, config))
 }
 
-fn mask_command_error(config: &Config, res: Result<ExitCode>) -> Result<ExitCode> {
+fn register_log_secrets(config: &Config) -> holo_log::SecretMaskGuard {
+    let mut secrets: Vec<String> = config
+        .secret_values()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Ok(pw) = std::env::var("RESTIC_PASSWORD")
+        && !pw.is_empty()
+    {
+        secrets.push(pw);
+    }
+    holo_log::mask_secrets(secrets)
+}
+
+pub(crate) fn mask_command_error<T>(res: Result<T>) -> Result<T> {
     res.map_err(|err| {
-        if err.is::<Skipped>() || err.is::<Interrupted>() {
+        if err.is::<Skipped>() {
             return err;
         }
-        let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
-        let masked = restic::sanitize(config, None, &env_pass, &format!("{err:#}"));
-        anyhow::anyhow!("{masked}")
+        match err.downcast::<Interrupted>() {
+            Ok(mut interrupted) => {
+                interrupted.mask_failure(holo_log::mask_text);
+                interrupted.into()
+            }
+            Err(other) => anyhow::anyhow!("{}", holo_log::mask_text(&format!("{other:#}"))),
+        }
     })
 }
 

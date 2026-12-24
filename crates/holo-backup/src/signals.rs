@@ -53,6 +53,12 @@ impl Interrupted {
     pub const fn after_backup(&self) -> bool {
         matches!(self.operation, Operation::BackupUpload)
     }
+
+    pub(crate) fn mask_failure(&mut self, mask: impl FnOnce(&str) -> String) {
+        if let Some(err) = self.failure.take() {
+            self.failure = Some(anyhow::anyhow!("{}", mask(&format!("{err:#}"))));
+        }
+    }
 }
 
 impl fmt::Display for Interrupted {
@@ -1147,6 +1153,29 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "expected prompt exit after follow-up SIGINT cleared helper, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn mask_command_error_preserves_interrupted_type_and_redacts_failure() {
+        let secret = "interrupted-secret-value";
+        let _guard = holo_log::mask_secrets([secret.to_owned()]);
+        let err: anyhow::Error = Interrupted {
+            operation: Operation::Command("backup"),
+            failure: Some(anyhow::anyhow!(
+                "containers could not be started; recover from /cfg-{secret}/backup-stopped"
+            )),
+        }
+        .into();
+        let masked_err = crate::mask_command_error::<()>(Err(err)).unwrap_err();
+        let interrupted = masked_err
+            .downcast_ref::<Interrupted>()
+            .expect("Interrupted type must be preserved");
+        let failure = format!("{:#}", interrupted.failure().unwrap());
+        assert!(!failure.contains(secret), "{failure}");
+        assert!(
+            failure.contains("/cfg-********/backup-stopped"),
+            "{failure}"
         );
     }
 }

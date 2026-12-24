@@ -441,25 +441,27 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
 
 /// Masks `RESTIC_PASSWORD` (both explicit and process-environment) and every
 /// stored `holo env` secret in `text`.
+/// Masks all stored/overridden `holo env` secrets (from `config` and optional
+/// `extra_mask`), `password`, and any `RESTIC_PASSWORD` in one union-interval
+/// pass so overlapping secrets never leave exposed fragments.
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
     password: &str,
     text: &str,
 ) -> String {
-    let mut masked = config.mask_stored_values(text);
+    let env_pass = env::var("RESTIC_PASSWORD").unwrap_or_default();
+    let mut secrets = config.secret_values();
     if let Some(extra) = extra_mask {
-        masked = extra.mask_stored_values(&masked);
+        secrets.extend(extra.secret_values());
     }
     if !password.is_empty() {
-        masked = masked.replace(password, "********");
+        secrets.push(password);
     }
-    if let Ok(env_pass) = env::var("RESTIC_PASSWORD")
-        && !env_pass.is_empty()
-    {
-        masked = masked.replace(&env_pass, "********");
+    if !env_pass.is_empty() {
+        secrets.push(&env_pass);
     }
-    masked
+    holo_config::mask_in_text(text, &secrets)
 }
 
 /// Removes conflicting `RESTIC_*` variables and applies sanitized `rclone`
@@ -749,6 +751,7 @@ impl Restic {
     ) -> Result<Vec<RawLsNode>> {
         let prefix = format!("{root}/");
         let fffd_dirs = collect_fffd_ancestor_dirs(root, &prefix, lossy_nodes);
+        let children_by_parent = index_lossy_children(&prefix, lossy_nodes);
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
         let root_blob = self.cat_json(
@@ -766,7 +769,7 @@ impl Restic {
             repo,
             pass: &pass,
             fffd_dirs: &fffd_dirs,
-            lossy_nodes,
+            children_by_parent: &children_by_parent,
             prefix: &prefix,
             interrupt,
         };
@@ -1393,9 +1396,46 @@ struct CatTreeCtx<'a> {
     repo: &'a str,
     pass: &'a Path,
     fffd_dirs: &'a std::collections::BTreeSet<String>,
-    lossy_nodes: &'a [LsNode],
+    children_by_parent: &'a std::collections::BTreeMap<&'a str, Vec<&'a LsNode>>,
     prefix: &'a str,
     interrupt: Option<&'a Interrupt>,
+}
+
+fn index_lossy_children<'a>(
+    prefix: &str,
+    nodes: &'a [LsNode],
+) -> std::collections::BTreeMap<&'a str, Vec<&'a LsNode>> {
+    let mut map: std::collections::BTreeMap<&'a str, Vec<&'a LsNode>> =
+        std::collections::BTreeMap::new();
+    for node in nodes {
+        if !node.path.starts_with(prefix) {
+            continue;
+        }
+        if let Some((parent, _)) = node.path.rsplit_once('/') {
+            map.entry(parent).or_default().push(node);
+        }
+    }
+    map
+}
+
+fn append_clean_subtree(ctx: &CatTreeCtx<'_>, dir_lossy: &str, out: &mut Vec<RawLsNode>) {
+    let mut stack = vec![dir_lossy];
+    while let Some(dir) = stack.pop() {
+        let Some(children) = ctx.children_by_parent.get(dir) else {
+            continue;
+        };
+        for node in children {
+            if let Some(rel) = node.path.strip_prefix(ctx.prefix) {
+                out.push(RawLsNode {
+                    raw_rel: rel.as_bytes().to_vec(),
+                    kind: node.kind.clone(),
+                });
+                if node.kind == "dir" {
+                    stack.push(&node.path);
+                }
+            }
+        }
+    }
 }
 
 fn collect_fffd_ancestor_dirs(
@@ -1473,17 +1513,7 @@ fn walk_raw_tree(
         } else {
             // Subtree has zero U+FFFD anywhere underneath, so `restic ls --json`
             // already holds exact lossless UTF-8 paths for all descendants.
-            let sub_prefix = format!("{child_lossy}/");
-            for node in ctx.lossy_nodes {
-                if node.path.starts_with(&sub_prefix)
-                    && let Some(rel) = node.path.strip_prefix(ctx.prefix)
-                {
-                    out.push(RawLsNode {
-                        raw_rel: rel.as_bytes().to_vec(),
-                        kind: node.kind.clone(),
-                    });
-                }
-            }
+            append_clean_subtree(ctx, &child_lossy, out);
         }
     }
     Ok(())

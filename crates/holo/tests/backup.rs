@@ -3195,3 +3195,309 @@ fn assert_complete_run_with_extra_orphan_uses_manifest_fallback() {
     });
     assert!(!has_orphan_beta, "orphan beta snapshot was uploaded");
 }
+
+#[test]
+fn container_logs_rotated_show_and_restore_mask_all_secrets() {
+    assert_secret_named_container_and_override_masked_in_backup();
+    assert_rotated_secrets_masked_in_show_and_restore();
+}
+
+fn assert_secret_named_container_and_override_masked_in_backup() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let stored = "stored-container-secret";
+    let override_val = "override-container-secret";
+    fx.write(
+        "config/env.toml",
+        &format!("TOKEN = \"{stored}\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    );
+    let inspect_json = serde_json::json!([
+        [
+            "aa1122334455",
+            format!("/ctr-{stored}"),
+            [{"Type": "bind", "Source": fx.path("apps/alpha"), "RW": true}],
+            "bridge",
+            null,
+            false,
+            false
+        ],
+        [
+            "bb1122334455",
+            format!("/broad-{stored}"),
+            [{"Type": "bind", "Source": fx.path("apps"), "RW": true}],
+            "bridge",
+            null,
+            false,
+            false
+        ]
+    ]);
+    let mut inspect_lines = String::new();
+    for row in inspect_json.as_array().unwrap() {
+        let line: Vec<String> = row
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect();
+        inspect_lines.push_str(&line.join(" "));
+        inspect_lines.push('\n');
+    }
+    fx.write("running", "aa1122334455\nbb1122334455\n");
+    fx.write("inspected", &inspect_lines);
+
+    for args in [
+        vec!["backup", "create", "--dry-run"],
+        vec!["backup", "create"],
+    ] {
+        let out = fx
+            .holo()
+            .args(&args)
+            .env("HOLO_TEST_NOW", FIRST_RUN)
+            .env("TOKEN", override_val)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(stored), "{args:?}: {stderr}");
+        assert!(!stderr.contains(override_val), "{args:?}: {stderr}");
+        assert!(stderr.contains("********"), "{args:?}: {stderr}");
+    }
+}
+
+fn assert_rotated_secrets_masked_in_show_and_restore() {
+    let fx = Fixture::new();
+    let old_tok = "old-rotated-tok-777";
+    let secret_data = fx.path(&format!("data-{old_tok}"));
+    let secret_app = format!("linked-{old_tok}");
+    fs::create_dir_all(secret_data.join("alpha")).unwrap();
+    fs::write(secret_data.join("alpha/file.txt"), "hello").unwrap();
+    fx.write(
+        "stack/alpha/compose.yml",
+        "services:\n  alpha:\n    image: alpine:3\n",
+    );
+    fx.write(
+        &format!("stack/{secret_app}/compose.yml"),
+        &format!("services:\n  {secret_app}:\n    image: alpine:3\n"),
+    );
+    std::os::unix::fs::symlink(secret_data.join("alpha"), secret_data.join(&secret_app)).unwrap();
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{}\"\n\
+             backup_dir = \"{}\"\n\
+             [stacks]\n\
+             media = \"{}\"\n",
+            secret_data.display(),
+            fx.path("backups").display(),
+            fx.path("stack").display(),
+        ),
+    );
+    fx.write(
+        "config/env.toml",
+        &format!("TOKEN = \"{old_tok}\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    );
+    let seed = fx
+        .holo()
+        .args(["backup", "create"])
+        .env("HOLO_TEST_NOW", FIRST_RUN)
+        .output()
+        .unwrap();
+    assert_eq!(seed.status.code(), Some(1));
+
+    // Rotate TOKEN; archived secret must stay masked across show, restore dry-run, and restore apply.
+    fx.write(
+        "config/env.toml",
+        &format!("TOKEN = \"new-rotated-tok\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    );
+    assert_rotated_secret_not_in_cmd(&fx, &["backup", "show", FIRST_RUN, "--json"], old_tok, 0);
+    assert_rotated_secret_not_in_cmd(&fx, &["backup", "show", FIRST_RUN], old_tok, 0);
+    assert_rotated_secret_not_in_cmd(
+        &fx,
+        &["restore", FIRST_RUN, "--dry-run", "--overwrite-config"],
+        old_tok,
+        1,
+    );
+    assert_rotated_secret_not_in_cmd(
+        &fx,
+        &["restore", FIRST_RUN, "--apps", "--dry-run"],
+        old_tok,
+        1,
+    );
+    assert_rotated_secret_not_in_cmd(
+        &fx,
+        &["restore", FIRST_RUN, "--config", "--overwrite-config"],
+        old_tok,
+        0,
+    );
+}
+
+fn assert_rotated_secret_not_in_cmd(
+    fx: &Fixture,
+    args: &[&str],
+    old_tok: &str,
+    expected_code: i32,
+) {
+    let out = fx.holo().args(args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(expected_code),
+        "{args:?}: stdout={stdout} stderr={stderr}"
+    );
+    assert!(!stdout.contains(old_tok), "{args:?} stdout: {stdout}");
+    assert!(!stderr.contains(old_tok), "{args:?} stderr: {stderr}");
+    assert!(
+        stdout.contains("********") || stderr.contains("********"),
+        "{args:?} expected redacted marker: stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn manifest_verified_sync_catches_equal_count_orphans_and_missing_local_config() {
+    assert_equal_count_orphan_verified_against_manifest();
+    assert_missing_local_config_keeps_complete_remote_confirmed();
+}
+
+fn assert_equal_count_orphan_verified_against_manifest() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+
+    // Forget local `beta` and inject orphan `gamma` so local app count still equals 2.
+    forget_app_snapshot(&fx, &fx.local_repo(), "app:beta");
+    inject_orphan_gamma(&fx, &fx.local_repo(), FIRST_RUN);
+
+    // Remote is still intact (`alpha` + `beta`): `ls --all` shows local+remote & incomplete; upload exits 0.
+    let ls1 = ls_all_json(&fx);
+    assert_eq!(ls1["runs"][0]["place"], "local+remote");
+    assert_eq!(ls1["runs"][0]["state"], "incomplete");
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
+
+    // Inverse: also replace remote `beta` with orphan `gamma`. Neither `ls --all` nor `upload` may confirm it.
+    forget_app_snapshot(&fx, &fx.remote_repo("host"), "app:beta");
+    inject_orphan_gamma(&fx, &fx.remote_repo("host"), FIRST_RUN);
+    let ls2 = ls_all_json(&fx);
+    assert_eq!(ls2["runs"][0]["place"], "local+remote(incomplete)");
+    assert_eq!(ls2["runs"][0]["state"], "incomplete");
+    fx.remote().args(["backup", "upload"]).assert().code(1);
+}
+
+fn assert_missing_local_config_keeps_complete_remote_confirmed() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{}\"\n\
+             backup_dir = \"{}\"\n\
+             backup_keep_local = 7\n\
+             backup_keep_remote = 1\n\
+             [stacks]\n\
+             media = \"{}\"\n",
+            fx.path("apps").display(),
+            fx.path("backups").display(),
+            fx.path("stack").display(),
+        ),
+    );
+    fx.remote_create_at(FIRST_RUN).assert().success();
+    fx.remote_create_at(SECOND_RUN).assert().success();
+
+    // Forget ONLY local `kind:config` for SECOND_RUN (e.g. interrupted two-phase rm).
+    let local_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.local_repo(), &["snapshots", "--json"])).unwrap();
+    let cfg_id = local_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == &format!("run:{SECOND_RUN}"))
+                && tags.iter().any(|t| t == "kind:config")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.restic_raw(&fx.local_repo(), &["forget", &cfg_id]);
+
+    let ls = ls_all_json(&fx);
+    assert_eq!(ls["runs"][0]["name"], SECOND_RUN);
+    assert_eq!(ls["runs"][0]["place"], "local+remote");
+    assert_eq!(ls["runs"][0]["state"], "incomplete");
+    for _ in 0..2 {
+        let up = fx.remote().args(["backup", "upload"]).output().unwrap();
+        assert!(
+            up.status.success(),
+            "{}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        let err = String::from_utf8_lossy(&up.stderr);
+        assert!(err.contains("· every run is on the remote"), "{err}");
+        assert!(!err.contains(&format!("uploading {FIRST_RUN}")), "{err}");
+    }
+}
+
+fn forget_app_snapshot(fx: &Fixture, repo: &Path, app_tag: &str) {
+    let snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(repo, &["snapshots", "--json"])).unwrap();
+    let id = snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tags"].as_array().unwrap().iter().any(|t| t == app_tag))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.restic_raw(repo, &["forget", &id]);
+}
+
+fn inject_orphan_gamma(fx: &Fixture, repo: &Path, run_time: &str) {
+    fx.restic_raw(
+        repo,
+        &[
+            "backup",
+            &fx.path("apps/alpha").display().to_string(),
+            "--host",
+            "host",
+            "--tag",
+            "holo",
+            "--tag",
+            &format!("run:{run_time}"),
+            "--tag",
+            "kind:app",
+            "--tag",
+            "app:gamma",
+            "--tag",
+            "stack:media",
+            "--tag",
+            "mode:stopped",
+        ],
+    );
+}
+
+fn ls_all_json(fx: &Fixture) -> serde_json::Value {
+    let out = fx
+        .remote()
+        .args(["backup", "ls", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}

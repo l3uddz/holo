@@ -106,7 +106,8 @@ pub fn shown(name: &str, value: &str) -> String {
 
 /// Replaces every occurrence of any non-empty secret in `text` with `STARS`.
 /// Overlapping matches stay redacted across their full union.
-pub(crate) fn mask_in_text(text: &str, secrets: &[&str]) -> String {
+#[must_use]
+pub fn mask_in_text(text: &str, secrets: &[&str]) -> String {
     if secrets.is_empty() {
         return text.to_owned();
     }
