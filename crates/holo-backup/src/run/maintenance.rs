@@ -158,8 +158,8 @@ fn maintain_local_and_remote(
         // Remote listing failed: forget NO local runs.
         return Ok(true);
     };
-    if sync.verified_local.had_verification_error {
-        warn!("skipping local expiry because one or more local runs could not be verified");
+    if sync.verified_local.had_verification_error || sync.remote_verification_error {
+        warn!("skipping local expiry because one or more runs could not be verified");
         return Ok(true);
     }
     let keep_local = repo::keep_local_count(params.config)?;
@@ -215,6 +215,10 @@ pub(crate) struct SyncOutcome {
     /// Local runs with a promoted `kind:config` that failed manifest
     /// verification and have no confirmed remote copy.
     pub damaged_local: Vec<String>,
+    /// True when any remote manifest verification failed during sync or expiry
+    /// (suppresses destructive local expiry too so the last readable local copy
+    /// is never deleted when its remote copy could not be verified).
+    pub remote_verification_error: bool,
     /// Local snapshot groups and manifest verification reused for local expiry
     /// (avoiding a second dump pass or pass-to-pass health drift).
     pub local_groups: Vec<GroupedRun>,
@@ -229,6 +233,7 @@ impl SyncOutcome {
             protected_local: None,
             unconfirmed_remote: Vec::new(),
             damaged_local: Vec::new(),
+            remote_verification_error: false,
             local_groups,
             verified_local: VerifiedRuns::default(),
         }
@@ -308,7 +313,7 @@ pub(crate) fn sync_local_to_remote(
         state::mark_prune_pending(config, true)?
     };
 
-    let (copy_failed, uploaded_any, protected_local) = copy_pending_runs(
+    let (copy_failed, uploaded_any, mut protected_local) = copy_pending_runs(
         restic,
         config,
         host,
@@ -319,7 +324,7 @@ pub(crate) fn sync_local_to_remote(
         &sync_plan,
         interrupt,
     )?;
-    let (expiry_failed, unconfirmed_remote) = finalize_remote_expiry(
+    let remote_expiry = finalize_remote_expiry(
         restic,
         config,
         host,
@@ -334,19 +339,28 @@ pub(crate) fn sync_local_to_remote(
         interrupt,
         summary,
     )?;
+    protected_local.extend(remote_expiry.protect_local);
 
     Ok(SyncOutcome {
         failed: copy_failed
-            || expiry_failed
+            || remote_expiry.failed
             || verified_local.had_verification_error
-            || confirmed_remote.had_verification_error,
+            || remote_expiry.verification_error,
         uploaded_any,
         protected_local: Some(protected_local),
-        unconfirmed_remote,
+        unconfirmed_remote: remote_expiry.unconfirmed,
         damaged_local,
+        remote_verification_error: remote_expiry.verification_error,
         local_groups,
         verified_local,
     })
+}
+
+struct RemoteExpiryOutcome {
+    failed: bool,
+    verification_error: bool,
+    unconfirmed: Vec<String>,
+    protect_local: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,7 +378,7 @@ fn finalize_remote_expiry(
     prior_remote_verify_error: bool,
     interrupt: &Interrupt,
     mut summary: Option<&mut Summary>,
-) -> Result<(bool, Vec<String>)> {
+) -> Result<RemoteExpiryOutcome> {
     let verified_remote = verify_repo_runs(
         restic,
         config,
@@ -379,9 +393,21 @@ fn finalize_remote_expiry(
         host,
         planned_uploads,
     );
-    if verified_remote.had_verification_error || prior_remote_verify_error {
+    let protect_local: Vec<String> = verified_remote
+        .runs
+        .iter()
+        .filter(|run| run.host == host && !run.health.is_finished())
+        .map(|run| run.time.clone())
+        .collect();
+    let verification_error = verified_remote.had_verification_error || prior_remote_verify_error;
+    if verification_error {
         warn!("skipping remote expiry because one or more remote runs could not be verified");
-        return Ok((true, Vec::new()));
+        return Ok(RemoteExpiryOutcome {
+            failed: true,
+            verification_error: true,
+            unconfirmed: Vec::new(),
+            protect_local,
+        });
     }
 
     let expired = retention::plan_remote_expiry(&verified_remote.runs, host, policy, tz)?;
@@ -402,7 +428,7 @@ fn finalize_remote_expiry(
     if !expiry_failed && !copy_failed {
         state::clear_prune_pending(config, true)?;
     }
-    let unconfirmed_remote = verified_remote
+    let unconfirmed = verified_remote
         .runs
         .iter()
         .filter(|run| {
@@ -412,7 +438,12 @@ fn finalize_remote_expiry(
         })
         .map(|run| run.time.clone())
         .collect();
-    Ok((expiry_failed, unconfirmed_remote))
+    Ok(RemoteExpiryOutcome {
+        failed: expiry_failed,
+        verification_error: false,
+        unconfirmed,
+        protect_local,
+    })
 }
 
 fn prepare_remote_groups(
@@ -480,21 +511,6 @@ fn copy_pending_runs(
         let remote_run = remote_groups
             .iter()
             .find(|g| g.host == host && g.time == *run_time);
-        if inspect_upload_status(
-            restic,
-            config,
-            local_arg,
-            Some(remote_arg),
-            local_run,
-            remote_run,
-            Some(interrupt),
-        )?
-        .place
-            == UploadPlace::Synced
-        {
-            protected_local.remove(run_time);
-            continue;
-        }
         step!("uploading {run_time}");
         match copy_one_run(
             restic, config, local_arg, remote_arg, local_run, remote_run, interrupt,
@@ -592,6 +608,11 @@ fn copy_one_run(
         .and_then(|rem| rem.config.as_ref())
         .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg));
     if !cfg_already {
+        if let Some(stale_ids) = verified_remote.map(GroupedRun::config_snapshot_ids)
+            && !stale_ids.is_empty()
+        {
+            restic.forget(config, remote_arg, &stale_ids, None, interrupt)?;
+        }
         restic.copy(
             config,
             remote_arg,

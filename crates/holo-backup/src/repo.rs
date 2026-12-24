@@ -410,6 +410,8 @@ fn insert_snapshot(group: &mut GroupedRun, snap: Snapshot) {
         } else if group.config.is_none() {
             group.config_tags = parse_config_summary_tags(&snap);
             group.config = Some(snap);
+        } else {
+            group.pending_configs.push(snap);
         }
     } else if snap.has_tag(TAG_KIND_APP)
         && let Some(app_raw) = snap.tag_value("app:")
@@ -456,14 +458,16 @@ fn parse_state_tag(snap: &Snapshot) -> Option<RunState> {
 }
 
 /// Checks whether two promoted `kind:config` snapshots across repositories
-/// represent the exact same promoted config snapshot (`canonical_id` + tags).
+/// represent the exact same promoted config snapshot (`canonical_id` + summary tags).
 pub(crate) fn config_matches(local: &Snapshot, remote: &Snapshot) -> bool {
+    let local_tags = parse_config_summary_tags(local);
     local.canonical_id() == remote.canonical_id()
         && local.hostname == remote.hostname
         && local.tag_value("run:") == remote.tag_value("run:")
         && remote.has_tag(TAG_KIND_CONFIG)
         && !remote.has_tag(TAG_STATE_PENDING)
-        && parse_state_tag(local) == parse_state_tag(remote)
+        && local_tags.is_some()
+        && local_tags == parse_config_summary_tags(remote)
 }
 
 /// Checks whether a local `AppSnapshot` is present in `remote_run` using

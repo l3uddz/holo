@@ -326,24 +326,26 @@ impl Create<'_> {
             interrupt.finish("backup", Manifest::new(self.config, self.version, time))?;
         let resolved =
             interrupt.finish("backup", plan.resolve(self.config, password, &mut manifest))?;
-        let prior = interrupt.finish(
-            "backup",
-            prior_host_state(
-                restic,
-                self.config,
-                target,
-                local_groups,
-                &manifest.host,
-                Some(interrupt),
-            )
-            .map_err(mask_err),
-        )?;
-        interrupt.finish(
-            "backup",
-            prior
-                .check_app_data(&resolved, &manifest.data_dir)
+        if resolved.apps.is_empty() && !resolved.missing.is_empty() {
+            let prior = interrupt.finish(
+                "backup",
+                prior_host_state(
+                    restic,
+                    self.config,
+                    target,
+                    local_groups,
+                    &manifest.host,
+                    Some(interrupt),
+                )
                 .map_err(mask_err),
-        )?;
+            )?;
+            interrupt.finish(
+                "backup",
+                prior
+                    .check_app_data(&resolved, &manifest.data_dir)
+                    .map_err(mask_err),
+            )?;
+        }
         if let Some(base) = base.as_deref()
             && !base.exists()
         {
@@ -567,7 +569,8 @@ fn verified_newest_complete_run<'a>(
         .filter(|g| g.host == host && g.state() == repo::RunState::Complete)
     {
         if let Some(manifest) =
-            crate::inspect::verify_group_manifest(restic, config, &repo_arg, group, interrupt)?
+            crate::inspect::verify_group_manifest(restic, config, &repo_arg, group, interrupt)
+                .with_context(|| format!("verify prior run {} manifest", group.time))?
         {
             return Ok(Some((group, manifest)));
         }
@@ -627,13 +630,16 @@ fn preview(
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let resolved = plan.resolve(config, password, &mut manifest)?;
-    let prior = prior_host_state(restic, config, target, local_groups, &manifest.host, None)?;
-    if let Err(err) = prior.check_app_data(&resolved, &manifest.data_dir) {
-        warn!(
-            "the run would fail: {}",
-            crate::restic::sanitize(config, None, password, &format!("{err:#}"))
-        );
-        return Ok(preview_status(&manifest));
+    if resolved.apps.is_empty() && !resolved.missing.is_empty() {
+        let check = prior_host_state(restic, config, target, local_groups, &manifest.host, None)
+            .and_then(|prior| prior.check_app_data(&resolved, &manifest.data_dir));
+        if let Err(err) = check {
+            warn!(
+                "the run would fail: {}",
+                crate::restic::sanitize(config, None, password, &format!("{err:#}"))
+            );
+            return Ok(preview_status(&manifest));
+        }
     }
     if target.is_remote() {
         note!(

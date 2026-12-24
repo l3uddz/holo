@@ -3925,6 +3925,62 @@ fn transient_local_manifest_dump_error_keeps_awaiting_upload_run() {
         .args(["backup", "show", FIRST_RUN, "--json"])
         .assert()
         .success();
+
+    // Failing ONLY the 2nd local dump (during copy) against an empty remote must
+    // also exit 1 and keep FIRST_RUN locally instead of discarding the error.
+    let fx3 = Fixture::new();
+    fx3.app("alpha");
+    fx3.create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx3.create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    let cfg3 = find_run_config_snapshot_id(&fx3, &fx3.local_repo(), FIRST_RUN);
+    let hits3 = fx3.path("fail-second-dump-hits");
+    let wrapper3 = fx3.path("bin/restic");
+    common::write_executable(
+        &wrapper3,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {cfg3} /manifest.toml \"*)\n\
+                 echo x >> \"{}\"\n\
+                 if [ \"$(wc -l < \"{}\")\" -eq 2 ]; then\n\
+                   echo 'simulated second dump failure' >&2\n\
+                   exit 1\n\
+                 fi ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            hits3.display(),
+            hits3.display(),
+            restic_bin().display()
+        ),
+    );
+    let up3 = fx3
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "7")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let up3_err = String::from_utf8_lossy(&up3.stderr);
+    fs::remove_file(&wrapper3).unwrap();
+    assert_eq!(up3.status.code(), Some(1), "{up3_err}");
+    assert!(
+        up3_err.contains("simulated second dump failure"),
+        "{up3_err}"
+    );
+    assert!(
+        !up3_err.contains(&format!("removed run {FIRST_RUN}")),
+        "{up3_err}"
+    );
+    fx3.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
 }
 
 #[test]
@@ -4127,8 +4183,161 @@ fn mirrored_create_expiry_dump_error_keeps_older_run_on_remote() {
         !stderr.contains(&format!("removed run {FIRST_RUN} from the remote")),
         "{stderr}"
     );
+    assert!(
+        !stderr.contains(&format!("removed run {FIRST_RUN}\n")),
+        "{stderr}"
+    );
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
     fx.remote()
         .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn mismatched_remote_complete_apps_tag_keeps_local_copy_and_repairs_remote() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+
+    // Change ONLY the older remote config's complete_apps tag while leaving its
+    // app snapshot intact.
+    let first_remote_cfg = find_run_config_snapshot_id(&fx, &fx.remote_repo("host"), FIRST_RUN);
+    fx.restic_raw(
+        &fx.remote_repo("host"),
+        &[
+            "tag",
+            &first_remote_cfg,
+            "--remove",
+            "complete_apps:1",
+            "--add",
+            "complete_apps:0",
+        ],
+    );
+
+    // `ls --all` and `show --remote` must agree that FIRST_RUN is incomplete on remote.
+    let ls = ls_all_json(&fx);
+    let first_row = ls["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == FIRST_RUN)
+        .unwrap();
+    assert_eq!(first_row["place"], "local+remote(incomplete)");
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("incomplete"));
+
+    // If `restic copy` fails during upload, local FIRST_RUN stays protected (not deleted!).
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = copy ]; then echo 'simulated copy error' >&2; exit 1; fi\n\
+             done\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display()
+        ),
+    );
+    let fail_up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "7")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    fs::remove_file(&wrapper).unwrap();
+    let fail_err = String::from_utf8_lossy(&fail_up.stderr);
+    assert_eq!(fail_up.status.code(), Some(1), "{fail_err}");
+    assert!(
+        !fail_err.contains("every run is on the remote"),
+        "{fail_err}"
+    );
+    fx.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
+        .assert()
+        .success();
+
+    // When `backup upload` runs normally, it repairs remote FIRST_RUN deterministically
+    // so remote `show` and `restore` both succeed (never losing both copies).
+    fx.remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "7")
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["restore", FIRST_RUN, "--remote", "--apps", "--dry-run"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn unreadable_prior_manifest_still_allows_new_local_backup() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create_at(FIRST_RUN).assert().success();
+    let first_cfg = find_run_config_snapshot_id(&fx, &fx.local_repo(), FIRST_RUN);
+
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {first_cfg} /manifest.toml \"*)\n\
+                 echo 'simulated corrupt manifest pack' >&2\n\
+                 exit 1 ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display()
+        ),
+    );
+
+    // With app data present, dry-run succeeds and real create still writes SECOND_RUN
+    // (failing only during maintenance verification without expiring FIRST_RUN).
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("cannot preview local retention"));
+    let out = fx
+        .create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("simulated corrupt manifest pack"),
+        "{stderr}"
+    );
+    fx.holo()
+        .args(["backup", "show", SECOND_RUN, "--json"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["backup", "show", FIRST_RUN, "--json"])
         .assert()
         .success();
 }

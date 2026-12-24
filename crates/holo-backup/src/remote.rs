@@ -80,6 +80,7 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
             &protected,
             &sync.local_groups,
             &sync.verified_local,
+            sync.remote_verification_error,
             interrupt,
         )?;
     }
@@ -142,10 +143,11 @@ fn apply_upload_local_expiry(
     protected: &BTreeSet<String>,
     local_groups: &[GroupedRun],
     verified_local: &crate::run::maintenance::VerifiedRuns,
+    remote_verification_error: bool,
     interrupt: &Interrupt,
 ) -> Result<bool> {
-    if verified_local.had_verification_error {
-        warn!("skipping local expiry because one or more local runs could not be verified");
+    if verified_local.had_verification_error || remote_verification_error {
+        warn!("skipping local expiry because one or more runs could not be verified");
         return Ok(true);
     }
     let local_arg = local_target.restic_arg();
