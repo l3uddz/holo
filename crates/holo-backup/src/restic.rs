@@ -441,17 +441,16 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
 
 /// Masks all stored/overridden `holo env` secrets (from `config` and optional
 /// `extra_mask`), `password`, and any `RESTIC_PASSWORD` in one union-interval
-/// pass so overlapping secrets never leave exposed fragments, and scrubs raw
-/// `rclone.conf` parse lines, SAS URL parse diagnostics, and credential-bearing
-/// URLs (userinfo, query strings, fragments).
+/// pass on the raw text FIRST (so stored URL secrets with query/userinfo are
+/// masked completely before URL redaction alters them), then scrubs raw
+/// `rclone.conf` parse lines, Go `url.Parse` / SAS URL diagnostics, and
+/// credential-bearing URLs (userinfo, query strings, fragments).
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
     password: &str,
     text: &str,
 ) -> String {
-    let scrubbed_cfg = redact_rclone_config_error(text);
-    let scrubbed = redact_urls(&scrubbed_cfg);
     let env_pass = env::var("RESTIC_PASSWORD").unwrap_or_default();
     let mut secrets = config.secret_values();
     if let Some(extra) = extra_mask {
@@ -463,7 +462,9 @@ pub(crate) fn sanitize(
     if !env_pass.is_empty() {
         secrets.push(&env_pass);
     }
-    holo_log::mask_text_with(&scrubbed, &secrets)
+    let masked = holo_log::mask_text_with(text, &secrets);
+    let scrubbed_cfg = redact_rclone_config_error(&masked);
+    redact_urls(&scrubbed_cfg).into_owned()
 }
 
 fn redact_rclone_config_error(text: &str) -> std::borrow::Cow<'_, str> {
@@ -472,6 +473,8 @@ fn redact_rclone_config_error(text: &str) -> std::borrow::Cow<'_, str> {
         && !lower.contains("failed to load config file")
         && !lower.contains("failed to parse sas url:")
         && !lower.contains("authorization:")
+        && !lower.contains("parse \"")
+        && !lower.contains("parse \\\"")
     {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -494,6 +497,11 @@ fn redact_rclone_config_line(line: &str) -> std::borrow::Cow<'_, str> {
         if let Some(idx) = lower.find(needle) {
             let end = idx + needle.len();
             return std::borrow::Cow::Owned(format!("{} <redacted>", &line[..end]));
+        }
+    }
+    for parse_needle in ["parse \"", "parse \\\""] {
+        if let Some(idx) = lower.find(parse_needle) {
+            return std::borrow::Cow::Owned(format!("{}parse <url redacted>", &line[..idx]));
         }
     }
     let load_needle = "failed to load config file";
@@ -519,21 +527,80 @@ fn redact_urls(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     while let Some(rel_sep) = text[cursor..].find("://") {
-        let after_scheme = cursor + rel_sep + 3;
+        let sep = cursor + rel_sep;
+        let after_scheme = sep + 3;
+        let scheme_start = find_scheme_start(text, cursor, sep);
         out.push_str(&text[cursor..after_scheme]);
         let rest = &text[after_scheme..];
-        let body_len = rest
-            .bytes()
-            .position(|b| {
-                b.is_ascii_whitespace()
-                    || matches!(b, b'"' | b'\'' | b'\\' | b'<' | b'>' | b')' | b']' | b'}')
-            })
-            .unwrap_or(rest.len());
+        let body_len = find_url_body_len(text, scheme_start, rest);
         redact_url_body(&rest[..body_len], &mut out);
         cursor = after_scheme + body_len;
     }
     out.push_str(&text[cursor..]);
     std::borrow::Cow::Owned(out)
+}
+
+fn find_scheme_start(text: &str, min_start: usize, sep: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = sep;
+    while pos > min_start {
+        let b = bytes[pos - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            pos -= 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn find_url_body_len(text: &str, scheme_start: usize, rest: &str) -> usize {
+    let bytes = text.as_bytes();
+    let rest_bytes = rest.as_bytes();
+    if scheme_start >= 2 && &bytes[scheme_start - 2..scheme_start] == b"\\\"" {
+        return find_escaped_quoted_end(rest_bytes);
+    }
+    if scheme_start >= 1 && bytes[scheme_start - 1] == b'"' {
+        return find_double_quoted_end(rest_bytes);
+    }
+    if scheme_start >= 1 && bytes[scheme_start - 1] == b'\'' {
+        return rest_bytes
+            .iter()
+            .position(|&b| matches!(b, b'\'' | b'\n' | b'\r'))
+            .unwrap_or(rest_bytes.len());
+    }
+    rest_bytes
+        .iter()
+        .position(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'<' | b'>'))
+        .unwrap_or(rest_bytes.len())
+}
+
+fn find_escaped_quoted_end(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\n' | b'\r')
+            || (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"'))
+        {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_double_quoted_end(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\n' | b'\r') {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 fn redact_url_body(body: &str, out: &mut String) {
@@ -1970,5 +2037,34 @@ mod tests {
             scrubbed_wd,
             "Propfind \"https://***@127.0.0.1:1/dav?<redacted>\": dial tcp 127.0.0.1:1: connect: connection refused"
         );
+
+        let ipv6_and_delims =
+            "Propfind \"https://[::1]:1/dav?foo[]=1&token=SECa)SECb'c\": dial tcp [::1]:1";
+        assert_eq!(
+            sanitize(&config, None, "", ipv6_and_delims),
+            "Propfind \"https://[::1]:1/dav?<redacted>\": dial tcp [::1]:1"
+        );
+
+        let parse_err = "Failed to create file system: parse \"https://user:SECa/SECb@127.0.0.1:1/dav/\": invalid port \":SECa\"";
+        assert_eq!(
+            sanitize(&config, None, "", parse_err),
+            "Failed to create file system: parse <url redacted>"
+        );
+    }
+
+    #[test]
+    fn sanitize_masks_stored_url_secrets_before_url_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let webhook = "https://discord.example.com:bad/api/webhooks/42/PATHTOKEN?wait=true";
+        fs::write(
+            dir.path().join("env.toml"),
+            format!("WEBHOOK = \"{webhook}\"\n"),
+        )
+        .unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let line = format!("Propfind \"{webhook}\": dial tcp");
+        let scrubbed = sanitize(&config, None, "", &line);
+        assert!(!scrubbed.contains("PATHTOKEN"), "{scrubbed}");
+        assert_eq!(scrubbed, "Propfind \"********\": dial tcp");
     }
 }

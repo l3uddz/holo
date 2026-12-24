@@ -296,7 +296,7 @@ pub(crate) fn sync_local_to_remote(
         state::mark_prune_pending(config, true)?
     };
 
-    let (remote_repair, initial_verify_error) = resolve_remote_repair(
+    let (remote_repair, initial_verify_error, remote_manifests) = resolve_remote_repair(
         restic,
         config,
         &remote_arg,
@@ -334,6 +334,7 @@ pub(crate) fn sync_local_to_remote(
         host,
         &remote_arg,
         &remote_groups,
+        &remote_manifests,
         policy,
         &tz,
         was_remote_pending,
@@ -493,6 +494,7 @@ fn finalize_remote_expiry(
     host: &str,
     remote_arg: &str,
     remote_groups: &[GroupedRun],
+    cached_remote_manifests: &BTreeMap<String, Manifest>,
     policy: RemotePolicy,
     tz: &jiff::tz::TimeZone,
     was_remote_pending: bool,
@@ -501,12 +503,13 @@ fn finalize_remote_expiry(
     interrupt: &Interrupt,
     summary: Option<&mut Summary>,
 ) -> Result<RemoteExpiryOutcome> {
-    let verified_remote = verify_repo_runs(
+    let verified_remote = verify_repo_runs_cached(
         restic,
         config,
         remote_arg,
         remote_groups,
         host,
+        Some(cached_remote_manifests),
         Some(interrupt),
     )?;
     let protect_local: Vec<String> = verified_remote
@@ -622,21 +625,24 @@ fn resolve_remote_repair(
     has_cross_repo_conflict: bool,
     host: &str,
     interrupt: &Interrupt,
-) -> Result<(RemoteRepair, bool)> {
+) -> Result<(RemoteRepair, bool, BTreeMap<String, Manifest>)> {
+    let mut remote_manifests = plan.confirmed_remote.manifests_by_id.clone();
     let mut verify_error = plan.confirmed_remote.had_verification_error
         || verified_local.had_verification_error
         || has_cross_repo_conflict;
     if !verify_error
         && needs_remote_config_repair(local_groups, remote_groups, &plan.sync_plan.uploads, host)
     {
-        let pre_remote = verify_repo_runs(
+        let pre_remote = verify_repo_runs_cached(
             restic,
             config,
             remote_arg,
             remote_groups,
             host,
+            Some(&remote_manifests),
             Some(interrupt),
         )?;
+        remote_manifests.extend(pre_remote.manifests_by_id);
         verify_error |= pre_remote.had_verification_error;
     }
     let repair = if verify_error {
@@ -644,7 +650,7 @@ fn resolve_remote_repair(
     } else {
         RemoteRepair::Allowed
     };
-    Ok((repair, verify_error))
+    Ok((repair, verify_error, remote_manifests))
 }
 
 fn needs_remote_config_repair(
@@ -966,12 +972,11 @@ fn inspect_upload_status_cached(
             had_error: false,
         });
     };
-    let (place, had_error) =
-        inspect_remote_only_with_status(restic, config, remote_arg, remote, interrupt)?;
+    let check = inspect_remote_only_with_status(restic, config, remote_arg, remote, interrupt)?;
     Ok(RunUploadCheck {
-        place,
+        place: check.place,
         local_complete: false,
-        had_error,
+        had_error: check.had_error,
     })
 }
 
@@ -1078,7 +1083,13 @@ pub(crate) fn inspect_remote_only_completeness(
     remote: &GroupedRun,
     interrupt: Option<&Interrupt>,
 ) -> Result<UploadPlace> {
-    Ok(inspect_remote_only_with_status(restic, config, remote_arg, remote, interrupt)?.0)
+    Ok(inspect_remote_only_with_status(restic, config, remote_arg, remote, interrupt)?.place)
+}
+
+struct RemoteOnlyCheck {
+    place: UploadPlace,
+    had_error: bool,
+    manifest: Option<(String, Manifest)>,
 }
 
 fn inspect_remote_only_with_status(
@@ -1087,18 +1098,23 @@ fn inspect_remote_only_with_status(
     remote_arg: Option<&str>,
     remote: &GroupedRun,
     interrupt: Option<&Interrupt>,
-) -> Result<(UploadPlace, bool)> {
+) -> Result<RemoteOnlyCheck> {
+    let incomplete = |had_error| RemoteOnlyCheck {
+        place: UploadPlace::RemoteIncomplete,
+        had_error,
+        manifest: None,
+    };
     let Some(r_cfg) = remote.config.as_ref() else {
-        return Ok((UploadPlace::RemoteIncomplete, false));
+        return Ok(incomplete(false));
     };
     if !remote.extra_configs.is_empty() || remote.state() == repo::RunState::Incomplete {
-        return Ok((UploadPlace::RemoteIncomplete, false));
+        return Ok(incomplete(false));
     }
     let Some(tags) = remote.config_tags.as_ref() else {
-        return Ok((UploadPlace::RemoteIncomplete, false));
+        return Ok(incomplete(false));
     };
     let Some(remote_arg) = remote_arg else {
-        return Ok((UploadPlace::RemoteIncomplete, false));
+        return Ok(incomplete(false));
     };
     match read_manifest_from_repo(
         restic,
@@ -1109,11 +1125,16 @@ fn inspect_remote_only_with_status(
         interrupt,
     ) {
         Ok(manifest) => {
-            if run_matches_manifest_apps(remote, &manifest, tags) {
-                Ok((UploadPlace::Synced, false))
+            let place = if run_matches_manifest_apps(remote, &manifest, tags) {
+                UploadPlace::Synced
             } else {
-                Ok((UploadPlace::RemoteIncomplete, false))
-            }
+                UploadPlace::RemoteIncomplete
+            };
+            Ok(RemoteOnlyCheck {
+                place,
+                had_error: false,
+                manifest: Some((r_cfg.id.clone(), manifest)),
+            })
         }
         Err(err) => {
             if let Some(interrupt) = interrupt {
@@ -1123,7 +1144,7 @@ fn inspect_remote_only_with_status(
                 "could not verify remote manifest for run {}: {err:#}",
                 remote.time
             );
-            Ok((UploadPlace::RemoteIncomplete, true))
+            Ok(incomplete(true))
         }
     }
 }
@@ -1202,6 +1223,7 @@ pub(crate) struct VerifiedRuns {
     pub runs: Vec<RepoRun>,
     pub mismatches: Vec<(String, String)>,
     pub manifests: BTreeMap<String, Manifest>,
+    pub manifests_by_id: BTreeMap<String, Manifest>,
     pub had_verification_error: bool,
 }
 
@@ -1219,6 +1241,18 @@ pub(crate) fn verify_repo_runs(
     host: &str,
     interrupt: Option<&Interrupt>,
 ) -> Result<VerifiedRuns> {
+    verify_repo_runs_cached(restic, config, repo_arg, groups, host, None, interrupt)
+}
+
+fn verify_repo_runs_cached(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    groups: &[GroupedRun],
+    host: &str,
+    cached_by_id: Option<&BTreeMap<String, Manifest>>,
+    interrupt: Option<&Interrupt>,
+) -> Result<VerifiedRuns> {
     let mut verified = VerifiedRuns {
         runs: Vec::with_capacity(groups.len()),
         ..VerifiedRuns::default()
@@ -1234,6 +1268,7 @@ pub(crate) fn verify_repo_runs(
                 repo_arg,
                 group,
                 cfg,
+                cached_by_id.and_then(|map| map.get(&cfg.id)),
                 &mut run,
                 &mut verified,
                 interrupt,
@@ -1251,6 +1286,7 @@ fn verify_one_promoted_run(
     repo_arg: &str,
     group: &GroupedRun,
     cfg: &crate::restic::Snapshot,
+    cached_manifest: Option<&Manifest>,
     run: &mut RepoRun,
     verified: &mut VerifiedRuns,
     interrupt: Option<&Interrupt>,
@@ -1277,12 +1313,19 @@ fn verify_one_promoted_run(
         ));
         return Ok(());
     };
-    match read_manifest_from_repo(restic, config, repo_arg, &cfg.id, &group.time, interrupt) {
+    let manifest_res = match cached_manifest {
+        Some(manifest) => Ok(manifest.clone()),
+        None => read_manifest_from_repo(restic, config, repo_arg, &cfg.id, &group.time, interrupt),
+    };
+    match manifest_res {
         Ok(manifest) => {
             if let Some(reason) = manifest_mismatch_reason(group, &manifest, tags) {
                 run.health = RunHealth::Incomplete;
                 verified.mismatches.push((group.time.clone(), reason));
             }
+            verified
+                .manifests_by_id
+                .insert(cfg.id.clone(), manifest.clone());
             verified.manifests.insert(group.time.clone(), manifest);
         }
         Err(err) => {
@@ -1463,6 +1506,7 @@ pub(crate) fn apply_expiry_and_prune(
 
 struct ConfirmedRemote {
     runs: Vec<RepoRun>,
+    manifests_by_id: BTreeMap<String, Manifest>,
     had_verification_error: bool,
 }
 
@@ -1482,6 +1526,7 @@ fn confirmed_remote_runs(
     interrupt: Option<&Interrupt>,
 ) -> Result<ConfirmedRemote> {
     let mut confirmed = Vec::new();
+    let mut manifests_by_id = BTreeMap::new();
     let mut had_verification_error = false;
     for remote_run in remote_groups.iter().filter(|run| run.host == host) {
         if !remote_run.is_published() || remote_run.state() == repo::RunState::Incomplete {
@@ -1503,14 +1548,17 @@ fn confirmed_remote_runs(
             )?;
             (check.place == UploadPlace::Synced, check.had_error)
         } else {
-            let (place, err) = inspect_remote_only_with_status(
+            let check = inspect_remote_only_with_status(
                 restic,
                 config,
                 Some(remote_arg),
                 remote_run,
                 interrupt,
             )?;
-            (place == UploadPlace::Synced, err)
+            if let Some((snap_id, manifest)) = check.manifest {
+                manifests_by_id.insert(snap_id, manifest);
+            }
+            (check.place == UploadPlace::Synced, check.had_error)
         };
         had_verification_error |= had_err;
         if synced {
@@ -1519,6 +1567,7 @@ fn confirmed_remote_runs(
     }
     Ok(ConfirmedRemote {
         runs: confirmed,
+        manifests_by_id,
         had_verification_error,
     })
 }

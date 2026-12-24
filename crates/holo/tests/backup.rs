@@ -4992,26 +4992,82 @@ fn malformed_rclone_config_never_leaks_credentials_in_diagnostics() {
         !sas_err.contains(sas_sig),
         "Azure SAS signature leaked in diagnostics: {sas_err}"
     );
+}
 
-    // Backend WebDAV URL errors must not expose query tokens or userinfo.
-    let wd_token = "webdav-query-secret-9921";
+#[test]
+fn rclone_backend_url_errors_redact_credentials_and_stored_url_secrets() {
+    let fx = Fixture::new();
+    let cases = [
+        (
+            "https://user:wdpass@127.0.0.1:1/dav?token=webdav-query-secret-9921",
+            &["webdav-query-secret-9921", "wdpass"][..],
+        ),
+        (
+            "https://[::1]:1/dav?token=ipv6-query-secret-1102",
+            &["ipv6-query-secret-1102"][..],
+        ),
+        (
+            "https://127.0.0.1:1/dav?foo[]=1&token=bracket-query-secret-2203",
+            &["bracket-query-secret-2203"][..],
+        ),
+        (
+            "https://127.0.0.1:1/dav?token=SECa)SECb",
+            &["SECa", "SECb"][..],
+        ),
+        (
+            "https://user:SECa/SECb@127.0.0.1:1/dav",
+            &["SECa", "SECb"][..],
+        ),
+        (
+            "https://user:SECa#SECb@127.0.0.1:1/dav",
+            &["SECa", "SECb"][..],
+        ),
+        (
+            "https://user:SECa?SECb@127.0.0.1:1/dav",
+            &["SECa", "SECb"][..],
+        ),
+        (
+            "https://user:SECa)SECb@127.0.0.1:invalid/dav",
+            &["SECa", "SECb"][..],
+        ),
+        (
+            "https://user:SECa SECb@127.0.0.1:1/dav",
+            &["SECa", "SECb"][..],
+        ),
+    ];
+    for (url, forbidden) in cases {
+        assert_webdav_url_redacted(&fx, url, forbidden);
+    }
+
+    // Stored `holo env` URL secret with token in path + query must be masked
+    // before URL redaction so the path token is never exposed.
+    let webhook = "https://discord.example.com:bad/api/webhooks/42/PATHTOKEN987?wait=true";
+    fx.holo()
+        .args(["env", "set", "WEBHOOK", webhook])
+        .assert()
+        .success();
+    assert_webdav_url_redacted(&fx, webhook, &["PATHTOKEN987"]);
+}
+
+fn assert_webdav_url_redacted(fx: &Fixture, url: &str, forbidden: &[&str]) {
     fx.write(
         "rclone.conf",
-        &format!(
-            "[copy]\ntype = webdav\nurl = https://user:wdpass@127.0.0.1:1/dav?token={wd_token}\n"
-        ),
+        &format!("[copy]\ntype = webdav\nurl = {url}\n"),
     );
-    let wd_out = fx
-        .remote()
-        .args(["-v", "backup", "ls", "--remote"])
-        .output()
-        .unwrap();
-    let wd_err = String::from_utf8_lossy(&wd_out.stderr);
-    assert_eq!(wd_out.status.code(), Some(1), "{wd_err}");
-    assert!(
-        !wd_err.contains(wd_token) && !wd_err.contains("wdpass"),
-        "WebDAV URL secret leaked in diagnostics: {wd_err}"
-    );
+    for args in [
+        &["backup", "ls", "--remote"][..],
+        &["-v", "backup", "ls", "--remote"][..],
+    ] {
+        let out = fx.remote().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{url}: {err}");
+        for secret in forbidden {
+            assert!(
+                !err.contains(secret),
+                "secret `{secret}` leaked for `{url}` ({args:?}): {err}"
+            );
+        }
+    }
 }
 
 fn damage_remote_first_run_bytes_tag(fx: &Fixture) -> String {
@@ -5100,6 +5156,50 @@ fn manifest_verification_error_refuses_destructive_remote_tag_repair() {
         find_run_config_snapshot_id(&fx_remote, &fx_remote.remote_repo("host"), FIRST_RUN),
         damaged_remote_case_id
     );
+}
+
+#[test]
+fn remote_tag_repair_reuses_pre_verified_remote_manifests_without_second_dump() {
+    // Codex R15 B2: two mirrored runs with FIRST_RUN's remote `bytes:` tag damaged
+    // and a wrapper that fails the 2nd remote manifest dump of unchanged SECOND_RUN.
+    // Reusing pre-repair verified manifests by snapshot ID dumps SECOND_RUN once,
+    // so repair and expiry succeed cleanly without a post-repair verification failure.
+    let fx = seed_two_mirrored_two_app_runs();
+    let _damaged_id = damage_remote_first_run_bytes_tag(&fx);
+    let second_remote_cfg = find_run_config_snapshot_id(&fx, &fx.remote_repo("host"), SECOND_RUN);
+    let hits = fx.path("second-remote-dump-hits");
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" dump \"*\" {second_remote_cfg} /manifest.toml \"*)\n\
+                 echo x >> \"{}\"\n\
+                 if [ \"$(wc -l < \"{}\")\" -eq 2 ]; then\n\
+                   echo 'simulated second remote dump failure' >&2\n\
+                   exit 1\n\
+                 fi ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            hits.display(),
+            hits.display(),
+            restic_bin().display()
+        ),
+    );
+    let up = fx.remote().args(["backup", "upload"]).output().unwrap();
+    let up_err = String::from_utf8_lossy(&up.stderr);
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(up.status.code(), Some(0), "{up_err}");
+    assert_eq!(fs::read_to_string(&hits).unwrap().lines().count(), 1);
+    fx.remote()
+        .args(["backup", "show", FIRST_RUN, "--remote", "--json"])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["backup", "show", SECOND_RUN, "--remote", "--json"])
+        .assert()
+        .success();
 }
 
 #[test]
