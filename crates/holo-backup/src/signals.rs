@@ -106,6 +106,7 @@ struct State {
     children: Mutex<BTreeMap<String, TrackedHelper>>,
     cancel_worker: Mutex<Option<JoinHandle<()>>>,
     host_restic: Mutex<Option<Pid>>,
+    cleanup_restic: Mutex<Option<Pid>>,
     bridges: Mutex<BTreeMap<u64, Pid>>,
     next_bridge_id: AtomicU64,
     rclone: Mutex<Option<Pid>>,
@@ -248,35 +249,12 @@ impl Interrupt {
     /// signals only the `restic` PID first, allowing Restic to release its
     /// repository lock cleanly while its `rclone` child stays alive.
     pub(crate) fn spawn_restic(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
-        self.spawn_restic_inner(command, false)
-    }
-
-    /// Spawns a host-side `restic` cleanup process (such as forgetting an
-    /// uncommitted app snapshot after a first signal during restart). Runs
-    /// after the first caught signal while still refusing or force-killing on
-    /// a second signal.
-    pub(crate) fn spawn_restic_cleanup(
-        &self,
-        command: &mut Command,
-    ) -> Result<(Child, Ticket<'_>)> {
-        self.spawn_restic_inner(command, true)
-    }
-
-    fn spawn_restic_inner(
-        &self,
-        command: &mut Command,
-        allow_after_first_signal: bool,
-    ) -> Result<(Child, Ticket<'_>)> {
         let mut tracked = self
             .state
             .host_restic
             .lock()
             .map_err(|_| anyhow::anyhow!("restic tracker failed"))?;
-        if allow_after_first_signal {
-            self.check_forced()?;
-        } else {
-            self.check()?;
-        }
+        self.check()?;
         let child = command.spawn().context("run restic")?;
         *tracked = Some(Pid::from_child(&child));
         Ok((
@@ -284,6 +262,32 @@ impl Interrupt {
             Ticket {
                 interrupt: self,
                 child: TrackedChild::Restic,
+            },
+        ))
+    }
+
+    /// Spawns a host-side `restic` cleanup process (such as forgetting an
+    /// uncommitted app snapshot after a first signal or error). Tracked in its
+    /// own slot so the first signal's graceful shutdown never interrupts or
+    /// kills cleanup, while a second signal refuses new spawns and force-kills
+    /// any active cleanup process group immediately.
+    pub(crate) fn spawn_restic_cleanup(
+        &self,
+        command: &mut Command,
+    ) -> Result<(Child, Ticket<'_>)> {
+        let mut tracked = self
+            .state
+            .cleanup_restic
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cleanup restic tracker failed"))?;
+        self.check_forced()?;
+        let child = command.spawn().context("run restic")?;
+        *tracked = Some(Pid::from_child(&child));
+        Ok((
+            child,
+            Ticket {
+                interrupt: self,
+                child: TrackedChild::CleanupRestic,
             },
         ))
     }
@@ -595,9 +599,14 @@ const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
     !(first_signal == SIGHUP && next_signal == SIGHUP)
 }
 
-fn force_stop(env: &[(String, String)], state: &State, signal: i32, journal: &Path) -> ! {
+fn force_kill_tracked(env: &[(String, String)], state: &State) {
     cancel_probes(state);
     if let Ok(tracked) = state.host_restic.lock()
+        && let Some(pid) = *tracked
+    {
+        kill_group(pid, Signal::KILL);
+    }
+    if let Ok(tracked) = state.cleanup_restic.lock()
         && let Some(pid) = *tracked
     {
         kill_group(pid, Signal::KILL);
@@ -609,6 +618,10 @@ fn force_stop(env: &[(String, String)], state: &State, signal: i32, journal: &Pa
         kill_group(pid, Signal::KILL);
     }
     force_kill_helpers(env, state);
+}
+
+fn force_stop(env: &[(String, String)], state: &State, signal: i32, journal: &Path) -> ! {
+    force_kill_tracked(env, state);
     stopped_at_once(signal, journal);
     low_level::exit(130);
 }
@@ -815,6 +828,7 @@ pub(crate) struct Ticket<'a> {
 enum TrackedChild<'a> {
     Helper(&'a str),
     Restic,
+    CleanupRestic,
     Rclone,
 }
 
@@ -840,7 +854,7 @@ impl Ticket<'_> {
     pub(crate) fn wait(self, mut child: Child) -> Result<ExitStatus> {
         let name = match self.child {
             TrackedChild::Helper(_) => "the backup helper",
-            TrackedChild::Restic => "restic",
+            TrackedChild::Restic | TrackedChild::CleanupRestic => "restic",
             TrackedChild::Rclone => "rclone",
         };
         let exited = wait_exited_nowait(&child);
@@ -861,6 +875,11 @@ impl Drop for Ticket<'_> {
             }
             TrackedChild::Restic => {
                 if let Ok(mut tracked) = self.interrupt.state.host_restic.lock() {
+                    *tracked = None;
+                }
+            }
+            TrackedChild::CleanupRestic => {
+                if let Ok(mut tracked) = self.interrupt.state.cleanup_restic.lock() {
                     *tracked = None;
                 }
             }
@@ -1209,5 +1228,51 @@ mod tests {
             failure.contains("/cfg-********/backup-stopped"),
             "{failure}"
         );
+    }
+
+    #[test]
+    fn cleanup_restic_survives_graceful_shutdown_and_stops_on_force() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+        interrupt.state.cancelled.store(true, Ordering::Release);
+
+        // First-signal graceful_shutdown must never signal or kill a cleanup
+        // restic process, even if it runs concurrently with a tight grace window.
+        let mut short = Command::new("sleep");
+        short.arg("0.15").process_group(0);
+        let (child, ticket) = interrupt.spawn_restic_cleanup(&mut short).unwrap();
+        assert!(interrupt.state.host_restic.lock().unwrap().is_none());
+        assert!(interrupt.state.cleanup_restic.lock().unwrap().is_some());
+        graceful_shutdown(&[], &interrupt.state, Duration::from_millis(20));
+        let status = ticket.wait(child).unwrap();
+        assert!(
+            status.success(),
+            "first-signal graceful_shutdown interrupted cleanup_restic: {status:?}"
+        );
+        assert!(interrupt.state.cleanup_restic.lock().unwrap().is_none());
+
+        // Second-signal escalation kills an active cleanup_restic process group
+        // with SIGKILL and refuses any subsequent cleanup spawn.
+        let mut long = Command::new("sleep");
+        long.arg("60").process_group(0);
+        let (long_child, long_ticket) = interrupt.spawn_restic_cleanup(&mut long).unwrap();
+        interrupt.state.forced.store(true, Ordering::Release);
+        force_kill_tracked(&[], &interrupt.state);
+        let killed = long_ticket.wait(long_child).unwrap();
+        assert_eq!(
+            killed.signal(),
+            Some(Signal::KILL.as_raw()),
+            "second-signal force_kill_tracked must SIGKILL cleanup_restic: {killed:?}"
+        );
+
+        let mut blocked = Command::new("true");
+        let err = interrupt
+            .spawn_restic_cleanup(&mut blocked)
+            .err()
+            .expect("forced escalation must refuse new cleanup spawns");
+        assert!(err.is::<Cancelled>(), "{err:#}");
     }
 }

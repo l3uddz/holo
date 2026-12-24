@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use holo_backup::overview::{
-    LocalRun, LocalRunState, RemoteList, RemoteRun, remote_runs_cancellable,
+    LocalRun, LocalRunState, RemoteList, RemoteRun, remote_location, remote_runs_cancellable,
 };
 use holo_config::Config;
 use holo_sys::process::CancelHandle;
@@ -18,7 +18,20 @@ use crate::refresh::BackupFacts;
 
 const REMOTE_MAX_AGE: Duration = Duration::from_mins(5);
 
-type ListRemote = dyn Fn(&CancelHandle) -> Result<Option<RemoteList>> + Send + Sync;
+type ListRemote = dyn Fn(&CancelHandle) -> RemoteOutcome + Send + Sync;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueriedLocation {
+    /// Exact `remote_location(&config)` queried (`None` = `backup_remote` unset).
+    Known(Option<String>),
+    /// Queried location could not be determined (e.g. `Config::load()` failed).
+    Unknown,
+}
+
+struct RemoteOutcome {
+    location: QueriedLocation,
+    list: Result<Option<RemoteList>, String>,
+}
 
 struct RemoteJob {
     receive: Receiver<RemoteReport>,
@@ -39,21 +52,39 @@ pub(crate) struct Backups {
 
 pub(crate) struct RemoteReport {
     pub(crate) at: Instant,
+    location: QueriedLocation,
     pub(crate) list: Result<Option<RemoteList>, String>,
 }
 
 impl RemoteReport {
-    fn new(list: Result<Option<RemoteList>, String>) -> Self {
+    fn new(location: QueriedLocation, list: Result<Option<RemoteList>, String>) -> Self {
         Self {
             at: Instant::now(),
+            location,
             list,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(list: Result<Option<RemoteList>, String>) -> Self {
+        Self::new(QueriedLocation::Unknown, list)
     }
 }
 
 impl Default for Backups {
     fn default() -> Self {
-        Self::with_cancel(|cancel| remote_runs_cancellable(&Config::load()?, cancel))
+        Self::with_outcome(|cancel| match Config::load() {
+            Ok(config) => {
+                let location = QueriedLocation::Known(remote_location(&config));
+                let list =
+                    remote_runs_cancellable(&config, cancel).map_err(|err| format!("{err:#}"));
+                RemoteOutcome { location, list }
+            }
+            Err(err) => RemoteOutcome {
+                location: QueriedLocation::Unknown,
+                list: Err(format!("{err:#}")),
+            },
+        })
     }
 }
 
@@ -65,8 +96,23 @@ impl Backups {
         Self::with_cancel(move |_| list_remote())
     }
 
-    pub(crate) fn with_cancel(
+    #[cfg(test)]
+    fn with_cancel(
         list_remote: impl Fn(&CancelHandle) -> Result<Option<RemoteList>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_outcome(move |cancel| {
+            let list = list_remote(cancel).map_err(|err| format!("{err:#}"));
+            let location = match &list {
+                Ok(Some(remote)) => QueriedLocation::Known(Some(remote.location.clone())),
+                Ok(None) => QueriedLocation::Known(None),
+                Err(_) => QueriedLocation::Unknown,
+            };
+            RemoteOutcome { location, list }
+        })
+    }
+
+    fn with_outcome(
+        list_remote: impl Fn(&CancelHandle) -> RemoteOutcome + Send + Sync + 'static,
     ) -> Self {
         Self {
             facts: None,
@@ -93,7 +139,7 @@ impl Backups {
         }
     }
 
-    pub(crate) fn refresh(&mut self, facts: BackupFacts, filter: Option<&str>) {
+    pub(crate) fn refresh(&mut self, facts: BackupFacts, filter: Option<&str>, showing: bool) {
         let prev_changed = self
             .facts
             .as_ref()
@@ -108,9 +154,16 @@ impl Backups {
             self.stop();
             self.last_remote = None;
             self.rebuild_rows(filter);
-            self.request_remote();
+            if showing {
+                self.request_remote();
+            } else {
+                self.stale = true;
+            }
         } else {
             self.rebuild_rows(filter);
+            if showing && self.stale && !self.listing() {
+                self.request_remote();
+            }
         }
     }
 
@@ -178,8 +231,8 @@ impl Backups {
             .name("holo-tui-remote".into())
             .spawn(move || {
                 let _quiet = set_default(NoSubscriber::default());
-                let listing = list(&worker_cancel).map_err(|err| format!("{err:#}"));
-                let _ = send.send(RemoteReport::new(listing));
+                let outcome = list(&worker_cancel);
+                let _ = send.send(RemoteReport::new(outcome.location, outcome.list));
             });
         match started {
             Ok(worker) => {
@@ -189,10 +242,15 @@ impl Backups {
                     worker: Some(worker),
                 });
             }
-            Err(err) => self.finish_remote(
-                RemoteReport::new(Err(format!("start the remote listing: {err}"))),
-                None,
-            ),
+            Err(err) => {
+                let _ = self.finish_remote(
+                    RemoteReport::new(
+                        QueriedLocation::Unknown,
+                        Err(format!("start the remote listing: {err}")),
+                    ),
+                    None,
+                );
+            }
         }
     }
 
@@ -200,21 +258,26 @@ impl Backups {
         self.remote_job.is_some()
     }
 
-    pub(crate) fn poll_remote_with(&mut self, filter: Option<&str>) {
+    /// Polls any in-flight remote listing. Returns `true` when the completed
+    /// report belonged to a different host or remote location than the cached
+    /// local facts, signalling the event loop to refresh facts while the
+    /// Backups view is open.
+    pub(crate) fn poll_remote_with(&mut self, filter: Option<&str>) -> bool {
         let Some(job) = &self.remote_job else {
-            return;
+            return false;
         };
         let report = match job.receive.try_recv() {
             Ok(report) => report,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                RemoteReport::new(Err("remote listing stopped".into()))
-            }
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => RemoteReport::new(
+                QueriedLocation::Unknown,
+                Err("remote listing stopped".into()),
+            ),
         };
-        self.finish_remote(report, filter);
+        self.finish_remote(report, filter)
     }
 
-    fn finish_remote(&mut self, report: RemoteReport, filter: Option<&str>) {
+    fn finish_remote(&mut self, report: RemoteReport, filter: Option<&str>) -> bool {
         if let Some(mut job) = self.remote_job.take()
             && let Some(worker) = job.worker.take()
         {
@@ -224,17 +287,22 @@ impl Backups {
             !report_matches_location(&report, facts.remote_location.as_deref())
         });
         if mismatched {
+            // Do not re-list directly here: if the user switched back to the
+            // Stacks view, cached facts stay on the old host and re-listing
+            // would loop indefinitely. Mark stale so the next `refresh` or
+            // `open` lists once facts match.
             self.last_remote = None;
-            self.rebuild_rows(filter);
+            self.stale = true;
             self.rerun = false;
-            self.request_remote();
-            return;
+            self.rebuild_rows(filter);
+            return true;
         }
         self.last_remote = Some(report);
         self.rebuild_rows(filter);
         if std::mem::take(&mut self.rerun) {
             self.request_remote();
         }
+        false
     }
 
     fn rebuild_rows(&mut self, filter: Option<&str>) {
@@ -332,7 +400,10 @@ fn report_matches_location(report: &RemoteReport, expected: Option<&str>) -> boo
     match &report.list {
         Ok(Some(list)) => expected == Some(list.location.as_str()),
         Ok(None) => expected.is_none(),
-        Err(_) => true,
+        Err(_) => match &report.location {
+            QueriedLocation::Known(loc) => loc.as_deref() == expected,
+            QueriedLocation::Unknown => true,
+        },
     }
 }
 
@@ -554,7 +625,7 @@ mod tests {
         // host-b: host-a's remote run must be rejected rather than merged.
         backups.open(Instant::now());
         backups.wait_for_remote();
-        backups.refresh(make_facts("host-b", LocalRunState::Incomplete), None);
+        backups.refresh(make_facts("host-b", LocalRunState::Incomplete), None, true);
         assert!(backups.last_remote.is_none());
         assert_eq!(backups.rows[0].place.label(), "local");
         assert!(backups.rows[0].read.is_err());
@@ -562,6 +633,135 @@ mod tests {
         backups.wait_for_remote();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(backups.rows[0].place.label(), "local");
+    }
+
+    fn host_facts(host: &str) -> BackupFacts {
+        BackupFacts {
+            local_enabled: true,
+            folder: Some("/srv/backups/repo".into()),
+            remote_location: Some(format!("example:backups/{host}/repo")),
+            local: Ok(Vec::new()),
+            schedule: Ok(holo_backup::overview::ScheduleStatus::Off),
+        }
+    }
+
+    #[test]
+    fn mismatch_in_stacks_view_marks_stale_without_looping() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut backups = Backups::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(RemoteList {
+                location: "example:backups/host-b/repo".into(),
+                runs: Vec::new(),
+            }))
+        });
+        backups.refresh(host_facts("host-a"), None, false);
+        backups.request_remote();
+        backups.wait_for_remote();
+        assert!(!backups.listing());
+        assert!(backups.last_remote.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // An in-flight host-b refresh arriving while on Stacks view must not
+        // query the remote until Backups opens again.
+        backups.refresh(host_facts("host-b"), None, false);
+        assert!(!backups.listing());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        backups.open(Instant::now());
+        assert!(backups.listing());
+        backups.wait_for_remote();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(backups.last_remote.is_some());
+    }
+
+    #[test]
+    fn old_host_listing_error_is_discarded_when_new_host_facts_arrive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut backups = Backups::with_outcome(move |_| {
+            if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                RemoteOutcome {
+                    location: QueriedLocation::Known(Some("example:backups/host-a/repo".into())),
+                    list: Err("permission denied for host-a".into()),
+                }
+            } else {
+                RemoteOutcome {
+                    location: QueriedLocation::Known(Some("example:backups/host-b/repo".into())),
+                    list: Ok(Some(RemoteList {
+                        location: "example:backups/host-b/repo".into(),
+                        runs: Vec::new(),
+                    })),
+                }
+            }
+        });
+        backups.open(Instant::now());
+        backups.wait_for_remote();
+        backups.refresh(host_facts("host-b"), None, true);
+        assert!(backups.last_remote.is_none());
+        assert!(backups.listing());
+        backups.wait_for_remote();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let list = backups
+            .last_remote
+            .as_ref()
+            .unwrap()
+            .list
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(list.location, "example:backups/host-b/repo");
+    }
+
+    #[test]
+    fn inflight_old_host_listing_after_new_host_facts_relists_on_next_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut backups = Backups::new(move || {
+            let loc = if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                "example:backups/host-a/repo"
+            } else {
+                "example:backups/host-b/repo"
+            };
+            Ok(Some(RemoteList {
+                location: loc.into(),
+                runs: Vec::new(),
+            }))
+        });
+        backups.open(Instant::now());
+        backups.refresh(host_facts("host-b"), None, true);
+        let report = backups
+            .remote_job
+            .as_ref()
+            .unwrap()
+            .receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(backups.finish_remote(report, None));
+        assert!(backups.last_remote.is_none());
+        assert!(!backups.listing());
+        backups.refresh(host_facts("host-b"), None, true);
+        assert!(backups.listing());
+        backups.wait_for_remote();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let list = backups
+            .last_remote
+            .as_ref()
+            .unwrap()
+            .list
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(list.location, "example:backups/host-b/repo");
     }
 
     #[test]

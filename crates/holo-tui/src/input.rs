@@ -717,6 +717,7 @@ mod tests {
                 schedule: Ok(ScheduleStatus::Off),
             },
             None,
+            true,
         );
         app.backups.request_remote();
         app.backups.wait_for_remote();

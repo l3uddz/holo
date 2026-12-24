@@ -153,16 +153,17 @@ impl App {
                 self.refresh(Ok(snapshot.stacks));
                 if let Some(facts) = snapshot.backups {
                     let filter = self.filter_query(Pane::Backups).map(str::to_owned);
-                    self.backups.refresh(facts, filter.as_deref());
+                    self.backups
+                        .refresh(facts, filter.as_deref(), self.show_backups);
                 }
             }
             Err(err) => self.refresh(Err(err)),
         }
     }
 
-    pub(crate) fn poll_remote(&mut self) {
+    pub(crate) fn poll_remote(&mut self) -> bool {
         let filter = self.filter_query(Pane::Backups).map(str::to_owned);
-        self.backups.poll_remote_with(filter.as_deref());
+        self.backups.poll_remote_with(filter.as_deref())
     }
 
     pub(crate) fn refresh(&mut self, view: Result<Overview, String>) {

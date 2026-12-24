@@ -297,6 +297,19 @@ impl BackupRun<'_> {
         let helper_out = match (outcome, restart_res) {
             (Ok(out), Ok(())) => out,
             (Err(err), Ok(())) => {
+                if self.interrupt.cancelled() {
+                    if !err.is::<crate::signals::Cancelled>() {
+                        record_app_failure(
+                            self.config,
+                            self.restic.password(),
+                            archive,
+                            "backup",
+                            &err,
+                        );
+                    }
+                    self.cleanup_uncommitted_app(host_name, run_time, app, None);
+                    return Err(err);
+                }
                 let res = handle_helper_error(
                     self.config,
                     self.restic.password(),
@@ -305,10 +318,11 @@ impl BackupRun<'_> {
                     &err,
                 )?;
                 self.forget_stray_app_snapshots(host_name, run_time, app)?;
+                self.interrupt.check()?;
                 return Ok(res);
             }
             (Ok(out), Err(start_err)) => {
-                self.cleanup_uncommitted_app_after_restart_failure(
+                self.cleanup_uncommitted_app(
                     host_name,
                     run_time,
                     app,
@@ -334,7 +348,7 @@ impl BackupRun<'_> {
                         &format!("{err:#}")
                     )
                 );
-                self.cleanup_uncommitted_app_after_restart_failure(host_name, run_time, app, None);
+                self.cleanup_uncommitted_app(host_name, run_time, app, None);
                 record_app_failure(
                     self.config,
                     self.restic.password(),
@@ -419,14 +433,28 @@ impl BackupRun<'_> {
                     &app.source,
                     &out.result.errors,
                 );
-                if let Err(forget_err) = self.forget_partial_app(out.result.snapshot_id.as_deref())
-                {
+                if self.interrupt.cancelled() {
+                    self.cleanup_uncommitted_app(
+                        host_name,
+                        run_time,
+                        app,
+                        out.result.snapshot_id.as_deref(),
+                    );
+                    self.interrupt.check()?;
+                }
+                let forget_res = if let Some(id) = out.result.snapshot_id.as_deref() {
+                    self.forget_partial_app(Some(id))
+                } else {
+                    self.forget_stray_app_snapshots(host_name, run_time, app)
+                };
+                if let Err(forget_err) = forget_res {
                     return Err(anyhow::anyhow!(
                         "app {} failed ({detail_err}) and partial snapshot could not be \
                          removed ({forget_err:#}); aborting run without publishing",
                         app.name
                     ));
                 }
+                self.interrupt.check()?;
                 record_app_failure(
                     self.config,
                     self.restic.password(),
@@ -501,7 +529,7 @@ impl BackupRun<'_> {
                 RewriteFailure::RemainingExcludes { snap_id, .. } => Some(snap_id.as_str()),
                 RewriteFailure::AfterRewrite(_) => None,
             };
-            self.cleanup_uncommitted_app_after_restart_failure(host_name, run_time, app, target_id);
+            self.cleanup_uncommitted_app(host_name, run_time, app, target_id);
             self.interrupt.check()?;
         }
         let mask = |err: &anyhow::Error| {
@@ -535,6 +563,7 @@ impl BackupRun<'_> {
                 mask(&forget_err)
             ));
         }
+        self.interrupt.check()?;
         archive.snapshot_id = None;
         archive.canonical_id = None;
         record_app_failure(
@@ -675,22 +704,15 @@ impl BackupRun<'_> {
         Ok(())
     }
 
-    fn cleanup_uncommitted_app_after_restart_failure(
+    fn cleanup_uncommitted_app(
         &self,
         host_name: &str,
         run_time: &str,
         app: &App,
         snap_id: Option<&str>,
     ) {
-        let forget_id_res = snap_id.map_or(Ok(()), |id| {
-            self.restic.forget_cleanup(
-                self.config,
-                &self.target.restic_arg(),
-                &[id.to_owned()],
-                self.interrupt,
-            )
-        });
-        let stray_res = self.forget_stray_app_snapshots_cleanup(host_name, run_time, app);
+        let forget_id_res = self.forget_partial_app(snap_id);
+        let stray_res = self.forget_stray_app_snapshots(host_name, run_time, app);
         if let Err(err) = forget_id_res.and(stray_res) {
             warn!(
                 "could not forget uncommitted snapshot for {}: {}",
@@ -705,12 +727,7 @@ impl BackupRun<'_> {
         }
     }
 
-    fn forget_stray_app_snapshots_cleanup(
-        &self,
-        host_name: &str,
-        run_time: &str,
-        app: &App,
-    ) -> Result<()> {
+    fn forget_stray_app_snapshots(&self, host_name: &str, run_time: &str, app: &App) -> Result<()> {
         let Some(snaps) = self.restic.snapshots_cleanup(
             self.config,
             &self.target.restic_arg(),
@@ -731,36 +748,12 @@ impl BackupRun<'_> {
         Ok(())
     }
 
-    fn forget_stray_app_snapshots(&self, host_name: &str, run_time: &str, app: &App) -> Result<()> {
-        let Some(snaps) = self.restic.snapshots(
-            self.config,
-            &self.target.restic_arg(),
-            Some(self.interrupt),
-            None,
-        )?
-        else {
-            return Ok(());
-        };
-        let stray_ids = matching_app_snapshot_ids(snaps, host_name, run_time, app);
-        if !stray_ids.is_empty() {
-            self.restic.forget(
-                self.config,
-                &self.target.restic_arg(),
-                &stray_ids,
-                None,
-                self.interrupt,
-            )?;
-        }
-        Ok(())
-    }
-
     fn forget_partial_app(&self, snap_id: Option<&str>) -> Result<()> {
         if let Some(id) = snap_id {
-            self.restic.forget(
+            self.restic.forget_cleanup(
                 self.config,
                 &self.target.restic_arg(),
                 &[id.to_owned()],
-                None,
                 self.interrupt,
             )?;
         }

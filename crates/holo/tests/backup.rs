@@ -5731,6 +5731,113 @@ fn mutable_backup_fails_closed_on_newline_exclusion_and_restart_failure_forgets_
 }
 
 #[test]
+fn interrupted_exit3_and_helper_error_after_restart_forget_app_snapshots() {
+    // 1. Exit 3 (non-vanished read error) with SIGTERM during a *successful*
+    // container restart must still forget the partial app snapshot before exit 130.
+    let fx4 = stop_fixture();
+    fx4.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    let unreadable = fx4.path("apps/alpha/unreadable.db");
+    fs::write(&unreadable, "db-bytes").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let exit4 = fx4.path("backup-exit-4");
+    let wrapper4 = fx4.path("bin/restic");
+    common::write_executable(
+        &wrapper4,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" backup \"*)\n\
+                 \"{}\" \"$@\"\n\
+                 rc=$?\n\
+                 echo \"$rc\" > \"{}\"\n\
+                 exit \"$rc\" ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display(),
+            exit4.display(),
+            restic_bin().display()
+        ),
+    );
+    let out4 = fx4
+        .create_at(FIRST_RUN)
+        .env("HOLO_TEST_RACE_FILE", "omit.tmp:raced-secret")
+        .env("FAKE_TERM_ON_START", "aa")
+        .output()
+        .unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&wrapper4).unwrap();
+    assert_eq!(
+        out4.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    assert_eq!(fs::read_to_string(&exit4).unwrap().trim(), "3");
+    let snaps4: Vec<serde_json::Value> = serde_json::from_str(&fx4.restic_raw(
+        &fx4.local_repo(),
+        &["snapshots", "--json", "--tag", "kind:app"],
+    ))
+    .unwrap();
+    assert!(
+        snaps4.is_empty(),
+        "interrupted exit-3 backup after successful restart must forget partial snapshot: {snaps4:?}"
+    );
+    assert!(
+        fs::read_to_string(fx4.path("config/backup-state.toml"))
+            .unwrap()
+            .contains("prune_pending = true")
+    );
+
+    // 2. Helper error after Restic already wrote an app snapshot, followed by a
+    // successful container restart interrupted by SIGTERM, must also forget the
+    // stray snapshot before exit 130 (`(Err, Ok)` arm).
+    let fx5 = stop_fixture();
+    fx5.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    let exit5 = fx5.path("backup-exit-5");
+    let wrapper5 = fx5.path("bin/restic");
+    common::write_executable(
+        &wrapper5,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" backup \"*)\n\
+                 \"{}\" \"$@\"\n\
+                 echo \"$?\" > \"{}\"\n\
+                 echo 'simulated late helper failure' >&2\n\
+                 exit 1 ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display(),
+            exit5.display(),
+            restic_bin().display()
+        ),
+    );
+    let out5 = fx5
+        .create_at(FIRST_RUN)
+        .env("HOLO_TEST_RACE_FILE", "omit.tmp:raced-secret")
+        .env("FAKE_TERM_ON_START", "aa")
+        .output()
+        .unwrap();
+    fs::remove_file(&wrapper5).unwrap();
+    assert_eq!(
+        out5.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out5.stderr)
+    );
+    assert_eq!(fs::read_to_string(&exit5).unwrap().trim(), "0");
+    let snaps5: Vec<serde_json::Value> = serde_json::from_str(&fx5.restic_raw(
+        &fx5.local_repo(),
+        &["snapshots", "--json", "--tag", "kind:app"],
+    ))
+    .unwrap();
+    assert!(
+        snaps5.is_empty(),
+        "interrupted helper error after successful restart must forget stray snapshot: {snaps5:?}"
+    );
+}
+
+#[test]
 fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
     let fx = stop_fixture();
     fx.app("beta");

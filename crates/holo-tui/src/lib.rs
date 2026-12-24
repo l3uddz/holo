@@ -81,7 +81,9 @@ fn interact(
         for view in refresh.drain() {
             app.apply_refresh(view);
         }
-        app.poll_remote();
+        if app.poll_remote() && app.show_backups {
+            refresh.request();
+        }
         let more_pending = poll_runner(&mut runner, &mut app, &refresh)?;
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))

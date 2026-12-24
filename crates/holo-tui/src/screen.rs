@@ -329,7 +329,7 @@ mod tests {
             };
             let mut facts = backup_facts(vec![local_run(NEWEST_RUN, LocalRunState::Complete)]);
             facts.remote_location = loc.map(str::to_owned);
-            app.backups.refresh(facts, None);
+            app.backups.refresh(facts, None, false);
             toggle_backups(&mut app);
             let pending = screen_text(&render(&mut app, 100, 24, Theme::plain()));
             assert!(pending.contains("Remote  listing…"), "{pending}");
@@ -365,6 +365,7 @@ mod tests {
                 schedule: Ok(ScheduleStatus::Off),
             },
             None,
+            false,
         );
         toggle_backups(&mut direct);
         direct.backups.wait_for_remote();
@@ -401,7 +402,7 @@ mod tests {
             last_start: "Sun 2026-11-29 03:00:00 UTC".into(),
             last_result: "success",
         });
-        app.backups.refresh(facts, None);
+        app.backups.refresh(facts, None, false);
         toggle_backups(&mut app);
         app.backups.wait_for_remote();
 
@@ -1436,8 +1437,6 @@ mod tests {
 
     #[test]
     fn multi_line_backup_summary_errors_stay_on_one_line() {
-        use std::time::Instant;
-
         use crate::backups::RemoteReport;
 
         let mut app = example();
@@ -1450,10 +1449,9 @@ mod tests {
             local: Err("local failed\nline two".into()),
             schedule: Err("systemd failed\r\nsecond\x1b[31m line".into()),
         });
-        app.backups.last_remote = Some(RemoteReport {
-            at: Instant::now(),
-            list: Err("rclone failed\nsecond line".into()),
-        });
+        app.backups.last_remote = Some(RemoteReport::for_test(Err(
+            "rclone failed\nsecond line".into()
+        )));
         let buffer = render(&mut app, 120, 24, Theme::plain());
         let text = screen_text(&buffer);
         assert!(text.contains("local failed line two"), "{text}");
