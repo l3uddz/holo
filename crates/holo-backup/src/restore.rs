@@ -83,6 +83,7 @@ struct AppRestore {
     bytes: u64,
     paths: Paths,
     seed_eligible: bool,
+    nodes: Option<Vec<RawLsNode>>,
 }
 
 struct LoadedRun {
@@ -572,10 +573,12 @@ fn restore(
     remap: Remap,
     interrupt: &Interrupt,
 ) -> Result<(ExitCode, Option<Hint>)> {
-    let plan = Plan::build(args, config, restic, loaded, remap, Some(interrupt))?;
+    let mut plan = Plan::build(args, config, restic, loaded, remap, Some(interrupt))?;
     plan.check_space_apply()?;
     let check_delta_space = matches!(plan.space, SpacePlan::DeferredSingleApp { .. });
     let status = plan.status();
+    interrupt.check()?;
+    plan.preload_seed_nodes(config, restic, &loaded.target, interrupt)?;
     interrupt.check()?;
     let mut wrote_config = false;
     let mut post_config = None;
@@ -824,6 +827,30 @@ impl Plan {
         Ok(())
     }
 
+    fn preload_seed_nodes(
+        &mut self,
+        config: &Config,
+        restic: &Restic,
+        target: &RepoTarget,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        for app in &mut self.apps {
+            if !app.seed_eligible {
+                continue;
+            }
+            interrupt.check()?;
+            app.nodes = Some(load_verified_app_nodes(
+                restic,
+                config,
+                target,
+                &app.name,
+                &app.snap_id,
+                Some(interrupt),
+            )?);
+        }
+        Ok(())
+    }
+
     fn check_space_dry_run(&self) -> Result<()> {
         match &self.space {
             SpacePlan::Fits => Ok(()),
@@ -1015,6 +1042,7 @@ impl PlanContext<'_> {
             bytes: archive.bytes_read,
             paths,
             seed_eligible,
+            nodes: None,
         })
     }
 }
@@ -1083,8 +1111,9 @@ fn load_verified_app_nodes(
     interrupt: Option<&Interrupt>,
 ) -> Result<Vec<RawLsNode>> {
     let app_root = format!("/apps/{app_name}");
-    let nodes =
-        restic.ls_exact_app_nodes(config, &target.restic_arg(), snap_id, &app_root, interrupt)?;
+    let nodes = restic
+        .ls_exact_app_nodes(config, &target.restic_arg(), snap_id, &app_root, interrupt)
+        .with_context(|| format!("list snapshot {snap_id} for app `{app_name}`"))?;
     ensure!(
         restore_seed::has_app_root_dir(&nodes),
         "snapshot {snap_id} for app `{app_name}` does not contain {app_root}"
@@ -1254,8 +1283,8 @@ impl RestoreContext<'_> {
         Ok(idle)
     }
 
-    fn restore_app(&self, helper: &Helper<'_>, app: AppRestore) -> Result<bool> {
-        let summary = self.stage_app_restore(helper, &app)?;
+    fn restore_app(&self, helper: &Helper<'_>, mut app: AppRestore) -> Result<bool> {
+        let summary = self.stage_app_restore(helper, &mut app)?;
         let name = app.name;
         let paths = app.paths;
         if summary.bytes_skipped > 0 {
@@ -1290,7 +1319,7 @@ impl RestoreContext<'_> {
     fn stage_app_restore(
         &self,
         helper: &Helper<'_>,
-        app: &AppRestore,
+        app: &mut AppRestore,
     ) -> Result<crate::restic::RestoreSummary> {
         let declared_nocow = self
             .nocow_by_app
@@ -1328,9 +1357,12 @@ impl RestoreContext<'_> {
 
     fn resolve_app_nodes(
         &self,
-        app: &AppRestore,
+        app: &mut AppRestore,
         declared_nocow: &[PathBuf],
     ) -> Result<Option<Vec<RawLsNode>>> {
+        if let Some(nodes) = app.nodes.take() {
+            return Ok(Some(nodes));
+        }
         if !app.seed_eligible && declared_nocow.is_empty() {
             return Ok(None);
         }
@@ -1804,6 +1836,7 @@ mod tests {
             bytes,
             paths: Paths::new(&data, name, "20261224T000000Z"),
             seed_eligible,
+            nodes: None,
         };
 
         // Single-app, apps-only, btrfs + live folder -> deferred.
