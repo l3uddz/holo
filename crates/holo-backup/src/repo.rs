@@ -2,18 +2,27 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{Config, Key};
 use holo_sys::xdg;
+use serde::{Deserialize, Serialize};
 
 use crate::manifest::is_timestamp;
+use crate::overview;
 use crate::rclone;
 use crate::restic::{Restic, Snapshot, ensure_private_dir};
 use crate::retention::{RepoRun, RunHealth};
 use crate::signals::Interrupt;
+
+/// Internal environment variable set by `holo tui` on child backup/restore
+/// commands so the child validates the bound repository identity against the
+/// `Config` it actually loads before reading or modifying any repository.
+pub const EXPECTED_TARGET_ENV: &str = "HOLO_EXPECTED_BACKUP_TARGET";
 
 pub(crate) const LOCAL_REPO_SUBDIR: &str = "repo";
 pub(crate) const TAG_HOLO: &str = "holo";
@@ -21,6 +30,128 @@ pub(crate) const TAG_KIND_APP: &str = "kind:app";
 pub(crate) const TAG_KIND_CONFIG: &str = "kind:config";
 pub(crate) const TAG_STATE_PENDING: &str = "state:pending";
 pub(crate) const TAG_STATE_COMPLETE: &str = "state:complete";
+
+/// Repository identity bound to a backup-run action before spawning a child.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedBackupTarget {
+    /// Local repository `<backup_dir>/repo` for `host` (requires
+    /// `backup_keep_local >= 1`).
+    Local {
+        /// Expected local repository path (`<backup_dir>/repo`).
+        folder: Option<PathBuf>,
+        /// Expected effective host name.
+        host: Option<String>,
+    },
+    /// Remote repository `<backup_remote>/<host>/repo`.
+    Remote(Option<String>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireExpectedTarget {
+    Local {
+        folder_bytes: Option<Vec<u8>>,
+        host: Option<String>,
+    },
+    Remote {
+        location: Option<String>,
+    },
+}
+
+impl ExpectedBackupTarget {
+    /// Encodes the bound target for transport in [`EXPECTED_TARGET_ENV`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn encode(&self) -> Result<String> {
+        let wire = match self {
+            Self::Local { folder, host } => WireExpectedTarget::Local {
+                folder_bytes: folder
+                    .as_ref()
+                    .map(|path| path.as_os_str().as_bytes().to_vec()),
+                host: host.clone(),
+            },
+            Self::Remote(location) => WireExpectedTarget::Remote {
+                location: location.clone(),
+            },
+        };
+        serde_json::to_string(&wire).context("encode expected backup target")
+    }
+
+    /// Decodes a target previously produced by [`Self::encode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is not valid encoded target JSON.
+    pub fn decode(raw: &str) -> Result<Self> {
+        let wire: WireExpectedTarget =
+            serde_json::from_str(raw).context("decode expected backup target")?;
+        Ok(match wire {
+            WireExpectedTarget::Local { folder_bytes, host } => Self::Local {
+                folder: folder_bytes.map(|bytes| PathBuf::from(OsString::from_vec(bytes))),
+                host,
+            },
+            WireExpectedTarget::Remote { location } => Self::Remote(location),
+        })
+    }
+
+    /// Whether `config` currently resolves to this exact repository identity.
+    #[must_use]
+    pub fn matches_config(&self, config: &Config) -> bool {
+        match self {
+            Self::Remote(expected) => {
+                expected.is_some() && overview::remote_location(config) == *expected
+            }
+            Self::Local { folder, host } => {
+                folder.is_some()
+                    && host.is_some()
+                    && overview::local_enabled(config)
+                    && overview::local_repo_dir(config) == *folder
+                    && overview::effective_host(config) == *host
+            }
+        }
+    }
+
+    pub(crate) fn matches_selected(&self, target: &RepoTarget, host: &str) -> bool {
+        match self {
+            Self::Remote(Some(expected)) => {
+                matches!(target, RepoTarget::Remote { rclone_path, .. } if rclone_path == expected)
+            }
+            Self::Local {
+                folder: Some(expected_folder),
+                host: Some(expected_host),
+            } => {
+                matches!(target, RepoTarget::Local(path) if path == expected_folder)
+                    && expected_host == host
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Validates [`EXPECTED_TARGET_ENV`] (when present) against the repository
+/// selected by the child process, failing closed on any mismatch or malformed
+/// value.
+pub(crate) fn verify_env_matches(target: &RepoTarget, host: &str) -> Result<()> {
+    verify_target_env(env::var_os(EXPECTED_TARGET_ENV).as_deref(), target, host)
+}
+
+fn verify_target_env(raw: Option<&OsStr>, target: &RepoTarget, host: &str) -> Result<()> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let text = raw
+        .to_str()
+        .context("invalid HOLO_EXPECTED_BACKUP_TARGET; refusing to select backup repository")?;
+    let expected = ExpectedBackupTarget::decode(text)
+        .context("invalid HOLO_EXPECTED_BACKUP_TARGET; refusing to select backup repository")?;
+    ensure!(
+        expected.matches_selected(target, host),
+        "backup repository changed before the command started; action cancelled"
+    );
+    Ok(())
+}
 
 /// Resolved Restic repository target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +248,7 @@ pub(crate) fn select_active(
 ) -> Result<(RepoTarget, Option<PathBuf>)> {
     let keep_local = keep_local_count(config)?;
     let use_remote = remote_flag || host_flag || keep_local == 0;
-    if use_remote {
+    let (target, leftover) = if use_remote {
         let target = remote_repo(config, host)?;
         let leftover = if !remote_flag && !host_flag && keep_local == 0 {
             config
@@ -127,10 +258,12 @@ pub(crate) fn select_active(
         } else {
             None
         };
-        Ok((target, leftover))
+        (target, leftover)
     } else {
-        Ok((RepoTarget::Local(local_repo_path(config)?), None))
-    }
+        (RepoTarget::Local(local_repo_path(config)?), None)
+    };
+    verify_env_matches(&target, host)?;
+    Ok((target, leftover))
 }
 
 pub(crate) fn keep_local_count(config: &Config) -> Result<usize> {
@@ -823,5 +956,46 @@ mod tests {
         fs::write(dir.path().join("stray.txt"), "hi").unwrap();
         let err = check_local_repo_dir(dir.path()).unwrap_err().to_string();
         assert!(err.contains("not a Restic repository"), "{err}");
+    }
+
+    #[test]
+    fn expected_backup_target_round_trips_and_enforces_exact_match() {
+        // Non-UTF-8 Unix path round-trips losslessly.
+        let raw_dir = PathBuf::from(OsString::from_vec(b"/srv/backups/\xff/repo".to_vec()));
+        let local = ExpectedBackupTarget::Local {
+            folder: Some(raw_dir.clone()),
+            host: Some("host-a".into()),
+        };
+        let encoded_local = local.encode().unwrap();
+        assert_eq!(ExpectedBackupTarget::decode(&encoded_local).unwrap(), local);
+
+        let local_target = RepoTarget::Local(raw_dir);
+        let remote_a = RepoTarget::Remote {
+            url: "rclone:r2:bucket-a/host-a/repo".into(),
+            rclone_path: "r2:bucket-a/host-a/repo".into(),
+        };
+        let remote_b = RepoTarget::Remote {
+            url: "rclone:r2:bucket-b/host-a/repo".into(),
+            rclone_path: "r2:bucket-b/host-a/repo".into(),
+        };
+
+        verify_target_env(Some(OsStr::new(&encoded_local)), &local_target, "host-a").unwrap();
+        assert!(
+            verify_target_env(Some(OsStr::new(&encoded_local)), &local_target, "host-b").is_err()
+        );
+        assert!(verify_target_env(Some(OsStr::new(&encoded_local)), &remote_a, "host-a").is_err());
+
+        let expected_remote = ExpectedBackupTarget::Remote(Some("r2:bucket-a/host-a/repo".into()));
+        let encoded_remote = expected_remote.encode().unwrap();
+        verify_target_env(Some(OsStr::new(&encoded_remote)), &remote_a, "host-a").unwrap();
+        let err = verify_target_env(Some(OsStr::new(&encoded_remote)), &remote_b, "host-a")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backup repository changed"), "{err}");
+
+        // Malformed or incomplete targets fail closed.
+        assert!(verify_target_env(Some(OsStr::new("not-json")), &remote_a, "host-a").is_err());
+        let unset = ExpectedBackupTarget::Remote(None).encode().unwrap();
+        assert!(verify_target_env(Some(OsStr::new(&unset)), &remote_a, "host-a").is_err());
     }
 }

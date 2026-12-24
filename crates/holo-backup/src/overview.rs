@@ -284,4 +284,5 @@ pub fn schedule_cancellable(cancel: &CancelHandle) -> Result<ScheduleStatus> {
     schedule::status(Some(cancel))
 }
 
+pub use crate::repo::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
 pub use holo_log::size;

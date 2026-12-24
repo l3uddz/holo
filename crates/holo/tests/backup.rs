@@ -5912,6 +5912,81 @@ fn interrupted_missing_summary_forgets_app_snapshot() {
 }
 
 #[test]
+fn expected_backup_target_env_cancels_child_commands_on_mismatch() {
+    use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+
+    let wrong_remote = ExpectedBackupTarget::Remote(Some("copy:other/host/repo".into()))
+        .encode()
+        .unwrap();
+    let matching_remote = ExpectedBackupTarget::Remote(Some("copy:servers/host/repo".into()))
+        .encode()
+        .unwrap();
+    let local_target = ExpectedBackupTarget::Local {
+        folder: Some(fx.local_repo()),
+        host: Some("host".into()),
+    }
+    .encode()
+    .unwrap();
+
+    // Every remote run action cancels before touching the repository when the
+    // child's loaded config resolves to a different remote than bound.
+    for args in [
+        &["backup", "rm", "--remote", FIRST_RUN][..],
+        &["backup", "show", "--remote", FIRST_RUN][..],
+        &["backup", "verify", "--remote"][..],
+        &["restore", "--remote", "--dry-run", FIRST_RUN][..],
+    ] {
+        fx.remote()
+            .env(EXPECTED_TARGET_ENV, &wrong_remote)
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("backup repository changed"));
+    }
+
+    // Local-bound `backup rm` cancels when `backup_keep_local` flips to 0
+    // (which would otherwise redirect unflagged `backup rm` to the remote).
+    fx.remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env(EXPECTED_TARGET_ENV, &local_target)
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("backup repository changed"));
+
+    // Malformed env value fails closed before modifying the repository.
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, "not-valid-json")
+        .args(["backup", "rm", "--remote", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "invalid HOLO_EXPECTED_BACKUP_TARGET",
+        ));
+
+    // Remote FIRST_RUN survived every cancelled attempt and succeeds once the
+    // bound target matches the child's resolved repository.
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["backup", "show", "--remote", FIRST_RUN])
+        .assert()
+        .success();
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["backup", "rm", "--remote", FIRST_RUN])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["backup", "show", "--remote", FIRST_RUN])
+        .assert()
+        .code(1);
+}
+
+#[test]
 fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
     let fx = stop_fixture();
     fx.app("beta");

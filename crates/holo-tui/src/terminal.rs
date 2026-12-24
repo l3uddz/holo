@@ -25,7 +25,7 @@ use rustix::termios::{OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 use signal_hook::SigId;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 
-use crate::action::{Action, Destination};
+use crate::action::{Action, Destination, EXPECTED_TARGET_ENV, apply_backup_target_env};
 
 pub(crate) const EVENT_WAIT: Duration = Duration::from_millis(100);
 pub(crate) type Screen = Terminal<CrosstermBackend<Box<dyn Write>>>;
@@ -315,6 +315,13 @@ fn should_restart(
     )
 }
 
+fn build_terminal_command(program: &Path, action: &Action) -> Result<Command> {
+    let mut command = Command::new(program);
+    command.args(&action.args);
+    apply_backup_target_env(&mut command, action.backup_target.as_ref())?;
+    Ok(command)
+}
+
 fn run_in_terminal(
     program: &Path,
     action: &Action,
@@ -323,11 +330,12 @@ fn run_in_terminal(
     let stdin = io::stdin();
     let settings = tcgetattr(&stdin).context("failed to save terminal settings")?;
     writeln!(io::stdout(), "{}", action.banner()).context("failed to print the command")?;
+    let mut command = build_terminal_command(program, action)?;
     // The child keeps the terminal's foreground process group for job control.
     // `default_interrupts` is already suppressed; discard any SIGINT/SIGQUIT
     // delivered to the foreground group during the child's run so Ctrl-C in
     // `logs` or `env set` returns to the TUI rather than aborting it.
-    let status = Command::new(program).args(&action.args).status();
+    let status = command.status();
     signals.clear_interrupts();
     tcsetattr(&stdin, OptionalActions::Flush, &settings)
         .context("failed to restore terminal settings")?;
@@ -378,7 +386,11 @@ fn wait_for_enter(signals: &SessionSignals) -> Result<()> {
 fn restart_tui(program: &Path) -> Result<()> {
     // Capture is still off from the hand-off.
     disable_raw_mode().context("failed to restore the terminal before restart")?;
-    Err(Command::new(program).arg("tui").exec()).context("failed to start the updated holo tui")
+    Err(Command::new(program)
+        .arg("tui")
+        .env_remove(EXPECTED_TARGET_ENV)
+        .exec())
+    .context("failed to start the updated holo tui")
 }
 
 #[cfg(test)]
@@ -396,6 +408,36 @@ mod tests {
         assert_eq!(
             output,
             "\r✓ done\r\nPress Enter to return to holo tui\r\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn terminal_command_sets_or_clears_expected_backup_target_env() {
+        use std::ffi::OsStr;
+
+        use crate::action::BackupTarget;
+
+        let target = BackupTarget::Remote(Some("r2:bucket/host/repo".into()));
+        let bound = Action::builtin(
+            "restore",
+            vec!["--remote".into()],
+            vec!["20261205T030000Z".into()],
+        )
+        .with_backup_target(target.clone());
+        let cmd = build_terminal_command(Path::new("/usr/bin/holo"), &bound).unwrap();
+        let expected = target.encode().unwrap();
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == OsStr::new(EXPECTED_TARGET_ENV)
+                    && v == Some(OsStr::new(&expected)))
+        );
+
+        let unbound = Action::builtin("backup create", vec![], vec![]);
+        let cleared = build_terminal_command(Path::new("/usr/bin/holo"), &unbound).unwrap();
+        assert!(
+            cleared
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new(EXPECTED_TARGET_ENV) && v.is_none())
         );
     }
 

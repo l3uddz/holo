@@ -1121,6 +1121,7 @@ pub(crate) fn isolate_env(cmd: &mut Command, cache_dir: &Path, drive_chunk_size:
     for var in CONFLICTING_VARS {
         cmd.env_remove(var);
     }
+    cmd.env_remove(crate::repo::EXPECTED_TARGET_ENV);
     rclone::apply_env(cmd, drive_chunk_size);
     cmd.env("RESTIC_CACHE_DIR", cache_dir);
     cmd.env("RESTIC_FEATURES", HARDLINK_FEATURE);

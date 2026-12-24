@@ -1,5 +1,22 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::Result;
+
+pub(crate) use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget as BackupTarget};
+
+/// Configures [`EXPECTED_TARGET_ENV`] on a child `holo` command: always clears
+/// any inherited value first, and sets the encoded bound target when present.
+pub(crate) fn apply_backup_target_env(
+    command: &mut Command,
+    target: Option<&BackupTarget>,
+) -> Result<()> {
+    command.env_remove(EXPECTED_TARGET_ENV);
+    if let Some(target) = target {
+        command.env(EXPECTED_TARGET_ENV, target.encode()?);
+    }
+    Ok(())
+}
 
 const PANE_COMMANDS: &[&str] = &[
     "agent",
@@ -110,18 +127,6 @@ pub(crate) enum Destination {
     Pane,
     Terminal,
     Restart,
-}
-
-/// Repository identity a backup-run action was built against, used to
-/// invalidate pending run menus/confirmations and reject execution if
-/// `backup_remote`, `backup_dir`, or `hostname` changed before dispatch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BackupTarget {
-    Local {
-        folder: Option<PathBuf>,
-        host: Option<String>,
-    },
-    Remote(Option<String>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
