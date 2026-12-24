@@ -45,14 +45,20 @@ impl BackupMode {
     }
 }
 
-pub(super) fn mode_for(host: &Host, source: &Path, snapshot: bool) -> Result<BackupMode> {
+pub(super) fn mode_for(
+    config: &Config,
+    password: &str,
+    host: &Host,
+    source: &Path,
+    snapshot: bool,
+) -> Result<BackupMode> {
     if !snapshot {
         return Ok(BackupMode::Stopped);
     }
     if host.has_app_root(source)? || host.has_mount_below(source) {
         note!(
             "{} has its own subvolume or a mount in it; stopping the app",
-            source.display()
+            restic::sanitize(config, None, password, &source.display().to_string())
         );
         return Ok(BackupMode::Stopped);
     }
@@ -79,6 +85,7 @@ pub(super) struct BackupRun<'a> {
 impl BackupRun<'_> {
     pub(super) fn execute(
         &self,
+        staged: &config_snapshot::StagedConfig,
         mut manifest: Manifest,
         resolved: &Resolved,
         mut notification: Option<&mut Notification>,
@@ -86,7 +93,6 @@ impl BackupRun<'_> {
         if let Some(notification) = notification.as_deref_mut() {
             notification.start(&manifest.time, &resolved.apps);
         }
-        let staged = config_snapshot::stage(self.config, self.restic.password())?;
         manifest.archives.push(staged.archive.clone());
 
         let (run_apps_failed, had_failed_or_rewritten) =
@@ -107,7 +113,7 @@ impl BackupRun<'_> {
             self.restic,
             self.config,
             &self.target.restic_arg(),
-            &staged,
+            staged,
             &manifest,
             self.interrupt,
         )?;
@@ -218,7 +224,13 @@ impl BackupRun<'_> {
                 let mode = if self.live {
                     BackupMode::Live
                 } else {
-                    mode_for(self.host, &app.source, has_snapshot)?
+                    mode_for(
+                        self.config,
+                        self.restic.password(),
+                        self.host,
+                        &app.source,
+                        has_snapshot,
+                    )?
                 };
                 Ok((app, mode))
             })

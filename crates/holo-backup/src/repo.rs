@@ -517,9 +517,15 @@ pub(crate) fn classify_upload_apps(
         (Some(l_cfg), Some(r_cfg)) => config_matches(l_cfg, r_cfg),
         _ => false,
     };
-    let apps_ok = authorized_apps
-        .iter()
-        .all(|app| app_present_in(app, remote));
+    let expected_apps = local
+        .config_tags
+        .as_ref()
+        .map_or(0, |tags| tags.complete_apps);
+    let apps_ok = authorized_apps.len() >= expected_apps
+        && remote.apps.len() >= expected_apps
+        && authorized_apps
+            .iter()
+            .all(|app| app_present_in(app, remote));
     if config_ok && apps_ok {
         UploadPlace::Synced
     } else {

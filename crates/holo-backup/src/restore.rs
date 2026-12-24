@@ -243,7 +243,7 @@ fn select_target_and_groups(
         args.source.remote,
         args.source.host.is_some(),
     )?;
-    warn_leftover_local(leftover.as_deref());
+    warn_leftover_local(config, leftover.as_deref());
     if target.is_remote() {
         remote::ensure_rclone_on_path()?;
     }

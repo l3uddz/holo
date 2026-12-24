@@ -37,7 +37,7 @@ pub(crate) fn show(
     };
     let (target, leftover) =
         repo::select_active(config, &target_host, remote_flag, host_arg.is_some())?;
-    warn_leftover_local(leftover.as_deref());
+    warn_leftover_local(config, leftover.as_deref());
     if target.is_remote() {
         remote::ensure_rclone_on_path()?;
     }
@@ -89,7 +89,7 @@ fn run_rm(
 ) -> Result<ExitCode> {
     let host = manifest::host_name(config)?;
     let (target, leftover) = repo::select_active(config, &host, remote_flag, false)?;
-    warn_leftover_local(leftover.as_deref());
+    warn_leftover_local(config, leftover.as_deref());
     if target.is_remote() {
         remote::ensure_rclone_on_path()?;
     }

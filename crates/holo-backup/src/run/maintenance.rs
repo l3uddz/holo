@@ -466,10 +466,15 @@ fn copy_one_run(
     Ok(final_groups)
 }
 
-/// Classifies upload status for `local_run` against `remote_run` using the
-/// fast tag path when `local_run.apps.len()` matches `complete_apps`, and
-/// falling back to `/manifest.toml` when extra orphan app snapshots exist locally
-/// so planning, copying, confirmation, and `ls --all` always agree.
+/// Classifies upload status for `local_run` against `remote_run`.
+///
+/// Uses the fast tag path unless `local_run` has extra local orphan app
+/// snapshots (`local_run.apps.len() > complete_apps`). Runs with fewer local
+/// app snapshots than `complete_apps` are damaged/incomplete locally and never
+/// invoke manifest lookup. If reading the manifest fails for an orphan run,
+/// interrupts propagate and other errors warn and fall back to
+/// `UploadPlace::RemoteIncomplete` so one damaged run never blocks `ls --all`,
+/// other uploads, or retention.
 pub(crate) fn classify_upload_accurate(
     restic: &Restic,
     config: &Config,
@@ -478,23 +483,37 @@ pub(crate) fn classify_upload_accurate(
     remote_run: Option<&GroupedRun>,
     interrupt: Option<&Interrupt>,
 ) -> Result<UploadPlace> {
-    let needs_manifest = local_run.config.is_some()
+    let Some(remote) = remote_run else {
+        return Ok(UploadPlace::LocalOnly);
+    };
+    let has_extra_orphans = local_run.config.is_some()
         && local_run.config_tags.as_ref().is_some_and(|tags| {
-            tags.complete_apps > 0 && local_run.apps.len() != tags.complete_apps
+            tags.complete_apps > 0 && local_run.apps.len() > tags.complete_apps
         });
-    if !needs_manifest {
-        return Ok(repo::classify_upload(local_run, remote_run));
+    if !has_extra_orphans {
+        return Ok(repo::classify_upload(local_run, Some(remote)));
     }
     let Some(cfg) = local_run.config.as_ref() else {
-        return Ok(repo::classify_upload(local_run, remote_run));
+        return Ok(repo::classify_upload(local_run, Some(remote)));
     };
-    let authorized =
-        authorized_app_snapshots(restic, config, local_arg, local_run, &cfg.id, interrupt)?;
-    Ok(repo::classify_upload_apps(
-        local_run,
-        remote_run,
-        &authorized,
-    ))
+    match authorized_app_snapshots(restic, config, local_arg, local_run, &cfg.id, interrupt) {
+        Ok(authorized) => Ok(repo::classify_upload_apps(
+            local_run,
+            Some(remote),
+            &authorized,
+        )),
+        Err(err) => {
+            if let Some(interrupt) = interrupt {
+                interrupt.check()?;
+            }
+            warn!(
+                "could not read authorized apps for run {}: {}",
+                local_run.time,
+                crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+            );
+            Ok(UploadPlace::RemoteIncomplete)
+        }
+    }
 }
 
 fn authorized_app_snapshots<'a>(
@@ -596,13 +615,14 @@ fn confirmed_remote_runs(
 ) -> Result<Vec<RepoRun>> {
     let mut confirmed = Vec::new();
     for remote_run in remote_groups {
-        if !remote_run.is_published() {
+        if !remote_run.is_published() || remote_run.state() == repo::RunState::Incomplete {
             continue;
         }
         let synced = match local_groups
             .iter()
             .find(|local| local.host == remote_run.host && local.time == remote_run.time)
         {
+            Some(local_run) if local_run.state() == repo::RunState::Incomplete => true,
             Some(local_run) => {
                 classify_upload_accurate(
                     restic,

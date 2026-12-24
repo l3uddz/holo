@@ -85,9 +85,16 @@ impl Create<'_> {
         self.validate_policy()?;
         let restic = Restic::prepare(self.config, repo::cache_dir(), None, None)?;
         restic.ensure_static()?;
+        let password = restic.password();
+        let mask = |err: anyhow::Error| {
+            anyhow::anyhow!(
+                "{}",
+                crate::restic::sanitize(self.config, None, password, &format!("{err:#}"))
+            )
+        };
         let host_name = manifest::host_name(self.config)?;
         let (target, leftover) = repo::select_active(self.config, &host_name, false, false)?;
-        warn_leftover_local(leftover.as_deref());
+        warn_leftover_local(self.config, leftover.as_deref());
         let local_groups = read_local_groups_if_present(&restic, self.config, &target, None)?;
         if let Some(msg) = missing_config_message(
             &restic,
@@ -97,18 +104,22 @@ impl Create<'_> {
             &host_name,
             None,
         )? {
-            warn!("the run would fail: {msg}");
+            warn!(
+                "the run would fail: {}",
+                crate::restic::sanitize(self.config, None, password, &msg)
+            );
             return Ok(ExitCode::SUCCESS);
         }
         let _lock = BackupLock::take(self.config.path())?;
-        let host = prepare(self.config, true)?;
+        let host = prepare(self.config, true).map_err(mask)?;
         let base = if target.is_remote() {
             None
         } else {
-            Some(manifest::backup_dir(self.config)?)
+            Some(manifest::backup_dir(self.config).map_err(mask)?)
         };
         let plan = Plan::load(
             self.config,
+            password,
             host.data(),
             &self.args.addresses,
             &self.args.exclude,
@@ -116,7 +127,7 @@ impl Create<'_> {
         preview(
             self.config,
             self.version,
-            restic.password(),
+            password,
             &target,
             base.as_deref(),
             &local_groups,
@@ -142,7 +153,12 @@ impl Create<'_> {
             live: self.args.live,
             interrupt,
         };
-        let outcome = runner.execute(setup.manifest, &setup.resolved, notification.as_deref_mut());
+        let outcome = runner.execute(
+            &setup.staged,
+            setup.manifest,
+            &setup.resolved,
+            notification.as_deref_mut(),
+        );
         self.finish_backup_outcome(
             &setup.target,
             &setup.restic,
@@ -162,15 +178,15 @@ impl Create<'_> {
             "backup",
             repo::select_active(self.config, &host_name, false, false),
         )?;
-        warn_leftover_local(leftover.as_deref());
+        warn_leftover_local(self.config, leftover.as_deref());
         let restic = self.prepare_backup_restic(&target, interrupt)?;
         let local_groups = self.check_missing_config(&restic, &target, &host_name, interrupt)?;
         let lock = match lock {
             Some(lock) => lock,
             None => BackupLock::take(self.config.path())?,
         };
-        let (host, base, manifest, resolved) =
-            self.load_and_verify_plan(&target, &local_groups, interrupt)?;
+        let (host, base, staged, manifest, resolved) =
+            self.load_and_verify_plan(&restic, &target, &local_groups, interrupt)?;
         let existing_runs =
             self.prepare_target_repo(&restic, &target, &host_name, &manifest.time, interrupt)?;
         crate::restic::ensure_private_dir(restic.cache_dir())?;
@@ -183,6 +199,7 @@ impl Create<'_> {
             _lock: lock,
             host,
             base,
+            staged,
             target,
             restic,
             manifest,
@@ -243,27 +260,58 @@ impl Create<'_> {
                 Some(interrupt),
             ),
         )? {
-            anyhow::bail!("{msg}");
+            anyhow::bail!(
+                "{}",
+                crate::restic::sanitize(self.config, None, restic.password(), &msg)
+            );
         }
         Ok(local_groups)
     }
 
     fn load_and_verify_plan(
         &self,
+        restic: &Restic,
         target: &RepoTarget,
         local_groups: &[GroupedRun],
         interrupt: &Interrupt,
-    ) -> Result<(Host, Option<PathBuf>, Manifest, crate::apps::Resolved)> {
-        let host = interrupt.finish("backup", prepare(self.config, false))?;
+    ) -> Result<(
+        Host,
+        Option<PathBuf>,
+        crate::config_snapshot::StagedConfig,
+        Manifest,
+        crate::apps::Resolved,
+    )> {
+        let password = restic.password();
+        let mask_err = |err: anyhow::Error| {
+            anyhow::anyhow!(
+                "{}",
+                crate::restic::sanitize(self.config, None, password, &format!("{err:#}"))
+            )
+        };
+        let host = interrupt.finish("backup", prepare(self.config, false).map_err(mask_err))?;
         let base = if target.is_remote() {
             None
         } else {
-            Some(interrupt.finish("backup", manifest::backup_dir(self.config))?)
+            Some(interrupt.finish(
+                "backup",
+                manifest::backup_dir(self.config).map_err(mask_err),
+            )?)
         };
+        if let Some(base) = base.as_deref() {
+            interrupt.finish("backup", check_local_free_space(self.config, base))?;
+        }
+        // Stage config and registered stacks BEFORE `Plan::load` and Compose
+        // planning read stack roots or create temporary generated Compose files,
+        // so stack root, subdirectory, symlink, and file atime/mtime stay exact.
+        let staged = interrupt.finish(
+            "backup",
+            crate::config_snapshot::stage(self.config, password).map_err(mask_err),
+        )?;
         let plan = interrupt.finish(
             "backup",
             Plan::load(
                 self.config,
+                password,
                 host.data(),
                 &self.args.addresses,
                 &self.args.exclude,
@@ -272,19 +320,24 @@ impl Create<'_> {
         let time = interrupt.finish("backup", manifest::now())?;
         let mut manifest =
             interrupt.finish("backup", Manifest::new(self.config, self.version, time))?;
-        let resolved = interrupt.finish("backup", plan.resolve(self.config, &mut manifest))?;
+        let resolved =
+            interrupt.finish("backup", plan.resolve(self.config, password, &mut manifest))?;
         let prior = prior_host_state(self.config, target, local_groups, &manifest.host);
         interrupt.finish(
             "backup",
-            prior.check_app_data(&resolved, &manifest.data_dir),
+            prior
+                .check_app_data(&resolved, &manifest.data_dir)
+                .map_err(mask_err),
         )?;
-        if let Some(base) = base.as_deref() {
-            interrupt.finish("backup", check_local_free_space(self.config, base))?;
-            if !base.exists() {
-                interrupt.finish("backup", manifest::create_backup_dir(base))?;
-            }
+        if let Some(base) = base.as_deref()
+            && !base.exists()
+        {
+            interrupt.finish(
+                "backup",
+                manifest::create_backup_dir(base).map_err(mask_err),
+            )?;
         }
-        Ok((host, base, manifest, resolved))
+        Ok((host, base, staged, manifest, resolved))
     }
 
     fn prepare_target_repo(
@@ -381,6 +434,7 @@ struct BackupSetup {
     _lock: BackupLock,
     host: Host,
     base: Option<PathBuf>,
+    staged: crate::config_snapshot::StagedConfig,
     target: RepoTarget,
     restic: Restic,
     manifest: Manifest,
@@ -406,12 +460,13 @@ fn current_holo_exe() -> Result<PathBuf> {
         .context("find the holo executable")
 }
 
-pub(crate) fn warn_leftover_local(leftover: Option<&Path>) {
+pub(crate) fn warn_leftover_local(config: &Config, leftover: Option<&Path>) {
     if let Some(path) = leftover {
+        let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
+        let masked = crate::restic::sanitize(config, None, &env_pass, &path.display().to_string());
         warn!(
             "backup_keep_local is 0 so the remote repository is active, but a leftover local \
-             repository still exists at {}; inspect it with `--repo` or remove it when no longer needed",
-            path.display()
+             repository still exists at {masked}; inspect it with `--repo` or remove it when no longer needed"
         );
     }
 }
@@ -541,10 +596,13 @@ fn preview(
     live: bool,
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
-    let resolved = plan.resolve(config, &mut manifest)?;
+    let resolved = plan.resolve(config, password, &mut manifest)?;
     let prior = prior_host_state(config, target, local_groups, &manifest.host);
     if let Err(err) = prior.check_app_data(&resolved, &manifest.data_dir) {
-        warn!("the run would fail: {err}");
+        warn!(
+            "the run would fail: {}",
+            crate::restic::sanitize(config, None, password, &format!("{err:#}"))
+        );
         return Ok(preview_status(&manifest));
     }
     if target.is_remote() {
@@ -574,14 +632,14 @@ fn preview_apps(
     host: &Host,
     live: bool,
 ) -> Result<()> {
-    let snapshot = !apps.is_empty() && preview_mode(host, live);
+    let snapshot = !apps.is_empty() && preview_mode(config, password, host, live);
     let jobs = apps
         .iter()
         .map(|app| {
             let mode = if live {
                 BackupMode::Live
             } else {
-                mode_for(host, &app.source, snapshot)?
+                mode_for(config, password, host, &app.source, snapshot)?
             };
             Ok::<_, anyhow::Error>((app, mode))
         })
@@ -744,7 +802,7 @@ fn preview_status(manifest: &Manifest) -> ExitCode {
     }
 }
 
-fn preview_mode(host: &Host, live: bool) -> bool {
+fn preview_mode(config: &Config, password: &str, host: &Host, live: bool) -> bool {
     if live {
         note!("would read live data because --live was given");
         return false;
@@ -755,7 +813,10 @@ fn preview_mode(host: &Host, live: bool) -> bool {
             true
         }
         Err(reason) => {
-            note!("would stop containers per app: {reason}");
+            note!(
+                "would stop containers per app: {}",
+                crate::restic::sanitize(config, None, password, reason)
+            );
             false
         }
     }

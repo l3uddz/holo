@@ -35,11 +35,12 @@ pub(crate) struct Resolved {
 impl Plan {
     pub(crate) fn load(
         config: &Config,
+        password: &str,
         data: &Path,
         addresses: &[String],
         exclude: &[String],
     ) -> Result<Self> {
-        let mut apps = registered(config, data)?;
+        let mut apps = registered(config, password, data)?;
         select(&mut apps, addresses)?;
         let mut cli = Rules::default();
         cli.add(exclude.iter().cloned(), "--exclude")?;
@@ -51,15 +52,20 @@ impl Plan {
         })
     }
 
-    pub(crate) fn resolve(mut self, config: &Config, manifest: &mut Manifest) -> Result<Resolved> {
-        coverage(config, &self.data, &mut self.apps, manifest)?;
+    pub(crate) fn resolve(
+        mut self,
+        config: &Config,
+        password: &str,
+        manifest: &mut Manifest,
+    ) -> Result<Resolved> {
+        coverage(config, password, &self.data, &mut self.apps, manifest)?;
         let mut apps = Vec::new();
         let mut missing = Vec::new();
         for mut app in self.apps {
             if !selected(&app, self.addressed) {
                 continue;
             }
-            match has_data(&app, manifest) {
+            match has_data(config, password, &app, manifest) {
                 DataFolder::Present => {
                     app.rules.exclude.extend_from_slice(&self.cli.exclude);
                     apps.push(app);
@@ -128,22 +134,28 @@ enum DataFolder {
     Failed,
 }
 
-fn has_data(app: &App, manifest: &mut Manifest) -> DataFolder {
+fn mask(config: &Config, password: &str, text: &str) -> String {
+    crate::restic::sanitize(config, None, password, text)
+}
+
+fn has_data(config: &Config, password: &str, app: &App, manifest: &mut Manifest) -> DataFolder {
     let path = &app.source;
+    let display = mask(config, password, &path.display().to_string());
     let error = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => return DataFolder::Present,
         Ok(meta) if meta.is_symlink() => {
-            format!(
-                "{} is a link; holo backs up only real folders in data_dir",
-                path.display()
-            )
+            format!("{display} is a link; holo backs up only real folders in data_dir")
         }
-        Ok(_) => format!("{} is not a data folder", path.display()),
+        Ok(_) => format!("{display} is not a data folder"),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             note!("{} has no data folder", app.name);
             return DataFolder::Missing;
         }
-        Err(err) => format!("inspect {}: {err}", path.display()),
+        Err(err) => mask(
+            config,
+            password,
+            &format!("inspect {}: {err}", path.display()),
+        ),
     };
     warn!("app {} failed: {error}", app.name);
     let mut archive = Archive::new(
@@ -179,19 +191,25 @@ pub(crate) fn protect_stacks<'a>(
     Ok(())
 }
 
-fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
+fn registered(config: &Config, password: &str, data: &Path) -> Result<BTreeMap<String, App>> {
     let stacks = config.stacks();
     let mut apps = BTreeMap::new();
     for (stack, root) in stacks {
-        for service in view::backup_services(root)? {
+        for service in view::backup_services(root)
+            .map_err(|err| anyhow::anyhow!("{}", mask(config, password, &format!("{err:#}"))))?
+        {
             let name = service.name;
             let unsupported = name_error(&name).is_some();
             let source = data.join(&name);
             let rules = if unsupported {
                 Rules::default()
             } else {
-                protect_stacks(stacks, &name, &source)?;
-                Rules::read(&service.dir)?
+                protect_stacks(stacks, &name, &source).map_err(|err| {
+                    anyhow::anyhow!("{}", mask(config, password, &format!("{err:#}")))
+                })?;
+                Rules::read(&service.dir).map_err(|err| {
+                    anyhow::anyhow!("{}", mask(config, password, &format!("{err:#}")))
+                })?
             };
             let app = App {
                 name: name.clone(),
@@ -224,9 +242,17 @@ fn select(apps: &mut BTreeMap<String, App>, addresses: &[String]) -> Result<()> 
     Ok(())
 }
 
-fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manifest) -> Result<()> {
+fn coverage(
+    config: &Config,
+    password: &str,
+    data: &Path,
+    apps: &mut [App],
+    manifest: &mut Manifest,
+) -> Result<()> {
     let mut warnings = Coverage::default();
-    for stack in view::backup_view(config)? {
+    for stack in view::backup_view(config)
+        .map_err(|err| anyhow::anyhow!("{}", mask(config, password, &format!("{err:#}"))))?
+    {
         for service in stack.services.iter().filter(|service| !service.enabled) {
             note!(
                 "disabled service {}: labels aren't read; use backup.toml",
@@ -236,14 +262,19 @@ fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manif
         match stack.compose {
             Ok(services) => {
                 for service in &services {
-                    rules::apply_labels(service, &stack.name, data, apps)?;
-                    warnings.inspect(service, data, apps)?;
+                    rules::apply_labels(service, &stack.name, data, apps).map_err(|err| {
+                        anyhow::anyhow!("{}", mask(config, password, &format!("{err:#}")))
+                    })?;
+                    warnings.inspect(service, data, apps).map_err(|err| {
+                        anyhow::anyhow!("{}", mask(config, password, &format!("{err:#}")))
+                    })?;
                 }
             }
             Err(err) => {
                 warn!(
-                    "could not resolve stack {}: {err:#}; only backup.toml rules apply",
-                    stack.name
+                    "could not resolve stack {}: {}; only backup.toml rules apply",
+                    stack.name,
+                    mask(config, password, &format!("{err:#}"))
                 );
                 if let Some(record) = manifest
                     .stacks
@@ -255,8 +286,8 @@ fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manif
             }
         }
     }
-    warnings.report();
-    unregistered(data, apps)?;
+    warnings.report(config, password);
+    unregistered(config, password, data, apps)?;
     Ok(())
 }
 
@@ -277,21 +308,34 @@ impl Coverage {
         Ok(())
     }
 
-    fn report(self) {
+    fn report(self, config: &Config, password: &str) {
         for volume in self.volumes {
-            warn!("named volume {volume} is not backed up");
+            warn!(
+                "named volume {} is not backed up",
+                mask(config, password, &volume)
+            );
         }
         for bind in self.binds {
-            warn!("bind source {} is outside every app folder", bind.display());
+            warn!(
+                "bind source {} is outside every app folder",
+                mask(config, password, &bind.display().to_string())
+            );
         }
     }
 }
 
-fn unregistered(data: &Path, apps: &[App]) -> Result<()> {
+fn unregistered(config: &Config, password: &str, data: &Path, apps: &[App]) -> Result<()> {
     let entries = match fs::read_dir(data) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", data.display())),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "read {}",
+                    mask(config, password, &data.display().to_string())
+                )
+            });
+        }
     };
     let mut names = Vec::new();
     for entry in entries {
@@ -307,10 +351,13 @@ fn unregistered(data: &Path, apps: &[App]) -> Result<()> {
     }
     if !names.is_empty() {
         names.sort();
-        let names: Vec<_> = names.iter().map(|name| name.to_string_lossy()).collect();
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| mask(config, password, &name.to_string_lossy()))
+            .collect();
         note!(
             "folders in {} with no registered service, not backed up: {}",
-            data.display(),
+            mask(config, password, &data.display().to_string()),
             names.join(", ")
         );
     }

@@ -135,12 +135,15 @@ pub(crate) fn verify_cmd(
         None => manifest::host_name(config)?,
     };
     let (target, leftover) = repo::select_active(config, &target_host, remote, host_arg.is_some())?;
-    warn_leftover_local(leftover.as_deref());
+    warn_leftover_local(config, leftover.as_deref());
     if target.is_remote() {
         ensure_rclone_on_path()?;
     }
     let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
-    step!("verifying backup repository {}", target.restic_arg());
+    step!(
+        "verifying backup repository {}",
+        crate::restic::sanitize(config, None, restic.password(), &target.restic_arg())
+    );
     let res = repo::validate_existing(&restic, config, &target, &interrupt).and_then(|_| {
         restic.check(
             config,
@@ -166,7 +169,7 @@ pub(crate) fn prune_cmd(
     let interrupt = Interrupt::new(config)?;
     let host = manifest::host_name(config)?;
     let (target, leftover) = repo::select_active(config, &host, remote, false)?;
-    warn_leftover_local(leftover.as_deref());
+    warn_leftover_local(config, leftover.as_deref());
     if target.is_remote() {
         ensure_rclone_on_path()?;
     }
@@ -176,7 +179,10 @@ pub(crate) fn prune_cmd(
         None
     };
     let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
-    step!("pruning backup repository {}", target.restic_arg());
+    step!(
+        "pruning backup repository {}",
+        crate::restic::sanitize(config, None, restic.password(), &target.restic_arg())
+    );
     let output = interrupt.finish(
         "prune",
         repo::validate_existing(&restic, config, &target, &interrupt).and_then(|exists| {
@@ -234,7 +240,7 @@ pub(crate) fn ls_cmd(
         return ls_all(config, &host, json);
     }
     let (target, leftover) = repo::select_active(config, &host, remote, host_arg.is_some())?;
-    warn_leftover_local(leftover.as_deref());
+    warn_leftover_local(config, leftover.as_deref());
     if target.is_remote() {
         ensure_rclone_on_path()?;
     }

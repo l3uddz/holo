@@ -1105,22 +1105,42 @@ mod tests {
         assert!(signaled.contains("holo-helper-exec-race"));
         assert_eq!(calls, 1);
 
-        let clear_state = Arc::clone(&state);
+        // Keep helper alive past multiple `resignal_after` intervals to prove
+        // the follow-up SIGINT is sent exactly once (not repeated every tick).
         wait_for_restic_exit_with(
             &state,
-            Duration::from_secs(2),
+            Duration::from_millis(220),
             Duration::from_millis(20),
             Duration::from_millis(60),
             &mut signaled,
             |name| {
                 assert_eq!(name, "holo-helper-exec-race");
                 calls += 1;
-                // Second SIGINT reaches Restic and causes clean exit before grace expires.
-                clear_state.children.lock().unwrap().remove(name);
                 true
             },
         );
         assert_eq!(calls, 2);
+        assert!(has_active_graceful_restic(&state));
+
+        // Also confirm that when the follow-up SIGINT terminates the helper,
+        // `wait_for_restic_exit_with` exits immediately before the grace deadline.
+        let mut signaled2 = BTreeSet::from(["holo-helper-exec-race".to_owned()]);
+        let mut calls2 = 1usize;
+        let clear_state = Arc::clone(&state);
+        wait_for_restic_exit_with(
+            &state,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+            &mut signaled2,
+            |name| {
+                assert_eq!(name, "holo-helper-exec-race");
+                calls2 += 1;
+                clear_state.children.lock().unwrap().remove(name);
+                true
+            },
+        );
+        assert_eq!(calls2, 2);
         assert!(!has_active_graceful_restic(&state));
     }
 }

@@ -2185,11 +2185,21 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
         .unwrap();
     }
 
+    let stack_root = fx.path("stack");
     let secret_file = fx.path(&format!(
         "stack/alpha/sample-secret-value-{RESTIC_PASS}.txt"
     ));
     fs::write(&secret_file, "secret").unwrap();
     fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o000)).unwrap();
+    // Stamp the registered stack root itself AFTER all setup writes so we prove
+    // planning + Compose resolution never clobber root atime/mtime before staging.
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        &stack_root,
+        &stamped,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
 
     let out = fx.create_at(FIRST_RUN).output().unwrap();
     fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o644)).unwrap();
@@ -2206,13 +2216,13 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
     assert!(!create_stderr.contains(RESTIC_PASS), "{create_stderr}");
 
     // Restoring stack must preserve 0660 mode and both atime and mtime for
-    // regular files, directories, and symlinks.
-    fs::remove_dir_all(fx.path("stack")).unwrap();
+    // the stack root, regular files, directories, and symlinks.
+    fs::remove_dir_all(&stack_root).unwrap();
     fx.holo()
         .args(["restore", FIRST_RUN, "--config", "--overwrite-config"])
         .assert()
         .success();
-    assert_stack_metadata_preserved(&shared, &sub_dir, &link_path);
+    assert_stack_metadata_preserved(&stack_root, &shared, &sub_dir, &link_path);
 
     // Rotate TOKEN and fail ONLY `dump ... /config/env.toml`: `backup show` must fail closed.
     fx.write(
@@ -2238,12 +2248,22 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
     );
 }
 
-fn assert_stack_metadata_preserved(shared: &Path, sub_dir: &Path, link_path: &Path) {
+fn assert_stack_metadata_preserved(
+    stack_root: &Path,
+    shared: &Path,
+    sub_dir: &Path,
+    link_path: &Path,
+) {
     use std::os::unix::fs::MetadataExt as _;
 
     let restored_meta = fs::metadata(shared).unwrap();
     assert_eq!(restored_meta.permissions().mode() & 0o777, 0o660);
-    for (label, p) in [("file", shared), ("dir", sub_dir), ("symlink", link_path)] {
+    for (label, p) in [
+        ("root", stack_root),
+        ("file", shared),
+        ("dir", sub_dir),
+        ("symlink", link_path),
+    ] {
         let meta = fs::symlink_metadata(p).unwrap();
         assert_eq!(meta.atime(), 1_700_000_000, "{label} atime");
         assert_eq!(meta.mtime(), 1_710_000_000, "{label} mtime");
@@ -2509,12 +2529,23 @@ exec "{}" "$@"
 fn dry_run_and_rclone_probe_mask_stored_and_env_only_secrets() {
     let fx = Fixture::new();
     fx.app("alpha");
+    assert_dry_run_masks_env_password(&fx);
+    assert_rclone_probe_and_raced_fifo_mask_stored_secrets(&fx);
+}
 
-    // Dry-run masks env-only RESTIC_PASSWORD in BOTH --exclude and data_dir paths.
+fn assert_dry_run_masks_env_password(fx: &Fixture) {
+    // Dry-run masks env-only RESTIC_PASSWORD across --exclude, data_dir paths,
+    // unregistered-folder diagnostics, symlinked app errors, and missing-data warnings.
     let env_only_pw = "env-only-restic-secret-99";
     let secret_data = fx.path(&format!("apps-{env_only_pw}"));
     fs::create_dir_all(secret_data.join("alpha")).unwrap();
     fs::write(secret_data.join("alpha/data.txt"), "ok").unwrap();
+    fs::create_dir_all(secret_data.join(format!("unregistered-{env_only_pw}"))).unwrap();
+    fx.write(
+        "stack/linked/compose.yml",
+        "services:\n  linked:\n    image: alpine:3\n",
+    );
+    std::os::unix::fs::symlink(secret_data.join("alpha"), secret_data.join("linked")).unwrap();
     fx.write("config/env.toml", "TOKEN = \"sample-secret-value\"\n");
     let dry = fx
         .holo()
@@ -2523,11 +2554,51 @@ fn dry_run_and_rclone_probe_mask_stored_and_env_only_secrets() {
         .env("RESTIC_PASSWORD", env_only_pw)
         .output()
         .unwrap();
-    assert!(dry.status.success());
+    assert_eq!(dry.status.code(), Some(1));
     let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry_err.contains("with no registered service"), "{dry_err}");
+    assert!(dry_err.contains("is a link"), "{dry_err}");
     assert!(!dry_err.contains(env_only_pw), "{dry_err}");
     assert!(dry_err.contains("********"), "{dry_err}");
 
+    // Missing-data dry-run safeguard warning also masks env-only RESTIC_PASSWORD.
+    assert_missing_data_dry_run_masks_env_password(fx, &secret_data, env_only_pw);
+}
+
+fn assert_missing_data_dry_run_masks_env_password(
+    fx: &Fixture,
+    secret_data: &Path,
+    env_only_pw: &str,
+) {
+    fs::remove_dir_all(fx.path("stack/linked")).unwrap();
+    fs::remove_file(secret_data.join("linked")).unwrap();
+    let seed = fx
+        .create_at(FIRST_RUN)
+        .env("HOLO_DATA_DIR", secret_data)
+        .env("RESTIC_PASSWORD", env_only_pw)
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    fs::remove_dir_all(secret_data.join("alpha")).unwrap();
+    let missing_dry = fx
+        .holo()
+        .args(["backup", "create", "--dry-run"])
+        .env("HOLO_DATA_DIR", secret_data)
+        .env("RESTIC_PASSWORD", env_only_pw)
+        .output()
+        .unwrap();
+    assert!(missing_dry.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_dry.stderr);
+    assert!(missing_err.contains("the run would fail:"), "{missing_err}");
+    assert!(!missing_err.contains(env_only_pw), "{missing_err}");
+    fs::remove_dir_all(fx.local_repo()).unwrap();
+}
+
+fn assert_rclone_probe_and_raced_fifo_mask_stored_secrets(fx: &Fixture) {
     // Verbose upload masks stored secrets echoed in rclone config probe stderr.
     let upload_probe = fx
         .remote()
@@ -2657,37 +2728,53 @@ fn raced_non_utf8_exclude_fails_closed_and_never_uploads_excluded_file() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let fx = Fixture::new();
-    fx.app("alpha");
-    fx.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
-    let out = fx
-        .remote_create_at(FIRST_RUN)
-        .arg("--live")
-        .env(
-            "HOLO_TEST_RACE_FILE",
-            OsStr::from_bytes(b"omit\xff.tmp:excluded-bytes"),
-        )
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let show = show_run_json(&fx, FIRST_RUN);
-    assert_eq!(show["state"], "failed: 1");
-    assert!(archive_by_name(&show, "alpha")["snapshot_id"].is_null());
+    for pattern in ["*.tmp", "omit?.tmp", "omit[!a].tmp"] {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.write(
+            "stack/alpha/backup.toml",
+            &format!("exclude = [\"{pattern}\"]\n"),
+        );
+        let out = fx
+            .remote_create_at(FIRST_RUN)
+            .arg("--live")
+            .env(
+                "HOLO_TEST_RACE_FILE",
+                OsStr::from_bytes(b"omit\xff.tmp:excluded-bytes"),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "pattern {pattern} should fail closed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let show = show_run_json(&fx, FIRST_RUN);
+        assert_eq!(show["state"], "failed: 1", "pattern {pattern}");
+        assert!(
+            archive_by_name(&show, "alpha")["snapshot_id"].is_null(),
+            "pattern {pattern}"
+        );
 
-    // Neither local nor remote repository may contain any kind:app snapshot with omit\xff.tmp.
-    for repo in [fx.local_repo(), fx.remote_repo("host")] {
-        let snaps: serde_json::Value =
-            serde_json::from_str(&fx.restic_raw(&repo, &["snapshots", "--json"])).unwrap();
-        let has_app = snaps.as_array().is_some_and(|arr| {
-            arr.iter().any(|s| {
-                s["tags"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t == "kind:app")
-            })
-        });
-        assert!(!has_app, "excluded non-UTF-8 snapshot survived in {repo:?}");
+        // Neither local nor remote repository may contain any kind:app snapshot with omit\xff.tmp.
+        for repo in [fx.local_repo(), fx.remote_repo("host")] {
+            let snaps: serde_json::Value =
+                serde_json::from_str(&fx.restic_raw(&repo, &["snapshots", "--json"])).unwrap();
+            let has_app = snaps.as_array().is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t == "kind:app")
+                })
+            });
+            assert!(
+                !has_app,
+                "excluded non-UTF-8 snapshot for pattern {pattern} survived in {repo:?}"
+            );
+        }
     }
 }
 
@@ -2795,4 +2882,128 @@ exec "{}" "$@"
     )
     .unwrap();
     assert_eq!(all["runs"][0]["place"], "local+remote");
+}
+
+#[test]
+fn missing_local_app_does_not_abort_ls_or_sync_and_complete_orphan_uses_manifest() {
+    assert_missing_local_app_keeps_ls_and_sync_working();
+    assert_complete_run_with_extra_orphan_uses_manifest_fallback();
+}
+
+fn assert_missing_local_app_keeps_ls_and_sync_working() {
+    // Damaged local run (missing one of two app snapshots) must keep `ls --all`,
+    // subsequent `backup create` sync/retention, and `backup upload` working.
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.create_at(FIRST_RUN).assert().success();
+    let local_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.local_repo(), &["snapshots", "--json"])).unwrap();
+    let beta_id = local_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "app:beta")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.restic_raw(&fx.local_repo(), &["forget", &beta_id]);
+
+    let ls_all_empty = fx
+        .remote()
+        .args(["backup", "ls", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ls_all_empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls_all_empty.stderr)
+    );
+    let parsed_empty: serde_json::Value = serde_json::from_slice(&ls_all_empty.stdout).unwrap();
+    assert_eq!(parsed_empty["runs"][0]["name"], FIRST_RUN);
+    assert_eq!(parsed_empty["runs"][0]["state"], "incomplete");
+    assert_eq!(parsed_empty["runs"][0]["place"], "local");
+
+    fx.remote_create_at(SECOND_RUN).assert().success();
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
+    let ls_after: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(ls_after["runs"][0]["name"], SECOND_RUN);
+    assert_eq!(ls_after["runs"][0]["place"], "local+remote");
+}
+
+fn assert_complete_run_with_extra_orphan_uses_manifest_fallback() {
+    // Extra local orphan app snapshot beside a published `complete_apps:1` run
+    // exercises the manifest.toml fallback in `classify_upload_accurate`.
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    fx2.create_at(FIRST_RUN).assert().success();
+    fx2.restic_raw(
+        &fx2.local_repo(),
+        &[
+            "backup",
+            &fx2.path("apps/alpha").display().to_string(),
+            "--host",
+            "host",
+            "--tag",
+            "holo",
+            "--tag",
+            &format!("run:{FIRST_RUN}"),
+            "--tag",
+            "kind:app",
+            "--tag",
+            "app:beta",
+            "--tag",
+            "stack:media",
+            "--tag",
+            "mode:stopped",
+        ],
+    );
+    fx2.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
+    fx2.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
+    let all2: serde_json::Value = serde_json::from_slice(
+        &fx2.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(all2["runs"][0]["place"], "local+remote");
+    let remote_snaps: serde_json::Value =
+        serde_json::from_str(&fx2.restic_raw(&fx2.remote_repo("host"), &["snapshots", "--json"]))
+            .unwrap();
+    let has_orphan_beta = remote_snaps.as_array().unwrap().iter().any(|s| {
+        s["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "app:beta")
+    });
+    assert!(!has_orphan_beta, "orphan beta snapshot was uploaded");
 }

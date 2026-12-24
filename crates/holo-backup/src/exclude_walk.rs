@@ -405,7 +405,7 @@ fn classify_raced_node<'a>(
 ) -> bool {
     let rel = node.path.strip_prefix(prefix).unwrap_or(&node.path);
     let is_dir = node.kind == "dir";
-    let ignored = exclude.matched(rel, is_dir).is_ignore();
+    let ignored = matches_raced_exclude(exclude, rel, is_dir);
     let is_special = matches!(node.kind.as_str(), "fifo" | "dev" | "chardev" | "socket");
     if ignored && is_dir {
         excluded_dirs.push(node.path.clone());
@@ -430,6 +430,34 @@ fn classify_raced_node<'a>(
         kept_siblings.push(name.to_owned());
         true
     }
+}
+
+fn matches_raced_exclude(exclude: &Gitignore, rel: &str, is_dir: bool) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if exclude.matched(rel, is_dir).is_ignore() {
+        return true;
+    }
+    if !rel.contains('\u{FFFD}') {
+        return false;
+    }
+    // `restic ls --json` replaces each invalid UTF-8 byte with U+FFFD (3 bytes
+    // in UTF-8), which can defeat byte-sensitive patterns like `omit?.tmp` or
+    // `omit[!a].tmp`. Re-test with each U+FFFD mapped back to one raw invalid
+    // byte (0xff) so raced non-UTF-8 exclusions always enter rewrite and fail
+    // closed on post-rewrite verification.
+    let mut probe = Vec::with_capacity(rel.len());
+    let mut remaining = rel;
+    while let Some(idx) = remaining.find('\u{FFFD}') {
+        probe.extend_from_slice(&remaining.as_bytes()[..idx]);
+        probe.push(0xff);
+        remaining = &remaining[idx + '\u{FFFD}'.len_utf8()..];
+    }
+    probe.extend_from_slice(remaining.as_bytes());
+    exclude
+        .matched(Path::new(OsStr::from_bytes(&probe)), is_dir)
+        .is_ignore()
 }
 
 fn emit_raced_patterns(
@@ -959,5 +987,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err2.contains("non-UTF-8 sibling"), "{err2}");
+    }
+
+    #[test]
+    fn find_raced_excludes_matches_byte_sensitive_patterns_on_lossy_non_utf8_names() {
+        let nodes = vec![
+            LsNode {
+                path: "/apps/alpha".to_owned(),
+                kind: "dir".to_owned(),
+            },
+            LsNode {
+                path: "/apps/alpha/omit\u{FFFD}.tmp".to_owned(),
+                kind: "file".to_owned(),
+            },
+            LsNode {
+                path: "/apps/alpha/cache\u{FFFD}".to_owned(),
+                kind: "dir".to_owned(),
+            },
+            LsNode {
+                path: "/apps/alpha/cache\u{FFFD}/secret.txt".to_owned(),
+                kind: "file".to_owned(),
+            },
+            LsNode {
+                path: "/apps/alpha/keep.txt".to_owned(),
+                kind: "file".to_owned(),
+            },
+        ];
+
+        for pattern in ["omit?.tmp", "omit[!a].tmp"] {
+            let rules = matcher([pattern]).unwrap();
+            let found = find_raced_excludes("/apps/alpha", &nodes, &rules).unwrap();
+            assert_eq!(
+                found.patterns,
+                vec!["/apps/alpha/omit\u{FFFD}.tmp".to_owned()],
+                "pattern {pattern} should match lossy non-UTF-8 node"
+            );
+        }
+
+        let dir_rules = matcher(["cache?/"]).unwrap();
+        let found_dir = find_raced_excludes("/apps/alpha", &nodes, &dir_rules).unwrap();
+        assert_eq!(
+            found_dir.patterns,
+            vec!["/apps/alpha/cache\u{FFFD}/*".to_owned()]
+        );
     }
 }
