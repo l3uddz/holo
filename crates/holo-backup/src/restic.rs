@@ -1822,17 +1822,32 @@ pub(crate) fn stream_backup_json(
     reader: impl std::io::Read,
     progress: Option<&Progress>,
 ) -> BackupResult {
+    stream_backup_json_with(reader, |total, done| {
+        if let Some(progress) = progress {
+            progress.set_total(total);
+            if let Some(done) = done {
+                progress.set(done);
+            }
+        }
+    })
+}
+
+fn stream_backup_json_with(
+    reader: impl std::io::Read,
+    mut on_progress: impl FnMut(Total, Option<u64>),
+) -> BackupResult {
     let mut state = BackupResult {
         exit_code: 0,
         snapshot_id: None,
         summary: SnapshotSummary::default(),
         errors: Vec::new(),
     };
+    let mut scan_finished = false;
     for line in BufReader::new(reader)
         .lines()
         .map_while(std::result::Result::ok)
     {
-        consume_backup_line(&line, progress, &mut state);
+        consume_backup_line(&line, &mut scan_finished, &mut on_progress, &mut state);
     }
     state
 }
@@ -1885,15 +1900,21 @@ fn extract_error_record(val: &serde_json::Value) -> BackupErrorRecord {
     BackupErrorRecord { item, message }
 }
 
-fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut BackupResult) {
+fn consume_backup_line(
+    line: &str,
+    scan_finished: &mut bool,
+    on_progress: &mut impl FnMut(Total, Option<u64>),
+    state: &mut BackupResult,
+) {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
     };
     match val["message_type"].as_str() {
         Some("status") => {
-            if let Some(progress) = progress {
-                update_progress(&val, "bytes_done", "total_bytes", progress);
-            }
+            on_progress(
+                backup_progress_total(&val, scan_finished),
+                val["bytes_done"].as_u64(),
+            );
         }
         Some("error") => {
             state.errors.push(extract_error_record(&val));
@@ -1908,6 +1929,19 @@ fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut Back
         }
         _ => {}
     }
+}
+
+fn backup_progress_total(val: &serde_json::Value, scan_finished: &mut bool) -> Total {
+    if val["seconds_remaining"].as_u64().is_some_and(|s| s > 0) {
+        *scan_finished = true;
+    }
+    if !*scan_finished {
+        return Total::Unknown;
+    }
+    val["total_bytes"]
+        .as_u64()
+        .filter(|&bytes| bytes > 0)
+        .map_or(Total::Unknown, Total::Exact)
 }
 
 fn consume_restore_line(line: &str, progress: Option<&Progress>) {
@@ -2827,5 +2861,32 @@ mod tests {
         assert!(primary.ends_with(VERBOSE_HINT_SUFFIX), "{primary}");
         assert!(!primary.contains("NOTICE:"), "{primary}");
         assert_eq!(sanitize(&config, None, "", &primary), primary);
+    }
+
+    #[test]
+    fn backup_progress_latches_total_only_after_scan_finishes() {
+        let stream = concat!(
+            r#"{"message_type":"status","total_bytes":7838315315,"bytes_done":1024}"#,
+            "\n",
+            r#"{"message_type":"status","total_bytes":7838315315,"bytes_done":2048,"seconds_remaining":0}"#,
+            "\n",
+            r#"{"message_type":"status","total_bytes":314928000000,"bytes_done":4096,"seconds_remaining":42}"#,
+            "\n",
+            r#"{"message_type":"status","total_bytes":314928000000,"bytes_done":8192}"#,
+            "\n",
+        );
+        let mut observed = Vec::new();
+        let _ = stream_backup_json_with(stream.as_bytes(), |total, done| {
+            observed.push((total, done));
+        });
+        assert_eq!(
+            observed,
+            vec![
+                (Total::Unknown, Some(1024)),
+                (Total::Unknown, Some(2048)),
+                (Total::Exact(314_928_000_000), Some(4096)),
+                (Total::Exact(314_928_000_000), Some(8192)),
+            ]
+        );
     }
 }

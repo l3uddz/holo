@@ -1264,10 +1264,12 @@ fn assert_prune_output_phrasing(fx: &Fixture) {
     assert!(dry_prune.status.success(), "{dry_err}");
     assert!(
         dry_err.contains("checking prune plan for backup repository")
-            && dry_err.contains("prune dry run:")
+            && dry_err.contains("prune dry run: nothing to free,")
+            && dry_err.contains("stored")
+            && !dry_err.contains("to repack:")
             && !dry_err.contains("pruning backup repository")
             && !dry_err.contains("pruned repository"),
-        "prune --dry-run must report dry-run phrasing, not mutating wording:\n{dry_err}"
+        "prune --dry-run must report normalized dry-run summary, not raw/mutating wording:\n{dry_err}"
     );
     let dry_ops = fs::read_to_string(&ops_log).unwrap();
     assert!(
@@ -1293,9 +1295,11 @@ fn assert_prune_output_phrasing(fx: &Fixture) {
     assert!(real_prune.status.success(), "{real_err}");
     assert!(
         real_err.contains("pruning backup repository")
-            && real_err.contains("pruned repository")
+            && real_err.contains("pruned repository: nothing to free,")
+            && real_err.contains("stored")
+            && !real_err.contains("to repack:")
             && !real_err.contains("prune dry run"),
-        "real prune must report pruning/pruned wording:\n{real_err}"
+        "real prune must report normalized pruned summary:\n{real_err}"
     );
     let real_ops = fs::read_to_string(&ops_log).unwrap();
     assert!(
@@ -6387,6 +6391,190 @@ fn assert_single_hint(stderr: &str, expected: &str) {
         "expected line ending with `{expected}`, got `{}`",
         hint_lines[0]
     );
+}
+
+#[test]
+fn restore_dry_run_prints_plan_with_sizes_before_space_error_and_real_restore_writes_nothing() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.app("big");
+    fs::write(fx.path("apps/alpha/data.txt"), vec![b'a'; 4096]).unwrap();
+    fs::write(fx.path("apps/beta/data.txt"), vec![b'b'; 4096]).unwrap();
+    fs::write(fx.path("apps/big/data.txt"), vec![b'x'; 12_288]).unwrap();
+    fx.create_at(FIRST_RUN).assert().success();
+
+    // Combined apps exceed free space, though each fits individually.
+    let combined_err = run_failing_restore(
+        &fx,
+        "6000",
+        &["restore", "latest", "alpha", "beta", "--apps", "--dry-run"],
+    );
+    assert_plan_before_space_error(&combined_err, &["restore alpha (", "restore beta ("]);
+    assert!(
+        combined_err.contains("restore one app at a time with --discard-old")
+            && !combined_err.contains("--config"),
+        "{combined_err}"
+    );
+
+    // One live app alone exceeds free space alongside a smaller app.
+    let big_err = run_failing_restore(
+        &fx,
+        "6000",
+        &["restore", "latest", "alpha", "big", "--apps", "--dry-run"],
+    );
+    assert_plan_before_space_error(&big_err, &["restore alpha (", "restore big (12.0 KiB)"]);
+    assert!(
+        big_err.contains("big (12.0 KiB) exceeds free space")
+            && big_err.contains("restore other apps separately")
+            && big_err.contains("move the live folder to another filesystem"),
+        "{big_err}"
+    );
+
+    // Real restore fails before writing config, stacks, or live app data.
+    let cfg = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    let modified_cfg = format!("backup_keep_local = 5\n{cfg}");
+    fx.write("config/config.toml", &modified_cfg);
+    fx.write(
+        "stack/alpha/compose.yml",
+        "# live stack sentinel\nservices: {}\n",
+    );
+    fx.write("apps/alpha/data.txt", "live app sentinel\n");
+    let real_err = run_failing_restore(&fx, "10", &["restore", "latest", "--overwrite-config"]);
+    assert!(
+        real_err.contains("not enough free space in data_dir"),
+        "{real_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("config/config.toml")).unwrap(),
+        modified_cfg,
+        "real restore must fail on free space before writing config.toml"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("stack/alpha/compose.yml")).unwrap(),
+        "# live stack sentinel\nservices: {}\n",
+        "real restore must not touch stack files when space check fails"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("apps/alpha/data.txt")).unwrap(),
+        "live app sentinel\n",
+        "real restore must not touch live app data when space check fails"
+    );
+    let has_replaced = fs::read_dir(fx.path("config"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".replaced-"));
+    assert!(
+        !has_replaced,
+        "real restore must not create config.toml.replaced-* when space check fails"
+    );
+
+    // Differing current `data_dir` or unregistered stacks require `--config` first.
+    assert_config_first_space_hints(&fx);
+
+    // Without live folders, hints omit `--discard-old` and live-folder advice.
+    assert_absent_live_space_hints(&fx);
+}
+
+fn assert_config_first_space_hints(fx: &Fixture) {
+    let root = fx.0.root().display();
+    let orig_cfg = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    let other_apps = fx.path("other-apps");
+    fs::create_dir_all(&other_apps).unwrap();
+    // Same registered stack, different current `data_dir`: full preview plans
+    // against archived `data_dir`, so per-app restores need `--config` first.
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{root}/other-apps\"\n\
+             backup_dir = \"{root}/backups\"\n\
+             [stacks]\n\
+             media = \"{root}/stack\"\n"
+        ),
+    );
+    let diff_dir = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "--overwrite-config", "--dry-run"],
+    );
+    assert!(
+        diff_dir.contains("restore config first with --config"),
+        "differing data_dir must require --config first:\n{diff_dir}"
+    );
+
+    // Same `data_dir`, unregistered stack: per-app restores also need `--config` first.
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{root}/apps\"\n\
+             backup_dir = \"{root}/backups\"\n"
+        ),
+    );
+    let unregistered = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "--overwrite-config", "--dry-run"],
+    );
+    assert!(
+        unregistered.contains("restore config first with --config"),
+        "unregistered stack must require --config first:\n{unregistered}"
+    );
+    fx.write("config/config.toml", &orig_cfg);
+}
+
+fn assert_absent_live_space_hints(fx: &Fixture) {
+    for app in ["alpha", "beta", "big"] {
+        fs::remove_dir_all(fx.path(&format!("apps/{app}"))).unwrap();
+    }
+    let no_live_combined = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "alpha", "beta", "--apps", "--dry-run"],
+    );
+    assert!(
+        no_live_combined.contains("free space in data_dir first")
+            && !no_live_combined.contains("--discard-old"),
+        "{no_live_combined}"
+    );
+    let no_live_big = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "big", "--apps", "--dry-run"],
+    );
+    assert!(
+        no_live_big.contains("big (12.0 KiB) exceeds free space")
+            && no_live_big.contains("free space in data_dir first")
+            && !no_live_big.contains("live folder"),
+        "{no_live_big}"
+    );
+}
+
+fn run_failing_restore(fx: &Fixture, free_space: &str, args: &[&str]) -> String {
+    let out = fx
+        .holo()
+        .env("HOLO_TEST_FREE_SPACE", free_space)
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    err
+}
+
+fn assert_plan_before_space_error(stderr: &str, plan_markers: &[&str]) {
+    let err_pos = stderr.find("not enough free space in data_dir");
+    assert!(err_pos.is_some(), "missing space error:\n{stderr}");
+    let err_pos = err_pos.unwrap();
+    for marker in plan_markers {
+        let pos = stderr.find(marker);
+        assert!(pos.is_some(), "missing `{marker}`:\n{stderr}");
+        assert!(
+            pos.unwrap() < err_pos,
+            "`{marker}` appeared after error:\n{stderr}"
+        );
+    }
 }
 
 fn ls_all_json(fx: &Fixture) -> serde_json::Value {

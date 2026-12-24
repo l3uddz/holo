@@ -299,12 +299,18 @@ holo SHALL never follow symbolic links outside the staging directory while resto
 
 ### Requirement: Restore dry run
 
-With `--dry-run`, `holo restore` SHALL run every check, then print what it would write, skip, refuse and move aside and the containers it would stop. It SHALL report stale snapshots and leave the config, app data, containers, and snapshots untouched.
+With `--dry-run`, `holo restore` SHALL run every check, then print what it would write, skip, refuse and move aside (including each app's size) and the containers it would stop. When `data_dir` lacks free space, `--dry-run` SHALL print the plan before reporting the shortfall and exiting 1. It SHALL report stale snapshots and leave the config, app data, containers, and snapshots untouched.
 
 #### Scenario: Plan only
 
 - **WHEN** the user runs `holo restore latest --dry-run`
 - **THEN** holo prints the plan, stops no container, and writes no restored file
+
+#### Scenario: Dry run reports shortfall after printing the plan
+
+- **GIVEN** `data_dir` has less free space than the selected apps need
+- **WHEN** the user runs `holo restore latest --dry-run`
+- **THEN** holo prints each app's restore plan and size, reports the shortfall with a recovery hint, and exits with 1
 
 ### Requirement: Deploy hint
 

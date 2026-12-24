@@ -272,18 +272,44 @@ pub(crate) fn prune_cmd(
 }
 
 fn report_prune_result(output: &str, dry_run: bool) {
-    match (dry_run, extract_prune_summary(output)) {
-        (true, Some(summary_line)) => done!("prune dry run: {summary_line}"),
+    match (dry_run, format_prune_summary(output, dry_run)) {
+        (true, Some(summary)) => done!("prune dry run: {summary}"),
         (true, None) => done!("prune dry run finished"),
-        (false, Some(summary_line)) => done!("pruned repository: {summary_line}"),
+        (false, Some(summary)) => done!("pruned repository: {summary}"),
         (false, None) => done!("pruned repository"),
     }
 }
 
-fn extract_prune_summary(output: &str) -> Option<&str> {
-    output.lines().map(str::trim).find(|line| {
-        line.contains("to repack") || line.contains("freed") || line.contains("total size")
+fn format_prune_summary(output: &str, dry_run: bool) -> Option<String> {
+    let freed = parse_prune_size(output, "total prune:")?;
+    let remaining = parse_prune_size(output, "remaining:")?;
+    let repack = parse_prune_size(output, "to repack:").filter(|s| !is_zero_size(s));
+    if is_zero_size(&freed) && repack.is_none() {
+        return Some(format!("nothing to free, {remaining} stored"));
+    }
+    let (verb, repack_verb) = if dry_run {
+        ("would free", "repacks")
+    } else {
+        ("freed", "repacked")
+    };
+    Some(match repack {
+        Some(repack) => format!("{verb} {freed}, leaving {remaining} ({repack_verb} {repack})"),
+        None => format!("{verb} {freed}, leaving {remaining}"),
     })
+}
+
+fn parse_prune_size(output: &str, label: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(label))?;
+    let (_, raw_size) = line.split_once('/')?;
+    let collapsed = raw_size.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn is_zero_size(size_text: &str) -> bool {
+    size_text == "0 B"
 }
 
 /// `holo backup ls [--remote] [--host <host>] [--all] [--json]`.
@@ -548,4 +574,69 @@ pub(crate) fn ensure_rclone_on_path() -> Result<()> {
         "rclone is missing from PATH. Install rclone or unset backup_remote"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_prune_summary_parses_freed_remaining_and_repack() {
+        let with_repack = "\
+to repack:            16066 blobs / 183.756 MiB
+this removes:          8000 blobs / 120.000 MiB
+to delete:              500 blobs / 20.000 MiB
+total prune:           8500 blobs / 140.000 MiB
+remaining:           100000 blobs / 269.069 GiB
+unused size after prune: 0 B (0.00% of remaining size)
+";
+        assert_eq!(
+            format_prune_summary(with_repack, true).as_deref(),
+            Some("would free 140.000 MiB, leaving 269.069 GiB (repacks 183.756 MiB)")
+        );
+        assert_eq!(
+            format_prune_summary(with_repack, false).as_deref(),
+            Some("freed 140.000 MiB, leaving 269.069 GiB (repacked 183.756 MiB)")
+        );
+
+        let delete_only = "\
+to repack:             0 blobs / 0 B
+total prune:           8 blobs / 5.002 MiB
+remaining:            30 blobs / 5.034 MiB
+";
+        assert_eq!(
+            format_prune_summary(delete_only, true).as_deref(),
+            Some("would free 5.002 MiB, leaving 5.034 MiB")
+        );
+        assert_eq!(
+            format_prune_summary(delete_only, false).as_deref(),
+            Some("freed 5.002 MiB, leaving 5.034 MiB")
+        );
+
+        let repack_zero_freed = "\
+to repack:            29 blobs / 5.035 MiB
+total prune:           0 blobs / 0 B
+remaining:            30 blobs / 5.034 MiB
+";
+        assert_eq!(
+            format_prune_summary(repack_zero_freed, true).as_deref(),
+            Some("would free 0 B, leaving 5.034 MiB (repacks 5.035 MiB)")
+        );
+
+        let clean = "\
+to repack:             0 blobs / 0 B
+total prune:           0 blobs / 0 B
+remaining:            30 blobs / 40.1 MiB
+";
+        assert_eq!(
+            format_prune_summary(clean, true).as_deref(),
+            Some("nothing to free, 40.1 MiB stored")
+        );
+        assert_eq!(
+            format_prune_summary(clean, false).as_deref(),
+            Some("nothing to free, 40.1 MiB stored")
+        );
+
+        assert_eq!(format_prune_summary("done\n", true), None);
+    }
 }

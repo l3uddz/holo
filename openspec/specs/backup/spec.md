@@ -780,13 +780,13 @@ After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>` (with `1 
 
 - **GIVEN** `backup_remote` is set
 - **WHEN** the user runs `holo backup prune --remote --max-unused 0`
-- **THEN** holo runs `restic prune --max-unused 0` against the remote repository and reports the outcome
+- **THEN** holo runs `restic prune --max-unused 0` against the remote repository and reports freed, remaining, and non-zero repacked sizes (or `nothing to free, <remaining> stored` when nothing is freed or repacked)
 
 #### Scenario: Prune dry run
 
 - **GIVEN** an existing backup repository
 - **WHEN** the user runs `holo backup prune --dry-run`
-- **THEN** holo runs `restic prune --dry-run` without setting `prune_pending` and reports the result as a dry run rather than a completed prune
+- **THEN** holo runs `restic prune --dry-run` without setting `prune_pending` and reports the freed, remaining, and non-zero repack sizes (or `nothing to free, <remaining> stored`) as a dry run rather than a completed prune
 
 #### Scenario: Automatic prune after forgetting expired runs
 
@@ -1021,7 +1021,13 @@ On a terminal, holo SHALL update one line for the oldest running step at most fi
 
 ### Requirement: Backup progress
 
-While `restic backup` runs for an app, the progress line SHALL read Restic's `--json` status updates and show bytes done, total scanned bytes when known, speed, and estimated time left. When an app finishes, holo SHALL log `✓ backed up <app> (added <packed_added>, <total> total)` in binary units.
+While `restic backup` runs for an app, the progress line SHALL read Restic's `--json` status updates and show bytes done and speed, adding the total scanned bytes and estimated time left only once Restic finishes scanning (`seconds_remaining > 0` appears). When an app finishes, holo SHALL log `✓ backed up <app> (added <packed_added>, <total> total)` in binary units.
+
+#### Scenario: Total hidden while scanning
+
+- **GIVEN** `restic backup --json` emits status updates whose `total_bytes` is still growing and `seconds_remaining` is absent or `0`
+- **WHEN** the progress line updates
+- **THEN** holo shows bytes done and speed without a total or time left until `seconds_remaining > 0` appears, and keeps the total if `seconds_remaining` drops out intermittently later
 
 #### Scenario: Incremental app backup output
 
