@@ -3395,9 +3395,41 @@ fn assert_overlapping_rotated_secret_and_failed_upload_mask_secrets() {
     for args in [
         &["restore", FIRST_RUN, "--apps", "--dry-run"][..],
         &["restore", FIRST_RUN, "--dry-run", "--overwrite-config"][..],
+        // Non-dry-run verbose restore exercises `Helper::mask` -> `restic::sanitize`
+        // while archived `env.toml` secrets are registered in `holo_log`.
+        &["-v", "restore", FIRST_RUN, "--apps"][..],
     ] {
         assert_overlapping_secret_masked(&fx.holo().args(args).output().unwrap(), old_tok, 0);
     }
+
+    // Failed restore helper diagnostic mentioning the archived token must also
+    // mask the full overlapping secret rather than only the rotated prefix.
+    let fail_wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &fail_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" restore \"*)\n\
+                 echo 'restore file /apps/{app_name}: permission denied' >&2\n\
+                 exit 1 ;;\n\
+             esac\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display()
+        ),
+    );
+    let fail_restore = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--apps"])
+        .output()
+        .unwrap();
+    fs::remove_file(&fail_wrapper).unwrap();
+    assert_overlapping_secret_masked(&fail_restore, old_tok, 1);
+    assert!(
+        String::from_utf8_lossy(&fail_restore.stderr).contains("permission denied"),
+        "{}",
+        String::from_utf8_lossy(&fail_restore.stderr)
+    );
 
     // Replace the archived app snapshot with an equal-count orphan and attempt upload:
     // the upload warning must redact the full old rotated secret.
@@ -5072,6 +5104,65 @@ fn rclone_backend_url_errors_redact_credentials_and_stored_url_secrets() {
         &["wdsecpass", "PATHTOKEN987", "wait=true"],
     );
     assert_webdav_url_redacted(&fx, webhook, &["WEBHOOKTOK42"]);
+
+    // Normalized URLs (uppercase scheme, spaces, Unicode, percent-encoded username)
+    // must still redact userinfo and path tokens.
+    let norm_cases = [
+        (
+            "HTTPS://user:wdsecpass@127.0.0.1:1/dav/UPPERPATH44?wait=true",
+            &["wdsecpass", "UPPERPATH44", "wait=true"][..],
+        ),
+        (
+            "https://user:wdsecpass@127.0.0.1:1/My Folder/SPACEPATH55?wait=true",
+            &["wdsecpass", "SPACEPATH55", "My%20Folder"][..],
+        ),
+        (
+            "https://user:wdsecpass@127.0.0.1:1/café/UNIPATH66",
+            &["wdsecpass", "UNIPATH66"][..],
+        ),
+        (
+            "https://me%40x.example:FAKEPW@127.0.0.1:1/dav/ENCPATH77?wait=true",
+            &["FAKEPW", "me@x.example", "ENCPATH77"][..],
+        ),
+    ];
+    for (url, forbidden) in norm_cases {
+        assert_webdav_url_redacted(&fx, url, forbidden);
+    }
+}
+
+#[test]
+fn bearer_token_command_failure_redacts_command_and_multiline_output() {
+    let fx = Fixture::new();
+    let tok_cmd = fx.path("token-command");
+    common::write_executable(
+        &tok_cmd,
+        "#!/bin/sh\necho SYNTHETIC-BEARER-LINE1\necho SYNTHETIC-BEARER-LINE2\nexit 1\n",
+    );
+    fx.write(
+        "rclone.conf",
+        &format!(
+            "[copy]\ntype = webdav\nurl = https://127.0.0.1:1/dav\nbearer_token_command = {}\n",
+            tok_cmd.display()
+        ),
+    );
+    for args in [
+        &["backup", "ls", "--remote"][..],
+        &["-v", "backup", "ls", "--remote"][..],
+    ] {
+        let out = fx.remote().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("failed to get bearer token using configured command (output redacted)"),
+            "missing redacted bearer diagnostic ({args:?}): {err}"
+        );
+        assert!(
+            !err.contains("SYNTHETIC-BEARER-LINE1")
+                && !err.contains("SYNTHETIC-BEARER-LINE2")
+                && !err.contains("token-command"),
+            "bearer_token_command leaked ({args:?}): {err}"
+        );
+    }
 }
 
 fn assert_webdav_url_redacted(fx: &Fixture, url: &str, forbidden: &[&str]) {

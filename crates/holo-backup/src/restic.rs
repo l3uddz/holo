@@ -439,12 +439,12 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
     )
 }
 
-/// Masks all stored/overridden `holo env` secrets (including rclone/Go
-/// password-redacted URL variants), `password`, `RESTIC_PASSWORD`, raw
-/// `rclone.conf` parse lines, Go `url.Parse` / SAS URL diagnostics, and
-/// credential-bearing URLs in ONE union-interval pass computed over the
-/// original raw text so masking and URL/config redaction never disrupt each
-/// other.
+/// Masks all active `holo_log` secret scopes (such as archived `env.toml`
+/// values), stored/overridden `holo env` secrets, `password`,
+/// `RESTIC_PASSWORD`, raw `rclone.conf` parse lines, Go `url.Parse` / SAS URL /
+/// multiline `bearer_token_command` diagnostics, and credential-bearing URLs
+/// (userinfo, path, query, fragment) in ONE union-interval pass computed over
+/// the original raw text.
 pub(crate) fn sanitize(
     config: &Config,
     extra_mask: Option<&Config>,
@@ -452,21 +452,24 @@ pub(crate) fn sanitize(
     text: &str,
 ) -> String {
     let env_pass = env::var("RESTIC_PASSWORD").unwrap_or_default();
-    let mut secrets = config.secret_values();
-    if let Some(extra) = extra_mask {
-        secrets.extend(extra.secret_values());
-    }
-    if !password.is_empty() {
-        secrets.push(password);
-    }
-    if !env_pass.is_empty() {
-        secrets.push(&env_pass);
-    }
-    let mut spans = Vec::new();
-    collect_secret_spans(text, &secrets, &mut spans);
-    collect_diagnostic_spans(text, &mut spans);
-    collect_url_spans(text, &mut spans);
-    apply_redaction_spans(text, spans)
+    holo_log::with_registered_secrets(|registered| {
+        let mut secrets: Vec<&str> = registered.to_vec();
+        secrets.extend(config.secret_values());
+        if let Some(extra) = extra_mask {
+            secrets.extend(extra.secret_values());
+        }
+        if !password.is_empty() {
+            secrets.push(password);
+        }
+        if !env_pass.is_empty() {
+            secrets.push(&env_pass);
+        }
+        let mut spans = Vec::new();
+        collect_secret_spans(text, &secrets, &mut spans);
+        collect_diagnostic_spans(text, &mut spans);
+        collect_url_spans(text, &mut spans);
+        apply_redaction_spans(text, spans)
+    })
 }
 
 struct RedactionSpan {
@@ -501,36 +504,28 @@ fn push_literal_spans(text: &str, needle: &str, spans: &mut Vec<RedactionSpan>) 
     }
 }
 
-/// Derives password-redacted and query-stripped variants of a stored URL secret
-/// so rclone/Go transformations (replacing passwords with `***`/`xxxxx` or
-/// appending path segments after the query) never expose stored URL path tokens.
+/// Derives lowercased scheme/host URL variants when a stored URL secret uses
+/// uppercase characters (since Go/rclone normalize scheme and host casing),
+/// while [`push_url_body_spans`] conservatively redacts all URL userinfo,
+/// paths, queries, and fragments regardless of encoding.
 fn derived_url_secret_variants(secret: &str) -> Vec<String> {
     let Some(sep) = secret.find("://") else {
         return Vec::new();
     };
-    let scheme = &secret[..sep + 3];
+    let lower_scheme = secret[..sep + 3].to_ascii_lowercase();
     let body = &secret[sep + 3..];
-    let q_pos = body.find(['?', '#']).unwrap_or(body.len());
-    let base = &body[..q_pos];
-    let slash_pos = base.find('/').unwrap_or(base.len());
-    let authority = &base[..slash_pos];
-    let path = &base[slash_pos..];
-    let has_path = !path.is_empty() && path != "/";
+    let tail_pos = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let authority = &body[..tail_pos];
+    let host = authority
+        .rfind('@')
+        .map_or(authority, |at_pos| &authority[at_pos + 1..]);
+    let lower_host = host.to_ascii_lowercase();
     let mut out = Vec::new();
-    if let Some(at_pos) = authority.rfind('@') {
-        let userinfo = &authority[..at_pos];
-        let host = &authority[at_pos + 1..];
-        if let Some((user, _)) = userinfo.split_once(':') {
-            out.push(format!("{scheme}{user}:***@{host}{path}"));
-            out.push(format!("{scheme}{user}:xxxxx@{host}{path}"));
+    if lower_scheme != secret[..sep + 3] || lower_host != host {
+        out.push(format!("{lower_scheme}{lower_host}{}", &body[tail_pos..]));
+        if tail_pos == body.len() {
+            out.push(format!("{lower_scheme}{lower_host}"));
         }
-        out.push(format!("{scheme}***@{host}{path}"));
-        out.push(format!("{scheme}xxxxx@{host}{path}"));
-        if has_path {
-            out.push(format!("{scheme}{host}{path}"));
-        }
-    } else if q_pos < body.len() && has_path {
-        out.push(format!("{scheme}{base}"));
     }
     out
 }
@@ -540,34 +535,61 @@ fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
     if !lower_all.contains("could not parse line:")
         && !lower_all.contains("failed to load config file")
         && !lower_all.contains("failed to parse sas url:")
+        && !lower_all.contains("failed to get bearer token using")
         && !lower_all.contains("authorization:")
         && !lower_all.contains("parse \"")
         && !lower_all.contains("parse \\\"")
     {
         return;
     }
-    let mut line_start = 0usize;
-    for chunk in text.split_inclusive('\n') {
-        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        if let Some(span) = earliest_diagnostic_span(line_start, line) {
+    let chunks: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut line_starts = Vec::with_capacity(chunks.len());
+    let mut offset = 0usize;
+    for chunk in &chunks {
+        line_starts.push(offset);
+        offset += chunk.len();
+    }
+    let mut i = 0usize;
+    while i < chunks.len() {
+        let line = chunks[i].strip_suffix('\n').unwrap_or(chunks[i]);
+        let (span, next_i) = earliest_diagnostic_span(&chunks, &line_starts, i, line);
+        if let Some(span) = span {
             spans.push(span);
         }
-        line_start += chunk.len();
+        i = next_i;
     }
 }
 
-fn earliest_diagnostic_span(line_start: usize, line: &str) -> Option<RedactionSpan> {
+fn earliest_diagnostic_span(
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+) -> (Option<RedactionSpan>, usize) {
     let lower = line.to_ascii_lowercase();
+    let line_start = line_starts[index];
     let line_end = line_start + line.len();
-    let mut best: Option<(usize, RedactionSpan)> = None;
-    let mut consider = |trigger_pos: usize, span: RedactionSpan| {
+    let mut best: Option<(usize, RedactionSpan, usize)> = None;
+    let mut consider = |trigger_pos: usize, span: RedactionSpan, next_index: usize| {
         if best
             .as_ref()
-            .is_none_or(|(best_pos, _)| trigger_pos < *best_pos)
+            .is_none_or(|(best_pos, _, _)| trigger_pos < *best_pos)
         {
-            best = Some((trigger_pos, span));
+            best = Some((trigger_pos, span, next_index));
         }
     };
+    if let Some(idx) = lower.find("failed to get bearer token using") {
+        let (end, next_i) = bearer_continuation_end(chunks, line_starts, index, line);
+        consider(
+            idx,
+            RedactionSpan {
+                start: line_start + idx,
+                end,
+                replacement: "failed to get bearer token using configured command (output redacted)",
+            },
+            next_i,
+        );
+    }
     for needle in [
         "could not parse line:",
         "failed to parse sas url:",
@@ -581,6 +603,7 @@ fn earliest_diagnostic_span(line_start: usize, line: &str) -> Option<RedactionSp
                     end: line_end,
                     replacement: " <redacted>",
                 },
+                index + 1,
             );
         }
     }
@@ -593,6 +616,7 @@ fn earliest_diagnostic_span(line_start: usize, line: &str) -> Option<RedactionSp
                     end: line_end,
                     replacement: "parse <url redacted>",
                 },
+                index + 1,
             );
         }
     }
@@ -610,10 +634,42 @@ fn earliest_diagnostic_span(line_start: usize, line: &str) -> Option<RedactionSp
                     end: line_end,
                     replacement: "invalid configuration (content redacted)",
                 },
+                index + 1,
             );
         }
     }
-    best.map(|(_, span)| span)
+    match best {
+        Some((_, span, next_i)) => (Some(span), next_i),
+        None => (None, index + 1),
+    }
+}
+
+fn bearer_continuation_end(
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+) -> (usize, usize) {
+    let rclone_prefixed = line.trim_start().starts_with("rclone:");
+    let mut end = line_starts[index] + line.len();
+    let mut next_i = index + 1;
+    while next_i < chunks.len() {
+        let next_line = chunks[next_i].strip_suffix('\n').unwrap_or(chunks[next_i]);
+        let trimmed = next_line.trim_start();
+        let is_continuation = if rclone_prefixed {
+            trimmed.starts_with("rclone:")
+        } else {
+            !trimmed.starts_with("Fatal:")
+                && !trimmed.starts_with("Warning:")
+                && !trimmed.starts_with('{')
+        };
+        if !is_continuation {
+            break;
+        }
+        end = line_starts[next_i] + next_line.len();
+        next_i += 1;
+    }
+    (end, next_i)
 }
 
 fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
@@ -635,10 +691,8 @@ fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
 }
 
 fn push_url_body_spans(body_start: usize, body: &str, spans: &mut Vec<RedactionSpan>) {
-    let q_pos = body.find(['?', '#']).unwrap_or(body.len());
-    let auth_and_path = &body[..q_pos];
-    let slash_pos = auth_and_path.find('/').unwrap_or(auth_and_path.len());
-    let authority = &auth_and_path[..slash_pos];
+    let tail_pos = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let authority = &body[..tail_pos];
     if let Some(at_pos) = authority.rfind('@')
         && at_pos > 0
     {
@@ -648,8 +702,10 @@ fn push_url_body_spans(body_start: usize, body: &str, spans: &mut Vec<RedactionS
             replacement: "***",
         });
     }
-    if let Some(rest) = body.get(q_pos..) {
-        let replacement = if rest.starts_with('?') {
+    if let Some(rest) = body.get(tail_pos..) {
+        let replacement = if rest.starts_with('/') {
+            "/<redacted>"
+        } else if rest.starts_with('?') {
             "?<redacted>"
         } else if rest.starts_with('#') {
             "#<redacted>"
@@ -657,7 +713,7 @@ fn push_url_body_spans(body_start: usize, body: &str, spans: &mut Vec<RedactionS
             return;
         };
         spans.push(RedactionSpan {
-            start: body_start + q_pos,
+            start: body_start + tail_pos,
             end: body_start + body.len(),
             replacement,
         });
@@ -1621,11 +1677,9 @@ fn log_verbose_lines(config: &Config, password: &str, bytes: &[u8]) {
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
-    for line in String::from_utf8_lossy(bytes).lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            detail!("{}", sanitize(config, None, password, trimmed));
-        }
+    let sanitized = sanitize(config, None, password, &String::from_utf8_lossy(bytes));
+    for line in sanitized.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        detail!("{line}");
     }
 }
 
@@ -1648,20 +1702,32 @@ fn format_primary_error(
 ) -> String {
     let raw = String::from_utf8_lossy(stderr);
     let mut lines: Vec<String> = Vec::new();
+    let mut plain_block = String::new();
     for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
         match parse_json_stderr_line(line) {
             Some(JsonStderrLine::ExitError { message }) => {
-                for part in message.lines().map(str::trim).filter(|p| !p.is_empty()) {
-                    lines.push(sanitize(config, None, password, part));
+                flush_plain_block(config, password, &mut plain_block, &mut lines);
+                let scrubbed = sanitize(config, None, password, &message);
+                for part in scrubbed.lines().map(str::trim).filter(|p| !p.is_empty()) {
+                    lines.push(part.to_owned());
                 }
             }
             Some(JsonStderrLine::Error(rec)) => {
+                flush_plain_block(config, password, &mut plain_block, &mut lines);
                 lines.push(sanitize(config, None, password, &rec.message));
             }
-            Some(JsonStderrLine::Other) => {}
-            None => lines.push(sanitize(config, None, password, line)),
+            Some(JsonStderrLine::Other) => {
+                flush_plain_block(config, password, &mut plain_block, &mut lines);
+            }
+            None => {
+                if !plain_block.is_empty() {
+                    plain_block.push('\n');
+                }
+                plain_block.push_str(line);
+            }
         }
     }
+    flush_plain_block(config, password, &mut plain_block, &mut lines);
     if !lines.is_empty() {
         if lines.len() > 1 {
             if verbose {
@@ -1680,6 +1746,22 @@ fn format_primary_error(
             || "no diagnostic output".to_owned(),
             |line| sanitize(config, None, password, line),
         )
+}
+
+fn flush_plain_block(
+    config: &Config,
+    password: &str,
+    plain_block: &mut String,
+    lines: &mut Vec<String>,
+) {
+    if plain_block.is_empty() {
+        return;
+    }
+    let scrubbed = sanitize(config, None, password, plain_block);
+    plain_block.clear();
+    for line in scrubbed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        lines.push(line.to_owned());
+    }
 }
 
 /// Ensures `dir` exists as a user-owned real directory with mode `0700`
@@ -2171,14 +2253,14 @@ mod tests {
         let scrubbed_wd = sanitize(&config, None, "", webdav_err);
         assert_eq!(
             scrubbed_wd,
-            "Propfind \"https://***@127.0.0.1:1/dav?<redacted>\": dial tcp 127.0.0.1:1: connect: connection refused"
+            "Propfind \"https://***@127.0.0.1:1/<redacted>\": dial tcp 127.0.0.1:1: connect: connection refused"
         );
 
         let ipv6_and_delims =
             "Propfind \"https://[::1]:1/dav?foo[]=1&token=SECa)SECb'c\": dial tcp [::1]:1";
         assert_eq!(
             sanitize(&config, None, "", ipv6_and_delims),
-            "Propfind \"https://[::1]:1/dav?<redacted>\": dial tcp [::1]:1"
+            "Propfind \"https://[::1]:1/<redacted>\": dial tcp [::1]:1"
         );
 
         let parse_err = "Failed to create file system: parse \"https://user:SECa/SECb@127.0.0.1:1/dav/\": invalid port \":SECa\"";
@@ -2211,18 +2293,17 @@ mod tests {
             "Propfind \"********\": dial tcp"
         );
 
-        // Stored base URL prefix must NOT disable query redaction on a longer URL.
+        // Stored base URL prefix must NOT disable path/query redaction on a longer URL.
         let with_query = "Propfind \"https://127.0.0.1:1/dav?token=FAKEQUERY-1234/servers\": dial";
         let scrubbed_q = sanitize(&config, None, "", with_query);
         assert!(!scrubbed_q.contains("FAKEQUERY-1234"), "{scrubbed_q}");
-        assert_eq!(scrubbed_q, "Propfind \"********/dav?<redacted>\": dial");
+        assert_eq!(scrubbed_q, "Propfind \"********/<redacted>\": dial");
 
-        // rclone password redaction (`***`) on a stored URL must still hide the path token.
-        let transformed =
-            "Propfind \"https://user:***@127.0.0.1:1/dav/PATHTOKEN987?wait=true/servers\": dial";
+        // Normalized path/encoding/username must never expose path tokens.
+        let transformed = "Propfind \"https://me@x.example:***@127.0.0.1:1/My%20Folder/PATHTOKEN987?wait=true\": dial";
         let scrubbed_t = sanitize(&config, None, "", transformed);
         assert!(!scrubbed_t.contains("PATHTOKEN987"), "{scrubbed_t}");
-        assert!(!scrubbed_t.contains("wait=true"), "{scrubbed_t}");
+        assert!(!scrubbed_t.contains("me@x.example"), "{scrubbed_t}");
 
         // Embedded `authorization:` inside a Go `parse "..."` URL must pick the earlier boundary.
         let embedded =
@@ -2241,5 +2322,45 @@ mod tests {
         let cfg_err = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": could not parse line: RAWCRED99";
         let scrubbed_short = sanitize(&short_cfg, None, "", cfg_err);
         assert!(!scrubbed_short.contains("RAWCRED99"), "{scrubbed_short}");
+    }
+
+    #[test]
+    fn sanitize_includes_registered_secret_scopes_and_multiline_bearer_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("env.toml"), "TOKEN = \"rotated\"\n").unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let _archived = holo_log::mask_secrets([
+            "rotated-private-777".to_owned(),
+            "https://hook.example.com/x/ARCHTOK?wait=true".to_owned(),
+        ]);
+        let helper_err = "restore file /apps/svc-rotated-private-777: permission denied";
+        assert_eq!(
+            sanitize(&config, None, "", helper_err),
+            "restore file /apps/svc-********: permission denied"
+        );
+        let archived_url = "Propfind \"https://hook.example.com/x/ARCHTOK?wait=true\": dial";
+        assert_eq!(
+            sanitize(&config, None, "", archived_url),
+            "Propfind \"********\": dial"
+        );
+
+        let multiline_bearer = b"rclone: 2026/12/24 CRITICAL: Failed to create file system for \"copy:foo\": failed to get bearer token using \"/tmp/tok.sh\": LINE1-TOK\nrclone: LINE2-TOK: exit status 1\nFatal: unable to open repository\n";
+        let bearer_verbose = format_primary_error(&config, "", multiline_bearer, b"", true);
+        assert!(
+            !bearer_verbose.contains("LINE1-TOK")
+                && !bearer_verbose.contains("LINE2-TOK")
+                && !bearer_verbose.contains("/tmp/tok.sh"),
+            "{bearer_verbose}"
+        );
+        assert!(
+            bearer_verbose
+                .contains("failed to get bearer token using configured command (output redacted)"),
+            "{bearer_verbose}"
+        );
+        assert!(
+            bearer_verbose.contains("Fatal: unable to open repository"),
+            "{bearer_verbose}"
+        );
     }
 }

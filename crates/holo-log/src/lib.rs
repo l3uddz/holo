@@ -95,22 +95,35 @@ pub fn mask_text(text: &str) -> String {
     mask_text_with(text, &[])
 }
 
+/// Invokes `f` with every currently registered secret value without copying
+/// them out of the lock.
+pub fn with_registered_secrets<R>(f: impl FnOnce(&[&str]) -> R) -> R {
+    let Ok(scopes) = SECRET_SCOPES.lock() else {
+        return f(&[]);
+    };
+    if scopes.is_empty() {
+        return f(&[]);
+    }
+    let secrets: Vec<&str> = scopes
+        .iter()
+        .flat_map(|(_, values)| values.iter().map(String::as_str))
+        .collect();
+    f(&secrets)
+}
+
 /// Redacts every currently registered secret together with `extra` in one
 /// union-interval pass, so overlapping secrets never fragment one another.
 #[must_use]
 pub fn mask_text_with(text: &str, extra: &[&str]) -> String {
-    let Ok(scopes) = SECRET_SCOPES.lock() else {
-        return mask_in_text(text, extra);
-    };
-    if scopes.is_empty() {
-        return mask_in_text(text, extra);
-    }
-    let mut secrets: Vec<&str> = scopes
-        .iter()
-        .flat_map(|(_, values)| values.iter().map(String::as_str))
-        .collect();
-    secrets.extend_from_slice(extra);
-    mask_in_text(text, &secrets)
+    with_registered_secrets(|registered| {
+        if registered.is_empty() {
+            return mask_in_text(text, extra);
+        }
+        let mut secrets = Vec::with_capacity(registered.len() + extra.len());
+        secrets.extend_from_slice(registered);
+        secrets.extend_from_slice(extra);
+        mask_in_text(text, &secrets)
+    })
 }
 
 #[doc(hidden)]

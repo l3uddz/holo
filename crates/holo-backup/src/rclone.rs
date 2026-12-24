@@ -273,11 +273,19 @@ fn read_diagnostics(
     mut show_message: impl FnMut(&str),
 ) -> io::Result<Diagnostics> {
     let mut diagnostics = Diagnostics::default();
+    let mut suppress_rest = false;
     for line in stderr.split(b'\n') {
         let line = line?;
         let line = line.strip_suffix(b"\r").unwrap_or(&line);
-        if !line.is_empty() {
-            let message = mask(&diagnostics.message(line));
+        if !line.is_empty() && !suppress_rest {
+            let raw_msg = diagnostics.message(line);
+            let lower = raw_msg.to_ascii_lowercase();
+            if lower.contains("failed to get bearer token using")
+                || lower.contains("could not parse line:")
+            {
+                suppress_rest = true;
+            }
+            let message = mask(&raw_msg);
             show_message(&message);
             diagnostics.last = Some(message);
         }

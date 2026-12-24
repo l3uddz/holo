@@ -189,11 +189,12 @@ fn record_stderr_text(
     mask: impl Fn(&str) -> String,
     bridge_error: &Mutex<Option<String>>,
 ) {
-    let masked_lines: Vec<String> = raw
+    let masked = mask(raw);
+    let masked_lines: Vec<String> = masked
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(mask)
+        .map(str::to_owned)
         .collect();
     if masked_lines.is_empty() {
         return;
