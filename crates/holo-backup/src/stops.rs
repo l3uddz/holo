@@ -15,7 +15,10 @@ use crate::signals::Interrupt;
 
 const INSPECT: &str = "{{json .Id}} {{json .Name}} {{json .Mounts}} {{json .HostConfig.NetworkMode}} {{json (index .Config.Labels \"holo.backup.stop\")}} {{json .HostConfig.AutoRemove}} {{json .State.Paused}}";
 
-pub(crate) struct Containers(Vec<Container>);
+pub(crate) struct Containers {
+    items: Vec<Container>,
+    secrets: Vec<String>,
+}
 
 /// A container that holo stops: Docker acts on its ID, and messages show
 /// its name.
@@ -86,7 +89,7 @@ struct Mount {
 
 impl Containers {
     pub(crate) fn read(config: &Config) -> Result<Self> {
-        Self::read_with(
+        let mut this = Self::read_with(
             || proc::docker_output(config, ["ps", "-q"]),
             |ids| {
                 proc::containers(
@@ -97,7 +100,9 @@ impl Containers {
                     |stderr| stderr.lines().all(|line| missing(line, "object")),
                 )
             },
-        )
+        )?;
+        this.secrets = collect_mask_secrets(config);
+        Ok(this)
     }
 
     pub(crate) fn read_cancellable(
@@ -105,7 +110,7 @@ impl Containers {
         interrupt: &Interrupt,
         timeout: Duration,
     ) -> Result<Self> {
-        Self::read_with(
+        let mut this = Self::read_with(
             || proc::docker_output_cancellable(config, ["ps", "-q"], interrupt, timeout),
             |ids| {
                 proc::containers_cancellable(
@@ -118,7 +123,9 @@ impl Containers {
                     timeout,
                 )
             },
-        )
+        )?;
+        this.secrets = collect_mask_secrets(config);
+        Ok(this)
     }
 
     fn read_with(
@@ -141,7 +148,10 @@ impl Containers {
                 );
             }
         }
-        Ok(Self(containers))
+        Ok(Self {
+            items: containers,
+            secrets: Vec::new(),
+        })
     }
 
     /// Containers in start order, providers before dependents.
@@ -168,7 +178,7 @@ impl Containers {
     pub(crate) fn for_nocow(&self, targets: &[PathBuf], data: &Path) -> Result<Vec<Target>> {
         let mut chosen = BTreeSet::new();
         let mut ro_broad = Vec::new();
-        for (i, container) in self.0.iter().enumerate() {
+        for (i, container) in self.items.iter().enumerate() {
             match container.applies_nocow(targets, data)? {
                 NocowMatch::Stop => {
                     chosen.insert(i);
@@ -182,13 +192,13 @@ impl Containers {
         let mut warned = BTreeSet::new();
         for (i, source) in ro_broad {
             if !chosen.contains(&i) {
-                self.0[i].warn_broad(&source, &mut warned);
+                self.items[i].warn_broad(&source, &self.secrets, &mut warned);
             }
         }
-        for container in chosen.iter().map(|&i| &self.0[i]) {
+        for container in chosen.iter().map(|&i| &self.items[i]) {
             container.check_restorable()?;
         }
-        ordered(&self.0, &providers, &chosen)
+        ordered(&self.items, &providers, &chosen)
     }
 
     fn select(
@@ -200,8 +210,8 @@ impl Containers {
     ) -> Result<Selection> {
         let mut chosen = BTreeSet::new();
         let mut kept = BTreeSet::new();
-        for (i, container) in self.0.iter().enumerate() {
-            match container.applies(app, data, restore, warned)? {
+        for (i, container) in self.items.iter().enumerate() {
+            match container.applies(app, data, restore, &self.secrets, warned)? {
                 Choice::Stop => {
                     chosen.insert(i);
                 }
@@ -213,21 +223,21 @@ impl Containers {
         }
         let providers = self.providers();
         add_dependents(&providers, &mut chosen);
-        for container in chosen.iter().map(|&i| &self.0[i]) {
+        for container in chosen.iter().map(|&i| &self.items[i]) {
             container.check_restorable()?;
         }
         Ok(Selection {
-            stop: ordered(&self.0, &providers, &chosen)?,
+            stop: ordered(&self.items, &providers, &chosen)?,
             // A dependent of a stopped provider stops with it, label or not.
             kept: kept
                 .difference(&chosen)
-                .map(|&i| self.0[i].name().to_owned())
+                .map(|&i| self.items[i].name().to_owned())
                 .collect(),
         })
     }
 
     fn providers(&self) -> BTreeMap<usize, usize> {
-        self.0
+        self.items
             .iter()
             .enumerate()
             .filter_map(|(i, container)| {
@@ -246,7 +256,7 @@ impl Containers {
             return None;
         }
         if let Some(pos) = self
-            .0
+            .items
             .iter()
             .position(|container| container.id == target || container.name() == target)
         {
@@ -256,7 +266,7 @@ impl Containers {
             return None;
         }
         let mut matches = self
-            .0
+            .items
             .iter()
             .enumerate()
             .filter(|(_, container)| container.id.starts_with(target))
@@ -264,6 +274,32 @@ impl Containers {
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
     }
+}
+
+fn collect_mask_secrets(config: &Config) -> Vec<String> {
+    let mut secrets: Vec<String> = config
+        .variable_names()
+        .filter_map(|name| config.variable(name).map(|(value, _)| value))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Ok(pw) = std::env::var("RESTIC_PASSWORD")
+        && !pw.is_empty()
+    {
+        secrets.push(pw);
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets
+}
+
+fn mask_secrets(secrets: &[String], text: &str) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "********");
+        }
+    }
+    out
 }
 
 impl Container {
@@ -295,6 +331,7 @@ impl Container {
         app: &Path,
         data: &Path,
         restore: bool,
+        secrets: &[String],
         warned: &mut BTreeSet<String>,
     ) -> Result<Choice> {
         let mut affected = false;
@@ -312,7 +349,7 @@ impl Container {
         }
         if !affected {
             if let Some(source) = broad {
-                self.warn_broad(&source, warned);
+                self.warn_broad(&source, secrets, warned);
             }
             return Ok(Choice::Ignore);
         }
@@ -323,12 +360,12 @@ impl Container {
         })
     }
 
-    fn warn_broad(&self, source: &Path, warned: &mut BTreeSet<String>) {
+    fn warn_broad(&self, source: &Path, secrets: &[String], warned: &mut BTreeSet<String>) {
         if warned.insert(self.id.clone()) {
             warn!(
                 "container {} binds all of data_dir through {}; it will keep running",
-                self.name(),
-                source.display()
+                mask_secrets(secrets, self.name()),
+                mask_secrets(secrets, &source.display().to_string())
             );
         }
     }
@@ -691,7 +728,7 @@ mod tests {
         };
 
         let choice = writer
-            .applies(&app, &data, false, &mut BTreeSet::new())
+            .applies(&app, &data, false, &[], &mut BTreeSet::new())
             .unwrap();
         assert!(matches!(choice, Choice::Stop));
     }
@@ -705,8 +742,8 @@ mod tests {
         fs::create_dir_all(&private).unwrap();
         fs::write(private.join("writer"), "").unwrap();
         std::os::unix::fs::symlink("db", data.join("alias")).unwrap();
-        let containers = Containers(
-            serde_json::from_value(serde_json::json!([[
+        let containers = Containers {
+            items: serde_json::from_value(serde_json::json!([[
                 "abc",
                 "/writer",
                 [{"Type": "bind", "Source": data.join("alias/private/writer"), "RW": true}],
@@ -716,7 +753,8 @@ mod tests {
                 false
             ]]))
             .unwrap(),
-        );
+            secrets: Vec::new(),
+        };
         let mode = fs::metadata(&private).unwrap().permissions();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read_dir(&private).is_ok() {
@@ -754,7 +792,10 @@ mod tests {
                 ["bb", "/dependent", [], "container:aa", null, false, false]
             ]);
             rows[flagged][field] = true.into();
-            let containers = Containers(serde_json::from_value(rows).unwrap());
+            let containers = Containers {
+                items: serde_json::from_value(rows).unwrap(),
+                secrets: Vec::new(),
+            };
 
             let error = containers
                 .select(&app, &data, false, &mut BTreeSet::new())
@@ -798,8 +839,8 @@ mod tests {
 
     #[test]
     fn resolves_exact_container_name_and_id_before_unique_hex_prefix() {
-        let containers = Containers(
-            serde_json::from_value(serde_json::json!([
+        let containers = Containers {
+            items: serde_json::from_value(serde_json::json!([
                 ["db9911223344", "/other", [], "bridge", null, false, false],
                 ["112233445566", "/db", [], "bridge", null, false, false],
                 ["ab1100000000", "/one", [], "bridge", null, false, false],
@@ -815,7 +856,8 @@ mod tests {
                 ]
             ]))
             .unwrap(),
-        );
+            secrets: Vec::new(),
+        };
         // Exact name `db` wins over hex ID prefix `db9911223344`.
         assert_eq!(containers.providers().get(&4), Some(&1));
         assert_eq!(containers.resolve_provider("db9911223344"), Some(0));
@@ -831,8 +873,8 @@ mod tests {
         let data = dir.path().canonicalize().unwrap();
         let target = data.join("plex/config/Library/Databases");
         fs::create_dir_all(target.join("wal")).unwrap();
-        let containers = Containers(
-            serde_json::from_value(serde_json::json!([
+        let containers = Containers {
+            items: serde_json::from_value(serde_json::json!([
                 ["aa", "/plex", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", "false", false, false],
                 ["bb", "/reader", [{"Type": "bind", "Source": target.join("wal"), "RW": false}], "bridge", "false", false, false],
                 ["cc", "/dep", [], "container:aa", null, false, false],
@@ -840,7 +882,8 @@ mod tests {
                 ["ee", "/ro-all", [{"Type": "bind", "Source": &data, "RW": false}], "bridge", null, false, false]
             ]))
             .unwrap(),
-        );
+            secrets: Vec::new(),
+        };
         let names: Vec<_> = containers
             .for_nocow(&[target], &data)
             .unwrap()
@@ -857,12 +900,13 @@ mod tests {
         let target = data.join("plex/config/Databases");
         fs::create_dir_all(&target).unwrap();
 
-        let broad = Containers(
-            serde_json::from_value(serde_json::json!([[
+        let broad = Containers {
+            items: serde_json::from_value(serde_json::json!([[
                 "aa", "/broad", [{"Type": "bind", "Source": &data, "RW": true}], "bridge", null, false, false
             ]]))
             .unwrap(),
-        );
+            secrets: Vec::new(),
+        };
         let err = broad
             .for_nocow(std::slice::from_ref(&target), &data)
             .err()
@@ -873,12 +917,13 @@ mod tests {
             "{err}"
         );
 
-        let rm = Containers(
-            serde_json::from_value(serde_json::json!([[
+        let rm = Containers {
+            items: serde_json::from_value(serde_json::json!([[
                 "bb", "/temp", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", null, true, false
             ]]))
             .unwrap(),
-        );
+            secrets: Vec::new(),
+        };
         assert!(
             rm.for_nocow(std::slice::from_ref(&target), &data)
                 .err()
@@ -887,12 +932,13 @@ mod tests {
                 .contains("--rm")
         );
 
-        let paused = Containers(
-            serde_json::from_value(serde_json::json!([[
+        let paused = Containers {
+            items: serde_json::from_value(serde_json::json!([[
                 "cc", "/hold", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", null, false, true
             ]]))
             .unwrap(),
-        );
+            secrets: Vec::new(),
+        };
         assert!(
             paused
                 .for_nocow(&[target], &data)

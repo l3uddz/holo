@@ -2530,22 +2530,24 @@ fn dry_run_and_rclone_probe_mask_stored_and_env_only_secrets() {
     let fx = Fixture::new();
     fx.app("alpha");
     assert_dry_run_masks_env_password(&fx);
+    assert_stale_snapshot_and_repo_errors_mask_secrets(&fx);
     assert_rclone_probe_and_raced_fifo_mask_stored_secrets(&fx);
 }
 
 fn assert_dry_run_masks_env_password(fx: &Fixture) {
     // Dry-run masks env-only RESTIC_PASSWORD across --exclude, data_dir paths,
-    // unregistered-folder diagnostics, symlinked app errors, and missing-data warnings.
+    // unregistered-folder diagnostics, secret-named symlinked apps, and missing-data warnings.
     let env_only_pw = "env-only-restic-secret-99";
     let secret_data = fx.path(&format!("apps-{env_only_pw}"));
+    let secret_app = format!("linked-{env_only_pw}");
     fs::create_dir_all(secret_data.join("alpha")).unwrap();
     fs::write(secret_data.join("alpha/data.txt"), "ok").unwrap();
     fs::create_dir_all(secret_data.join(format!("unregistered-{env_only_pw}"))).unwrap();
     fx.write(
-        "stack/linked/compose.yml",
-        "services:\n  linked:\n    image: alpine:3\n",
+        &format!("stack/{secret_app}/compose.yml"),
+        &format!("services:\n  {secret_app}:\n    image: alpine:3\n"),
     );
-    std::os::unix::fs::symlink(secret_data.join("alpha"), secret_data.join("linked")).unwrap();
+    std::os::unix::fs::symlink(secret_data.join("alpha"), secret_data.join(&secret_app)).unwrap();
     fx.write("config/env.toml", "TOKEN = \"sample-secret-value\"\n");
     let dry = fx
         .holo()
@@ -2562,7 +2564,63 @@ fn assert_dry_run_masks_env_password(fx: &Fixture) {
     assert!(dry_err.contains("********"), "{dry_err}");
 
     // Missing-data dry-run safeguard warning also masks env-only RESTIC_PASSWORD.
+    fs::remove_dir_all(fx.path(&format!("stack/{secret_app}"))).unwrap();
+    fs::remove_file(secret_data.join(&secret_app)).unwrap();
     assert_missing_data_dry_run_masks_env_password(fx, &secret_data, env_only_pw);
+}
+
+fn assert_stale_snapshot_and_repo_errors_mask_secrets(fx: &Fixture) {
+    let env_only_pw = "env-only-restic-secret-99";
+    let snap_data = fx.path(&format!("snap-sample-secret-value-{env_only_pw}"));
+    fs::create_dir_all(snap_data.join("alpha")).unwrap();
+    fs::create_dir_all(snap_data.join(format!(".holo-snapshot-{FIRST_RUN}"))).unwrap();
+    let stale_dry = fx
+        .holo()
+        .args(["backup", "create", "--dry-run"])
+        .env("HOLO_DATA_DIR", &snap_data)
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("RESTIC_PASSWORD", env_only_pw)
+        .output()
+        .unwrap();
+    let stale_err = String::from_utf8_lossy(&stale_dry.stderr);
+    assert!(stale_err.contains("stale snapshot"), "{stale_err}");
+    assert!(!stale_err.contains("sample-secret-value"), "{stale_err}");
+    assert!(!stale_err.contains(env_only_pw), "{stale_err}");
+
+    assert_repo_path_errors_mask_secrets(fx, env_only_pw);
+}
+
+fn assert_repo_path_errors_mask_secrets(fx: &Fixture, env_only_pw: &str) {
+    let file_backup_dir = fx.path(&format!("file-backup-sample-secret-value-{env_only_pw}"));
+    fs::write(&file_backup_dir, "not a directory").unwrap();
+    let file_err_out = fx
+        .holo()
+        .args(["backup", "create", "--dry-run"])
+        .env("HOLO_BACKUP_DIR", &file_backup_dir)
+        .env("RESTIC_PASSWORD", env_only_pw)
+        .output()
+        .unwrap();
+    assert_eq!(file_err_out.status.code(), Some(1));
+    let file_err = String::from_utf8_lossy(&file_err_out.stderr);
+    assert!(!file_err.contains("sample-secret-value"), "{file_err}");
+    assert!(!file_err.contains(env_only_pw), "{file_err}");
+
+    let bad_backup = fx.path(&format!("nonrepo-sample-secret-value-{env_only_pw}"));
+    fs::create_dir_all(bad_backup.join("repo")).unwrap();
+    fs::write(bad_backup.join("repo/stray.txt"), "x").unwrap();
+    for sub in ["verify", "prune"] {
+        let out = fx
+            .holo()
+            .args(["backup", sub])
+            .env("HOLO_BACKUP_DIR", &bad_backup)
+            .env("RESTIC_PASSWORD", env_only_pw)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{sub}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("sample-secret-value"), "{sub}: {err}");
+        assert!(!err.contains(env_only_pw), "{sub}: {err}");
+    }
 }
 
 fn assert_missing_data_dry_run_masks_env_password(
@@ -2570,8 +2628,6 @@ fn assert_missing_data_dry_run_masks_env_password(
     secret_data: &Path,
     env_only_pw: &str,
 ) {
-    fs::remove_dir_all(fx.path("stack/linked")).unwrap();
-    fs::remove_file(secret_data.join("linked")).unwrap();
     let seed = fx
         .create_at(FIRST_RUN)
         .env("HOLO_DATA_DIR", secret_data)
@@ -2728,7 +2784,13 @@ fn raced_non_utf8_exclude_fails_closed_and_never_uploads_excluded_file() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
-    for pattern in ["*.tmp", "omit?.tmp", "omit[!a].tmp"] {
+    let cases: [(&str, &[u8]); 4] = [
+        ("*.tmp", b"omit\xff.tmp:excluded-bytes"),
+        ("omit?.tmp", b"omit\xff.tmp:excluded-bytes"),
+        ("omit[!a].tmp", b"omit\xff.tmp:excluded-bytes"),
+        ("omit????.tmp", b"omit\xef\xbf\xbd\xff.tmp:excluded-bytes"),
+    ];
+    for (pattern, race_spec) in cases {
         let fx = Fixture::new();
         fx.app("alpha");
         fx.write(
@@ -2738,10 +2800,7 @@ fn raced_non_utf8_exclude_fails_closed_and_never_uploads_excluded_file() {
         let out = fx
             .remote_create_at(FIRST_RUN)
             .arg("--live")
-            .env(
-                "HOLO_TEST_RACE_FILE",
-                OsStr::from_bytes(b"omit\xff.tmp:excluded-bytes"),
-            )
+            .env("HOLO_TEST_RACE_FILE", OsStr::from_bytes(race_spec))
             .output()
             .unwrap();
         assert_eq!(
@@ -2757,7 +2816,6 @@ fn raced_non_utf8_exclude_fails_closed_and_never_uploads_excluded_file() {
             "pattern {pattern}"
         );
 
-        // Neither local nor remote repository may contain any kind:app snapshot with omit\xff.tmp.
         for repo in [fx.local_repo(), fx.remote_repo("host")] {
             let snaps: serde_json::Value =
                 serde_json::from_str(&fx.restic_raw(&repo, &["snapshots", "--json"])).unwrap();
@@ -2776,6 +2834,87 @@ fn raced_non_utf8_exclude_fails_closed_and_never_uploads_excluded_file() {
             );
         }
     }
+}
+
+#[test]
+fn literal_fffd_and_negated_non_utf8_files_survive_mutable_backups() {
+    assert_literal_fffd_survives_single_byte_excludes();
+    assert_negated_non_utf8_file_survives_live_mode();
+}
+
+fn assert_literal_fffd_survives_single_byte_excludes() {
+    // Valid UTF-8 literal U+FFFD file and dir (3 bytes) must NEVER be dropped
+    // by 1-byte patterns (`omit?.tmp`, `omit[!a].tmp`, `dir?/`) in stopped or live mode.
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write(
+        "stack/alpha/backup.toml",
+        "exclude = [\"omit?.tmp\", \"omit[!a].tmp\", \"dir?/\"]\n",
+    );
+    let fffd_file = fx.path("apps/alpha/omit\u{FFFD}.tmp");
+    let fffd_dir_file = fx.path("apps/alpha/dir\u{FFFD}/keep.txt");
+    fs::write(&fffd_file, "legit-utf8-fffd").unwrap();
+    fs::create_dir_all(fffd_dir_file.parent().unwrap()).unwrap();
+    fs::write(&fffd_dir_file, "legit-dir-file").unwrap();
+
+    for (run_time, live) in [(FIRST_RUN, false), (SECOND_RUN, true)] {
+        let mut cmd = fx.create_at(run_time);
+        if live {
+            cmd.arg("--live");
+        }
+        cmd.assert().success();
+        let show = show_run_json(&fx, run_time);
+        let snap_id = archive_by_name(&show, "alpha")["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ls_out = fx.restic_raw(&fx.local_repo(), &["ls", &snap_id]);
+        assert!(
+            ls_out.contains("/apps/alpha/omit\u{FFFD}.tmp"),
+            "literal U+FFFD file dropped in live={live}: {ls_out}"
+        );
+        assert!(
+            ls_out.contains("/apps/alpha/dir\u{FFFD}/keep.txt"),
+            "literal U+FFFD dir contents dropped in live={live}: {ls_out}"
+        );
+    }
+}
+
+fn assert_negated_non_utf8_file_survives_live_mode() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Non-UTF-8 file kept by a negated rule (`*` + `!/keep?.txt`) survives live mode.
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    fx2.write(
+        "stack/alpha/backup.toml",
+        "exclude = [\"*\", \"!/keep?.txt\"]\n",
+    );
+    let kept_raw = fx2
+        .path("apps/alpha")
+        .join(OsStr::from_bytes(b"keep\xff.txt"));
+    fs::write(&kept_raw, "kept-non-utf8").unwrap();
+    fx2.create_at(FIRST_RUN).arg("--live").assert().success();
+    let show2 = show_run_json(&fx2, FIRST_RUN);
+    let snap2 = archive_by_name(&show2, "alpha")["snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let raw_ls = Command::new(restic_bin())
+        .args(["-r", &fx2.local_repo().display().to_string(), "ls", &snap2])
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("RESTIC_CACHE_DIR", fx2.path("restic-cache"))
+        .output()
+        .unwrap();
+    assert!(raw_ls.status.success());
+    assert!(
+        raw_ls
+            .stdout
+            .windows(b"keep\xff.txt".len())
+            .any(|w| w == b"keep\xff.txt"),
+        "kept non-UTF-8 file missing from live snapshot"
+    );
 }
 
 #[test]
@@ -2887,7 +3026,56 @@ exec "{}" "$@"
 #[test]
 fn missing_local_app_does_not_abort_ls_or_sync_and_complete_orphan_uses_manifest() {
     assert_missing_local_app_keeps_ls_and_sync_working();
+    assert_missing_local_app_with_complete_remote_reports_local_plus_remote();
     assert_complete_run_with_extra_orphan_uses_manifest_fallback();
+}
+
+fn assert_missing_local_app_with_complete_remote_reports_local_plus_remote() {
+    // Upload a complete 2-app run to remote, then forget ONLY the local `beta`
+    // snapshot: `ls --all` must report `place = "local+remote"` (not
+    // `local+remote(incomplete)`), matching `ls --remote` and `backup upload`.
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+    let local_snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(&fx.local_repo(), &["snapshots", "--json"])).unwrap();
+    let beta_id = local_snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "app:beta")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.restic_raw(&fx.local_repo(), &["forget", &beta_id]);
+
+    let ls_all = fx
+        .remote()
+        .args(["backup", "ls", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ls_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls_all.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&ls_all.stdout).unwrap();
+    assert_eq!(parsed["runs"][0]["name"], FIRST_RUN);
+    assert_eq!(parsed["runs"][0]["state"], "incomplete");
+    assert_eq!(parsed["runs"][0]["place"], "local+remote");
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
 }
 
 fn assert_missing_local_app_keeps_ls_and_sync_working() {

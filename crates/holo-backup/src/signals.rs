@@ -1123,13 +1123,14 @@ mod tests {
         assert!(has_active_graceful_restic(&state));
 
         // Also confirm that when the follow-up SIGINT terminates the helper,
-        // `wait_for_restic_exit_with` exits immediately before the grace deadline.
+        // `wait_for_restic_exit_with` exits promptly (well before the 5 s grace deadline).
         let mut signaled2 = BTreeSet::from(["holo-helper-exec-race".to_owned()]);
         let mut calls2 = 1usize;
         let clear_state = Arc::clone(&state);
+        let started = Instant::now();
         wait_for_restic_exit_with(
             &state,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             Duration::from_millis(20),
             Duration::from_millis(60),
             &mut signaled2,
@@ -1142,5 +1143,10 @@ mod tests {
         );
         assert_eq!(calls2, 2);
         assert!(!has_active_graceful_restic(&state));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt exit after follow-up SIGINT cleared helper, took {:?}",
+            started.elapsed()
+        );
     }
 }

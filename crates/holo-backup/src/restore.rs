@@ -124,12 +124,13 @@ impl Paths {
 
 pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     let _lock = BackupLock::take(config.path())?;
+    let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
     let interrupt = if args.dry_run {
-        crate::run::prepare(config, true)?;
+        crate::run::prepare(config, &env_pass, true)?;
         None
     } else {
         let interrupt = Interrupt::new(config)?;
-        interrupt.finish("restore", crate::run::prepare(config, false))?;
+        interrupt.finish("restore", crate::run::prepare(config, &env_pass, false))?;
         Some(interrupt)
     };
     let restic = prepare_restic(args, config, interrupt.as_ref())?;
@@ -550,7 +551,7 @@ impl Plan {
                 .collect();
             plan_apps(target, group, &data, &names, selected, &stacks, current)?
         };
-        leftovers(&data)?;
+        leftovers(current, &data)?;
         if remap.from != remap.to {
             note!(
                 "remap UID {} to {}, GID {} to {}",
@@ -781,20 +782,36 @@ fn plan_apps(
     Ok(apps)
 }
 
+fn mask_restore_msg(config: &Config, post: Option<&Config>, password: &str, text: &str) -> String {
+    crate::restic::sanitize(config, post, password, text)
+}
+
+fn mask_restore_env(config: &Config, text: &str) -> String {
+    let pw = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
+    crate::restic::sanitize(config, None, &pw, text)
+}
+
 fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
     let containers = Containers::read(config)?;
     for app in apps {
         let paths = &app.paths;
-        note!("restore {} to {}", app.name, paths.live.display());
+        note!(
+            "restore {} to {}",
+            mask_restore_env(config, &app.name),
+            mask_restore_env(config, &paths.live.display().to_string())
+        );
         if extract::directory(&paths.live)? {
             if discard {
                 detail!("discard the old app folder after containers restart");
             } else {
-                detail!("move the old app folder to {}", paths.old.display());
+                detail!(
+                    "move the old app folder to {}",
+                    mask_restore_env(config, &paths.old.display().to_string())
+                );
             }
         }
         for target in containers.for_restore(&paths.live, data)?.iter().rev() {
-            detail!("stop container {}", target.name);
+            detail!("stop container {}", mask_restore_env(config, &target.name));
         }
     }
     Ok(())
@@ -851,7 +868,10 @@ impl RestoreContext<'_> {
         };
         let exclude_btrfs_xattrs = !verified_nocow.is_empty();
 
-        step!("restoring {}", app.name);
+        let mask = |text: &str| {
+            mask_restore_msg(self.config, self.post_config, self.restic.password(), text)
+        };
+        step!("restoring {}", mask(&app.name));
         if let Err(err) = self.run_restore_helper(
             helper,
             &app.name,
@@ -861,7 +881,7 @@ impl RestoreContext<'_> {
             exclude_btrfs_xattrs,
         ) {
             // Strictly pre-exchange: safe to remove the root-owned staging wrapper.
-            cleanup_extract_stage(helper, self.data, &paths.wrap);
+            cleanup_extract_stage(helper, self.data, &paths.wrap, &mask);
             return Err(err).with_context(|| format!("restore {}", app.name));
         }
 
@@ -870,19 +890,20 @@ impl RestoreContext<'_> {
         // Once exchange begins, NEVER run recursive remove_cleanup on `paths.wrap`:
         // if renaming swapped-out live data to `paths.old` fails, original data
         // resides inside `paths.wrap/apps/<app>`.
-        finish_exchange(helper.exchange(self.data, &paths), stopped.start())?;
+        finish_exchange(helper.exchange(self.data, &paths), stopped.start(), &mask)?;
         if let Err(err) = helper.remove_empty_wrapper(self.data, &paths.wrap) {
             warn!(
-                "restore wrapper {} was not empty and stays on disk: {err:#}",
-                paths.wrap.display()
+                "restore wrapper {} was not empty and stays on disk: {}",
+                mask(&paths.wrap.display().to_string()),
+                mask(&format!("{err:#}"))
             );
         }
         if self.discard {
             helper.remove(self.data, &paths.old)?;
         } else if paths.old.is_dir() {
-            note!("old data is in {}", paths.old.display());
+            note!("old data is in {}", mask(&paths.old.display().to_string()));
         }
-        done!("restored {}", app.name);
+        done!("restored {}", mask(&app.name));
         Ok(restarted)
     }
 
@@ -939,10 +960,13 @@ impl RestoreContext<'_> {
             Err(err) => Err(match helper.remove_cleanup(self.data, &paths.wrap) {
                 Ok(()) => err,
                 Err(cleanup) => {
-                    warn!(
-                        "the unpacked copy stays in {}; remove it",
-                        paths.wrap.display()
+                    let masked_wrap = mask_restore_msg(
+                        self.config,
+                        self.post_config,
+                        self.restic.password(),
+                        &paths.wrap.display().to_string(),
                     );
+                    warn!("the unpacked copy stays in {masked_wrap}; remove it");
                     err.context(format!("could not remove the staged app: {cleanup:#}"))
                 }
             }),
@@ -950,23 +974,36 @@ impl RestoreContext<'_> {
     }
 }
 
-fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, wrap: &Path) {
+fn cleanup_extract_stage(
+    helper: &Helper<'_>,
+    data: &Path,
+    wrap: &Path,
+    mask: &impl Fn(&str) -> String,
+) {
     if fs::symlink_metadata(wrap).is_ok()
         && let Err(cleanup) = helper.remove_cleanup(data, wrap)
     {
         warn!(
-            "the unpacked copy stays in {}; remove it ({cleanup:#})",
-            wrap.display()
+            "the unpacked copy stays in {}; remove it ({})",
+            mask(&wrap.display().to_string()),
+            mask(&format!("{cleanup:#}"))
         );
     }
 }
 
-fn finish_exchange(exchanged: Result<()>, started: Result<()>) -> Result<()> {
+fn finish_exchange(
+    exchanged: Result<()>,
+    started: Result<()>,
+    mask: &impl Fn(&str) -> String,
+) -> Result<()> {
     if let Err(start_err) = started {
         if let Err(exchange_err) = exchanged
             && !exchange_err.is::<Cancelled>()
         {
-            warn!("exchange app folders failed: {exchange_err:#}");
+            warn!(
+                "exchange app folders failed: {}",
+                mask(&format!("{exchange_err:#}"))
+            );
         }
         return Err(start_err);
     }
@@ -993,7 +1030,7 @@ fn stop_for_restore<'a>(
     Stopped::stop(config, app, targets, interrupt)
 }
 
-fn leftovers(data: &Path) -> Result<()> {
+fn leftovers(config: &Config, data: &Path) -> Result<()> {
     let entries = match fs::read_dir(data) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1007,7 +1044,10 @@ fn leftovers(data: &Path) -> Result<()> {
             continue;
         }
         if let Some(message) = leftover_note(&name) {
-            note!("{} {message}", entry.path().display());
+            note!(
+                "{} {message}",
+                mask_restore_env(config, &entry.path().display().to_string())
+            );
         }
     }
     Ok(())

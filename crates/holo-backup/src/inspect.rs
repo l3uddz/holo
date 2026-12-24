@@ -126,7 +126,10 @@ fn run_rm(
         bail!("could not remove run {run} from {repo_arg}");
     }
     state::clear_prune_pending(config, target.is_remote())?;
-    done!("removed run {run} from {repo_arg}");
+    done!(
+        "removed run {run} from {}",
+        restic::sanitize(config, None, restic.password(), &repo_arg)
+    );
     Ok(ExitCode::SUCCESS)
 }
 

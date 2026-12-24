@@ -103,7 +103,7 @@ pub(crate) fn read_host(config: &Config, host: &str) -> HostState {
     if collides_with_config(config, &path) {
         return HostState::default();
     }
-    let Some(mut file) = load_lenient(&path) else {
+    let Some(mut file) = load_lenient(config, &path) else {
         return HostState::default();
     };
     let Some(entry) = file.hosts.remove(host) else {
@@ -116,7 +116,7 @@ pub(crate) fn read_host(config: &Config, host: &str) -> HostState {
     {
         warn!(
             "ignoring backup state cache {}: invalid run timestamp",
-            path.display()
+            mask_state_text(config, &path.display().to_string())
         );
         return HostState::default();
     }
@@ -129,7 +129,7 @@ pub(crate) fn is_prune_pending(config: &Config, remote: bool) -> bool {
     if collides_with_config(config, &path) {
         return false;
     }
-    load_lenient(&path).is_some_and(|file| {
+    load_lenient(config, &path).is_some_and(|file| {
         if remote {
             file.remote_prune_pending
         } else {
@@ -145,7 +145,7 @@ pub(crate) fn is_prune_pending(config: &Config, remote: bool) -> bool {
 pub(crate) fn mark_prune_pending(config: &Config, remote: bool) -> Result<bool> {
     check_state_path(config)?;
     let path = state_path(config);
-    let mut state = load_lenient(&path).unwrap_or_default();
+    let mut state = load_lenient(config, &path).unwrap_or_default();
     let flag = if remote {
         &mut state.remote_prune_pending
     } else {
@@ -164,7 +164,7 @@ pub(crate) fn mark_prune_pending(config: &Config, remote: bool) -> Result<bool> 
 pub(crate) fn clear_prune_pending(config: &Config, remote: bool) -> Result<()> {
     check_state_path(config)?;
     let path = state_path(config);
-    let Some(mut state) = load_lenient(&path) else {
+    let Some(mut state) = load_lenient(config, &path) else {
         return Ok(());
     };
     let flag = if remote {
@@ -189,11 +189,11 @@ pub(crate) fn save_host_healthy(
     apps: Vec<String>,
 ) {
     if let Err(err) = check_state_path(config) {
-        warn!("{err:#}");
+        warn!("{}", mask_state_text(config, &format!("{err:#}")));
         return;
     }
     let path = state_path(config);
-    let mut state = load_lenient(&path).unwrap_or_default();
+    let mut state = load_lenient(config, &path).unwrap_or_default();
     state.hosts.insert(
         host.to_owned(),
         HostState {
@@ -203,17 +203,27 @@ pub(crate) fn save_host_healthy(
         },
     );
     if let Err(err) = write_state(&path, &state) {
-        warn!("cannot save backup state {}: {err:#}", path.display());
+        warn!(
+            "cannot save backup state {}: {}",
+            mask_state_text(config, &path.display().to_string()),
+            mask_state_text(config, &format!("{err:#}"))
+        );
     }
 }
 
-fn load_lenient(path: &Path) -> Option<StateFile> {
+fn mask_state_text(config: &Config, text: &str) -> String {
+    let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
+    crate::restic::sanitize(config, None, &env_pass, text)
+}
+
+fn load_lenient(config: &Config, path: &Path) -> Option<StateFile> {
     match load_state_file(path) {
         Ok(state) => state,
         Err(err) => {
             warn!(
-                "ignoring unreadable backup state {}: {err:#}",
-                path.display()
+                "ignoring unreadable backup state {}: {}",
+                mask_state_text(config, &path.display().to_string()),
+                mask_state_text(config, &format!("{err:#}"))
             );
             None
         }

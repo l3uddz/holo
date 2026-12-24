@@ -111,7 +111,7 @@ impl Create<'_> {
             return Ok(ExitCode::SUCCESS);
         }
         let _lock = BackupLock::take(self.config.path())?;
-        let host = prepare(self.config, true).map_err(mask)?;
+        let host = prepare(self.config, password, true).map_err(mask)?;
         let base = if target.is_remote() {
             None
         } else {
@@ -288,7 +288,10 @@ impl Create<'_> {
                 crate::restic::sanitize(self.config, None, password, &format!("{err:#}"))
             )
         };
-        let host = interrupt.finish("backup", prepare(self.config, false).map_err(mask_err))?;
+        let host = interrupt.finish(
+            "backup",
+            prepare(self.config, password, false).map_err(mask_err),
+        )?;
         let base = if target.is_remote() {
             None
         } else {
@@ -444,13 +447,13 @@ struct BackupSetup {
     was_pending: bool,
 }
 
-pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
+pub(crate) fn prepare(config: &Config, password: &str, dry_run: bool) -> Result<Host> {
     if !dry_run {
         stops::recover(config)?;
         helper::sweep(config)?;
     }
     let host = Host::read(&config.data_dir())?;
-    host.sweep(dry_run)?;
+    host.sweep(config, password, dry_run)?;
     Ok(host)
 }
 
@@ -481,9 +484,17 @@ fn read_local_groups_if_present(
         return Ok(Vec::new());
     };
     let config_file = local_path.join("config");
-    let exists = config_file
-        .try_exists()
-        .with_context(|| format!("inspect backup repository {}", local_path.display()))?;
+    let exists = config_file.try_exists().with_context(|| {
+        format!(
+            "inspect backup repository {}",
+            crate::restic::sanitize(
+                config,
+                None,
+                restic.password(),
+                &local_path.display().to_string()
+            )
+        )
+    })?;
     if !exists {
         return Ok(Vec::new());
     }
@@ -502,10 +513,12 @@ fn missing_config_message(
     interrupt: Option<&Interrupt>,
 ) -> Result<Option<String>> {
     let path = config.path();
-    if path
-        .try_exists()
-        .with_context(|| format!("check the config file {}", path.display()))?
-    {
+    if path.try_exists().with_context(|| {
+        format!(
+            "check the config file {}",
+            crate::restic::sanitize(config, None, restic.password(), &path.display().to_string())
+        )
+    })? {
         return Ok(None);
     }
     let prior_run = if target.is_remote() {
@@ -653,7 +666,7 @@ fn preview_apps(
     for (app, mode) in jobs {
         note!(
             "{} ({}): {}",
-            app.name,
+            crate::restic::sanitize(config, None, password, &app.name),
             mode.as_str(),
             crate::restic::sanitize(config, None, password, &app.source.display().to_string())
         );

@@ -194,7 +194,15 @@ impl BackupRun<'_> {
         if let Some(mut snap) = snap.take()
             && let Err(err) = snap.clean()
         {
-            warn!("could not remove btrfs snapshot: {err:#}");
+            warn!(
+                "could not remove btrfs snapshot: {}",
+                restic::sanitize(
+                    self.config,
+                    None,
+                    self.restic.password(),
+                    &format!("{err:#}")
+                )
+            );
             any_failed = true;
         }
         Ok((any_failed, had_failed_or_rewritten))
@@ -206,9 +214,12 @@ impl BackupRun<'_> {
             return None;
         }
         match self.host.eligible() {
-            Ok(()) => Snapshot::take(self.host.data(), time),
+            Ok(()) => Snapshot::take(self.config, self.restic.password(), self.host.data(), time),
             Err(reason) => {
-                note!("stopping containers per app: {reason}");
+                note!(
+                    "stopping containers per app: {}",
+                    restic::sanitize(self.config, None, self.restic.password(), reason)
+                );
                 None
             }
         }
@@ -249,12 +260,13 @@ impl BackupRun<'_> {
         warned_broad: &mut BTreeSet<String>,
         archive: &mut Archive,
     ) -> Result<bool> {
-        step!("backing up {} ({})", app.name, mode.as_str());
+        let shown_app = restic::sanitize(self.config, None, self.restic.password(), &app.name);
+        step!("backing up {shown_app} ({})", mode.as_str());
         let stopped = if mode.stops() {
             match self.stop_app_containers(app, warned_broad) {
                 Ok(stopped) => Some(stopped),
                 Err(err) => {
-                    record_app_failure(archive, "stop", &err);
+                    record_app_failure(self.config, self.restic.password(), archive, "stop", &err);
                     return Ok(false);
                 }
             }
@@ -280,17 +292,44 @@ impl BackupRun<'_> {
         let helper_out = match (outcome, restart_res) {
             (Ok(out), Ok(())) => out,
             (Err(err), Ok(())) => {
-                let res = handle_helper_error(self.target, archive, &err)?;
+                let res = handle_helper_error(
+                    self.config,
+                    self.restic.password(),
+                    self.target,
+                    archive,
+                    &err,
+                )?;
                 self.forget_stray_app_snapshots(host_name, run_time, app)?;
                 return Ok(res);
             }
             (Ok(_), Err(start_err)) => {
-                record_app_failure(archive, "restart", &start_err);
+                record_app_failure(
+                    self.config,
+                    self.restic.password(),
+                    archive,
+                    "restart",
+                    &start_err,
+                );
                 return Err(start_err);
             }
             (Err(err), Err(start_err)) => {
-                warn!("app {} failed: {err:#}", app.name);
-                record_app_failure(archive, "restart", &start_err);
+                warn!(
+                    "app {} failed: {}",
+                    restic::sanitize(self.config, None, self.restic.password(), &app.name),
+                    restic::sanitize(
+                        self.config,
+                        None,
+                        self.restic.password(),
+                        &format!("{err:#}")
+                    )
+                );
+                record_app_failure(
+                    self.config,
+                    self.restic.password(),
+                    archive,
+                    "restart",
+                    &start_err,
+                );
                 return Err(start_err);
             }
         };
@@ -376,7 +415,13 @@ impl BackupRun<'_> {
                         app.name
                     ));
                 }
-                record_app_failure(archive, "backup", &anyhow::anyhow!("{detail_err}"));
+                record_app_failure(
+                    self.config,
+                    self.restic.password(),
+                    archive,
+                    "backup",
+                    &anyhow::anyhow!("{detail_err}"),
+                );
                 return Ok(false);
             }
             for rec in &out.result.errors {
@@ -420,7 +465,7 @@ impl BackupRun<'_> {
         };
         done!(
             "backed up {} (added {}, {} total)",
-            app.name,
+            restic::sanitize(self.config, None, self.restic.password(), &app.name),
             size(archive.size),
             size(archive.bytes_read)
         );
@@ -468,7 +513,13 @@ impl BackupRun<'_> {
         }
         archive.snapshot_id = None;
         archive.canonical_id = None;
-        record_app_failure(archive, "exclude rewrite", &anyhow::anyhow!("{masked_err}"));
+        record_app_failure(
+            self.config,
+            self.restic.password(),
+            archive,
+            "exclude rewrite",
+            &anyhow::anyhow!("{masked_err}"),
+        );
         Ok(true)
     }
 
@@ -483,10 +534,11 @@ impl BackupRun<'_> {
     ) -> std::result::Result<bool, RewriteFailure> {
         let nodes = self
             .restic
-            .ls(
+            .ls_exact_app_nodes(
                 self.config,
                 &self.target.restic_arg(),
                 snap_id,
+                app_root,
                 Some(self.interrupt),
             )
             .map_err(RewriteFailure::BeforeRewrite)?;
@@ -573,10 +625,11 @@ impl BackupRun<'_> {
     ) -> std::result::Result<(), RewriteFailure> {
         let verified_nodes = self
             .restic
-            .ls(
+            .ls_exact_app_nodes(
                 self.config,
                 &self.target.restic_arg(),
                 new_snap_id,
+                app_root,
                 Some(self.interrupt),
             )
             .map_err(RewriteFailure::AfterRewrite)?;
@@ -648,6 +701,8 @@ enum RewriteFailure {
 }
 
 fn handle_helper_error(
+    config: &Config,
+    password: &str,
     target: &RepoTarget,
     archive: &mut Archive,
     err: &anyhow::Error,
@@ -660,14 +715,22 @@ fn handle_helper_error(
     {
         bail!("backup_dir ran out of space during backup: {text}");
     }
-    record_app_failure(archive, "backup", err);
+    record_app_failure(config, password, archive, "backup", err);
     Ok(false)
 }
 
-fn record_app_failure(archive: &mut Archive, stage: &'static str, err: &anyhow::Error) {
-    warn!("app {} failed: {err:#}", archive.name);
+fn record_app_failure(
+    config: &Config,
+    password: &str,
+    archive: &mut Archive,
+    stage: &'static str,
+    err: &anyhow::Error,
+) {
+    let masked_name = restic::sanitize(config, None, password, &archive.name);
+    let masked_err = restic::sanitize(config, None, password, &format!("{err:#}"));
+    warn!("app {masked_name} failed: {masked_err}");
     archive.status = Status::Failed;
-    archive.error = Some(format!("{err:#}"));
+    archive.error = Some(masked_err);
     archive.failure_stage = Some(stage);
 }
 

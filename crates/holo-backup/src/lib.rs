@@ -200,7 +200,7 @@ enum HelperCommand {
 ///
 /// Returns an error when the requested operation cannot finish.
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
-    match &args.command {
+    let res = match &args.command {
         BackupCommand::Create(args) => run::create(config, version, args),
         BackupCommand::Ls {
             remote,
@@ -234,7 +234,8 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
             json,
         } => inspect::show(config, run, *remote, host.as_deref(), *json),
         BackupCommand::Rm { run, remote } => inspect::rm(config, run, *remote),
-    }
+    };
+    mask_command_error(config, res)
 }
 
 /// Restores host settings, stacks or app data from a backup run.
@@ -243,7 +244,18 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
 ///
 /// Returns an error when the run, its snapshots, or a restore operation fails.
 pub fn run_restore(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
-    restore::run(args, config)
+    mask_command_error(config, restore::run(args, config))
+}
+
+fn mask_command_error(config: &Config, res: Result<ExitCode>) -> Result<ExitCode> {
+    res.map_err(|err| {
+        if err.is::<Skipped>() || err.is::<Interrupted>() {
+            return err;
+        }
+        let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
+        let masked = restic::sanitize(config, None, &env_pass, &format!("{err:#}"));
+        anyhow::anyhow!("{masked}")
+    })
 }
 
 /// Runs an operation in the backup helper without loading host preferences.

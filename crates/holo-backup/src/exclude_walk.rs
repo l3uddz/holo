@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, ensure};
 use ignore::gitignore::Gitignore;
 use tracing::warn;
 
-use crate::restic::LsNode;
+use crate::restic::RawLsNode;
 
 /// Result of collecting exact Restic `--exclude-file` patterns.
 #[derive(Debug, Default)]
@@ -295,52 +295,56 @@ fn emit_excluded(
     Ok(())
 }
 
-/// Checks a mutable-source (`live` or `stopped`) snapshot's `restic ls --json`
+type RawChild<'a> = (&'a RawLsNode, &'a [u8]);
+type ParentGroups<'a> = BTreeMap<(usize, Vec<u8>), Vec<RawChild<'a>>>;
+
+/// Checks a mutable-source (`live` or `stopped`) snapshot's exact raw-byte
 /// nodes against `exclude` and special file types, returning exact
 /// `--exclude-file` patterns to pass to `restic rewrite --forget` if any
 /// raced entry snuck in between the pre-walk and Restic's scan.
+///
+/// Fails closed if any raced excluded/special entry (or its ancestor) contains
+/// non-UTF-8 bytes that cannot be represented in Restic's UTF-8 exclude file.
 pub(crate) fn find_raced_excludes(
     app_root: &str,
-    nodes: &[LsNode],
+    nodes: &[RawLsNode],
     exclude: &Gitignore,
 ) -> Result<ExcludeWalk> {
     let root = app_root.trim_end_matches('/');
-    let prefix = format!("{root}/");
-    let mut by_parent: BTreeMap<String, Vec<(&LsNode, &str)>> = BTreeMap::new();
-    let mut dir_has_children: BTreeSet<String> = BTreeSet::new();
+    let mut by_parent: ParentGroups<'_> = BTreeMap::new();
+    let mut dir_has_children: BTreeSet<Vec<u8>> = BTreeSet::new();
     for node in nodes {
-        let Some(rel) = node.path.strip_prefix(&prefix) else {
-            continue;
-        };
-        if rel.is_empty() {
+        if node.raw_rel.is_empty() {
             continue;
         }
-        let (parent, name) = split_parent_name(&node.path);
-        dir_has_children.insert(parent.to_owned());
+        let (parent, name) = split_parent_name_bytes(&node.raw_rel);
+        let depth = if parent.is_empty() {
+            0
+        } else {
+            parent.split(|&b| b == b'/').count()
+        };
+        dir_has_children.insert(parent.to_vec());
         by_parent
-            .entry(parent.to_owned())
+            .entry((depth, parent.to_vec()))
             .or_default()
             .push((node, name));
     }
 
     let mut walk = ExcludeWalk::default();
-    let mut excluded_dirs: Vec<String> = Vec::new();
-    let mut escaped_parents: BTreeMap<String, std::result::Result<String, String>> =
+    let mut excluded_dirs: Vec<Vec<u8>> = Vec::new();
+    let mut escaped_parents: BTreeMap<Vec<u8>, std::result::Result<String, String>> =
         BTreeMap::new();
-    escaped_parents.insert(root.to_owned(), escape_root_path(Path::new(root)));
-    for (parent, children) in by_parent {
-        if excluded_dirs
-            .iter()
-            .any(|ancestor| parent == *ancestor || parent.starts_with(&format!("{ancestor}/")))
-        {
+    escaped_parents.insert(Vec::new(), escape_root_path(Path::new(root)));
+    for ((_, parent), children) in by_parent {
+        if is_under_excluded_dir(&parent, &excluded_dirs) {
             continue;
         }
         let parent_escaped = escaped_parents
             .get(&parent)
             .cloned()
-            .unwrap_or_else(|| escape_path_fallback(&parent));
+            .unwrap_or_else(|| escape_rel_parent_fallback(root, &parent));
         collect_raced_in_dir(
-            &prefix,
+            root,
             &parent_escaped,
             &children,
             &dir_has_children,
@@ -353,29 +357,58 @@ pub(crate) fn find_raced_excludes(
     Ok(walk)
 }
 
+fn is_under_excluded_dir(parent: &[u8], excluded_dirs: &[Vec<u8>]) -> bool {
+    excluded_dirs.iter().any(|ancestor| {
+        parent == ancestor.as_slice()
+            || (parent.len() > ancestor.len()
+                && parent.starts_with(ancestor)
+                && parent[ancestor.len()] == b'/')
+    })
+}
+
+fn escape_rel_parent_fallback(root: &str, parent: &[u8]) -> std::result::Result<String, String> {
+    let Ok(rel_str) = std::str::from_utf8(parent) else {
+        return Err(format!(
+            "cannot exclude raced path under non-UTF-8 directory {root}/{}",
+            String::from_utf8_lossy(parent)
+        ));
+    };
+    let full = if rel_str.is_empty() {
+        root.to_owned()
+    } else {
+        format!("{root}/{rel_str}")
+    };
+    escape_path_fallback(&full)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_raced_in_dir(
-    prefix: &str,
+    root: &str,
     parent_escaped: &std::result::Result<String, String>,
-    children: &[(&LsNode, &str)],
-    dir_has_children: &BTreeSet<String>,
+    children: &[(&RawLsNode, &[u8])],
+    dir_has_children: &BTreeSet<Vec<u8>>,
     exclude: &Gitignore,
-    excluded_dirs: &mut Vec<String>,
-    escaped_parents: &mut BTreeMap<String, std::result::Result<String, String>>,
+    excluded_dirs: &mut Vec<Vec<u8>>,
+    escaped_parents: &mut BTreeMap<Vec<u8>, std::result::Result<String, String>>,
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
     let mut kept_siblings = Vec::new();
+    let mut non_utf8_preserved = Vec::new();
     let mut kept_dirs = Vec::new();
     let mut raced = Vec::new();
     for &(node, name) in children {
         let is_kept = classify_raced_node(
-            prefix,
+            root,
             node,
             name,
             dir_has_children,
             exclude,
             excluded_dirs,
             &mut kept_siblings,
+            &mut non_utf8_preserved,
             &mut raced,
             walk,
         );
@@ -384,35 +417,53 @@ fn collect_raced_in_dir(
         }
     }
     for (node, name) in kept_dirs {
-        let child_escaped =
-            extend_escaped_str(parent_escaped, name, &kept_siblings, Path::new(&node.path));
-        escaped_parents.insert(node.path.clone(), child_escaped);
+        let full_display = format!("{root}/{}", String::from_utf8_lossy(&node.raw_rel));
+        let child_escaped = extend_escaped_dir(
+            parent_escaped,
+            OsStr::from_bytes(name),
+            &kept_siblings,
+            &non_utf8_preserved,
+            Path::new(&full_display),
+        );
+        escaped_parents.insert(node.raw_rel.clone(), child_escaped);
     }
-    emit_raced_patterns(parent_escaped, &raced, &kept_siblings, walk)
+    emit_raced_patterns(
+        root,
+        parent_escaped,
+        &raced,
+        &kept_siblings,
+        &non_utf8_preserved,
+        walk,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn classify_raced_node<'a>(
-    prefix: &str,
-    node: &'a LsNode,
-    name: &'a str,
-    dir_has_children: &BTreeSet<String>,
+    root: &str,
+    node: &'a RawLsNode,
+    name: &'a [u8],
+    dir_has_children: &BTreeSet<Vec<u8>>,
     exclude: &Gitignore,
-    excluded_dirs: &mut Vec<String>,
+    excluded_dirs: &mut Vec<Vec<u8>>,
     kept_siblings: &mut Vec<String>,
-    raced: &mut Vec<(&'a LsNode, &'a str, bool)>,
+    non_utf8_preserved: &mut Vec<Vec<u8>>,
+    raced: &mut Vec<(&'a RawLsNode, &'a [u8], bool)>,
     walk: &mut ExcludeWalk,
 ) -> bool {
-    let rel = node.path.strip_prefix(prefix).unwrap_or(&node.path);
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
     let is_dir = node.kind == "dir";
-    let ignored = matches_raced_exclude(exclude, rel, is_dir);
+    let ignored = exclude
+        .matched(Path::new(OsStr::from_bytes(&node.raw_rel)), is_dir)
+        .is_ignore();
     let is_special = matches!(node.kind.as_str(), "fifo" | "dev" | "chardev" | "socket");
     if ignored && is_dir {
-        excluded_dirs.push(node.path.clone());
+        excluded_dirs.push(node.raw_rel.clone());
         // Excluded directories stay empty in the snapshot, so sibling newline
         // patterns must not match and delete them.
-        kept_siblings.push(name.to_owned());
-        if dir_has_children.contains(&node.path) {
+        record_preserved_name(OsStr::from_bytes(name), kept_siblings, non_utf8_preserved);
+        if dir_has_children.contains(&node.raw_rel) {
             raced.push((node, name, true));
         }
         false
@@ -421,49 +472,24 @@ fn classify_raced_node<'a>(
         false
     } else if is_special {
         if node.kind != "socket" {
-            walk.special_warnings.push(node.path.clone());
+            walk.special_warnings
+                .push(format!("{root}/{}", String::from_utf8_lossy(&node.raw_rel)));
             walk.warnings += 1;
         }
         raced.push((node, name, false));
         false
     } else {
-        kept_siblings.push(name.to_owned());
+        record_preserved_name(OsStr::from_bytes(name), kept_siblings, non_utf8_preserved);
         true
     }
 }
 
-fn matches_raced_exclude(exclude: &Gitignore, rel: &str, is_dir: bool) -> bool {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    if exclude.matched(rel, is_dir).is_ignore() {
-        return true;
-    }
-    if !rel.contains('\u{FFFD}') {
-        return false;
-    }
-    // `restic ls --json` replaces each invalid UTF-8 byte with U+FFFD (3 bytes
-    // in UTF-8), which can defeat byte-sensitive patterns like `omit?.tmp` or
-    // `omit[!a].tmp`. Re-test with each U+FFFD mapped back to one raw invalid
-    // byte (0xff) so raced non-UTF-8 exclusions always enter rewrite and fail
-    // closed on post-rewrite verification.
-    let mut probe = Vec::with_capacity(rel.len());
-    let mut remaining = rel;
-    while let Some(idx) = remaining.find('\u{FFFD}') {
-        probe.extend_from_slice(&remaining.as_bytes()[..idx]);
-        probe.push(0xff);
-        remaining = &remaining[idx + '\u{FFFD}'.len_utf8()..];
-    }
-    probe.extend_from_slice(remaining.as_bytes());
-    exclude
-        .matched(Path::new(OsStr::from_bytes(&probe)), is_dir)
-        .is_ignore()
-}
-
 fn emit_raced_patterns(
+    root: &str,
     parent_escaped: &std::result::Result<String, String>,
-    raced: &[(&LsNode, &str, bool)],
+    raced: &[(&RawLsNode, &[u8], bool)],
     kept_siblings: &[String],
+    non_utf8_preserved: &[Vec<u8>],
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
     if raced.is_empty() {
@@ -474,7 +500,19 @@ fn emit_raced_patterns(
         Err(reason) => anyhow::bail!("{reason}"),
     };
     for &(node, name, keep_dir_empty) in raced {
-        let comp = escape_component(name, kept_siblings, &[], Path::new(&node.path))?;
+        let full_display = format!("{root}/{}", String::from_utf8_lossy(&node.raw_rel));
+        let name_str = std::str::from_utf8(name).with_context(|| {
+            format!(
+                "cannot exclude raced non-UTF-8 path {full_display}; \
+                 Restic --exclude-file requires valid UTF-8 paths"
+            )
+        })?;
+        let comp = escape_component(
+            name_str,
+            kept_siblings,
+            non_utf8_preserved,
+            Path::new(&full_display),
+        )?;
         let pattern = if keep_dir_empty {
             format!("{parent_escaped}/{comp}/*")
         } else {
@@ -485,11 +523,10 @@ fn emit_raced_patterns(
     Ok(())
 }
 
-fn split_parent_name(path: &str) -> (&str, &str) {
-    match path.rsplit_once('/') {
-        Some(("", name)) => ("/", name),
-        Some((parent, name)) => (parent, name),
-        None => ("", path),
+fn split_parent_name_bytes(rel: &[u8]) -> (&[u8], &[u8]) {
+    match rel.iter().rposition(|&b| b == b'/') {
+        Some(idx) => (&rel[..idx], &rel[idx + 1..]),
+        None => (&[], rel),
     }
 }
 
@@ -556,15 +593,6 @@ fn extend_escaped_dir(
         non_utf8_preserved,
         full_path,
     )
-}
-
-fn extend_escaped_str(
-    parent: &std::result::Result<String, String>,
-    name: &str,
-    kept_siblings: &[String],
-    full_path: &Path,
-) -> std::result::Result<String, String> {
-    extend_escaped_str_with_raw(parent, name, kept_siblings, &[], full_path)
 }
 
 fn extend_escaped_str_with_raw(
@@ -678,6 +706,10 @@ fn escape_component(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn go_runes_string(bytes: &[u8]) -> String {
+    go_runes(bytes).into_iter().collect()
 }
 
 fn go_runes(mut bytes: &[u8]) -> Vec<char> {
@@ -838,28 +870,24 @@ mod tests {
     fn find_raced_excludes_catches_files_negated_rules_and_nonempty_excluded_dirs() {
         let rules = matcher(["*.tmp", "NewCache/", "*", "!/keep.txt"]).unwrap();
         let nodes = vec![
-            LsNode {
-                path: "/apps/plex".into(),
+            RawLsNode {
+                raw_rel: b"keep.txt".to_vec(),
+                kind: "file".into(),
+            },
+            RawLsNode {
+                raw_rel: b"raced.tmp".to_vec(),
+                kind: "file".into(),
+            },
+            RawLsNode {
+                raw_rel: b"NewCache".to_vec(),
                 kind: "dir".into(),
             },
-            LsNode {
-                path: "/apps/plex/keep.txt".into(),
+            RawLsNode {
+                raw_rel: b"NewCache/junk".to_vec(),
                 kind: "file".into(),
             },
-            LsNode {
-                path: "/apps/plex/raced.tmp".into(),
-                kind: "file".into(),
-            },
-            LsNode {
-                path: "/apps/plex/NewCache".into(),
-                kind: "dir".into(),
-            },
-            LsNode {
-                path: "/apps/plex/NewCache/junk".into(),
-                kind: "file".into(),
-            },
-            LsNode {
-                path: "/apps/plex/EmptyCache".into(),
+            RawLsNode {
+                raw_rel: b"EmptyCache".to_vec(),
                 kind: "dir".into(),
             },
         ];
@@ -904,20 +932,16 @@ mod tests {
 
         // Also works in find_raced_excludes for mutable-source snapshots.
         let nodes = vec![
-            LsNode {
-                path: "/apps/plex".into(),
+            RawLsNode {
+                raw_rel: b"dir\nparent".to_vec(),
                 kind: "dir".into(),
             },
-            LsNode {
-                path: "/apps/plex/dir\nparent".into(),
+            RawLsNode {
+                raw_rel: b"dirXparent".to_vec(),
                 kind: "dir".into(),
             },
-            LsNode {
-                path: "/apps/plex/dirXparent".into(),
-                kind: "dir".into(),
-            },
-            LsNode {
-                path: "/apps/plex/dir\nparent/raced.tmp".into(),
+            RawLsNode {
+                raw_rel: b"dir\nparent/raced.tmp".to_vec(),
                 kind: "file".into(),
             },
         ];
@@ -990,45 +1014,55 @@ mod tests {
     }
 
     #[test]
-    fn find_raced_excludes_matches_byte_sensitive_patterns_on_lossy_non_utf8_names() {
+    fn find_raced_excludes_distinguishes_literal_fffd_from_invalid_utf8_and_mixed_names() {
         let nodes = vec![
-            LsNode {
-                path: "/apps/alpha".to_owned(),
-                kind: "dir".to_owned(),
-            },
-            LsNode {
-                path: "/apps/alpha/omit\u{FFFD}.tmp".to_owned(),
+            RawLsNode {
+                raw_rel: b"omit\xef\xbf\xbd.tmp".to_vec(),
                 kind: "file".to_owned(),
             },
-            LsNode {
-                path: "/apps/alpha/cache\u{FFFD}".to_owned(),
+            RawLsNode {
+                raw_rel: b"dir\xef\xbf\xbd".to_vec(),
                 kind: "dir".to_owned(),
             },
-            LsNode {
-                path: "/apps/alpha/cache\u{FFFD}/secret.txt".to_owned(),
+            RawLsNode {
+                raw_rel: b"dir\xef\xbf\xbd/keep.txt".to_vec(),
                 kind: "file".to_owned(),
             },
-            LsNode {
-                path: "/apps/alpha/keep.txt".to_owned(),
+            RawLsNode {
+                raw_rel: b"keep.txt".to_vec(),
                 kind: "file".to_owned(),
             },
         ];
 
-        for pattern in ["omit?.tmp", "omit[!a].tmp"] {
+        // Literal UTF-8 U+FFFD (3 bytes) must NEVER be dropped by 1-byte patterns.
+        for pattern in ["omit?.tmp", "omit[!a].tmp", "dir?/"] {
             let rules = matcher([pattern]).unwrap();
             let found = find_raced_excludes("/apps/alpha", &nodes, &rules).unwrap();
-            assert_eq!(
-                found.patterns,
-                vec!["/apps/alpha/omit\u{FFFD}.tmp".to_owned()],
-                "pattern {pattern} should match lossy non-UTF-8 node"
+            assert!(
+                found.patterns.is_empty(),
+                "pattern {pattern} wrongly matched literal U+FFFD: {:?}",
+                found.patterns
             );
         }
 
-        let dir_rules = matcher(["cache?/"]).unwrap();
-        let found_dir = find_raced_excludes("/apps/alpha", &nodes, &dir_rules).unwrap();
-        assert_eq!(
-            found_dir.patterns,
-            vec!["/apps/alpha/cache\u{FFFD}/*".to_owned()]
-        );
+        // Mixed literal U+FFFD + invalid byte (4 bytes) under `omit????.tmp` must fail closed.
+        let mixed_nodes = vec![RawLsNode {
+            raw_rel: b"omit\xef\xbf\xbd\xff.tmp".to_vec(),
+            kind: "file".to_owned(),
+        }];
+        let mixed_rules = matcher(["omit????.tmp"]).unwrap();
+        let err = find_raced_excludes("/apps/alpha", &mixed_nodes, &mixed_rules)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-UTF-8"), "{err}");
+
+        // Non-UTF-8 file kept by negated pattern (`*` + `!/keep?.txt`) stays untouched.
+        let kept_non_utf8 = vec![RawLsNode {
+            raw_rel: b"keep\xff.txt".to_vec(),
+            kind: "file".to_owned(),
+        }];
+        let negated_rules = matcher(["*", "!/keep?.txt"]).unwrap();
+        let kept_res = find_raced_excludes("/apps/alpha", &kept_non_utf8, &negated_rules).unwrap();
+        assert!(kept_res.patterns.is_empty(), "{:?}", kept_res.patterns);
     }
 }

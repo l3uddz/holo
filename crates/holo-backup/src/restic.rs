@@ -141,6 +141,29 @@ pub(crate) struct LsNode {
     pub kind: String,
 }
 
+/// One lossless node entry under an app root with exact raw OS bytes for its
+/// relative path (distinguishing valid UTF-8 U+FFFD from invalid UTF-8 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawLsNode {
+    pub raw_rel: Vec<u8>,
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+struct RawTreeBlob {
+    #[serde(default)]
+    nodes: Option<Vec<RawTreeEntry>>,
+}
+
+#[derive(Deserialize)]
+struct RawTreeEntry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    subtree: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct RawStats {
     total_size: u64,
@@ -677,6 +700,99 @@ impl Restic {
         let output = Self::run_captured(&mut cmd, interrupt, None)?;
         self.check_status(config, "ls", &output)?;
         parse_ls_json(&output.stdout)
+    }
+
+    /// Lists every node under `app_root` with exact lossless raw path bytes.
+    ///
+    /// Uses `restic ls --no-lock --json` directly when no path contains U+FFFD.
+    /// Whenever any node under `app_root` contains U+FFFD (which can represent
+    /// either a literal UTF-8 replacement character or a lossy invalid byte),
+    /// reads the lossless Go-quoted tree blobs via `restic cat tree` /
+    /// `restic cat blob` for the affected subtrees.
+    pub(crate) fn ls_exact_app_nodes(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        app_root: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<RawLsNode>> {
+        let nodes = self.ls(config, repo, snap_id, interrupt)?;
+        let root = app_root.trim_end_matches('/');
+        let prefix = format!("{root}/");
+        let has_fffd = nodes
+            .iter()
+            .any(|node| node.path.starts_with(&prefix) && node.path.contains('\u{FFFD}'));
+        if !has_fffd {
+            return Ok(nodes
+                .into_iter()
+                .filter_map(|node| {
+                    let rel = node.path.strip_prefix(&prefix)?;
+                    (!rel.is_empty()).then(|| RawLsNode {
+                        raw_rel: rel.as_bytes().to_vec(),
+                        kind: node.kind,
+                    })
+                })
+                .collect());
+        }
+        self.ls_exact_app_nodes_via_cat(config, repo, snap_id, root, &nodes, interrupt)
+    }
+
+    fn ls_exact_app_nodes_via_cat(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        root: &str,
+        lossy_nodes: &[LsNode],
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<RawLsNode>> {
+        let prefix = format!("{root}/");
+        let fffd_dirs = collect_fffd_ancestor_dirs(root, &prefix, lossy_nodes);
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let root_blob = self.cat_json(
+            config,
+            repo,
+            &pass,
+            "tree",
+            &format!("{snap_id}:{root}"),
+            interrupt,
+        )?;
+        let mut out = Vec::new();
+        let mut ctx = CatTreeCtx {
+            restic: self,
+            config,
+            repo,
+            pass: &pass,
+            fffd_dirs: &fffd_dirs,
+            lossy_nodes,
+            prefix: &prefix,
+            interrupt,
+        };
+        walk_raw_tree(&mut ctx, root_blob, &[], root, &mut out)?;
+        Ok(out)
+    }
+
+    fn cat_json(
+        &self,
+        config: &Config,
+        repo: &str,
+        pass: &Path,
+        kind: &str,
+        object: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<RawTreeBlob> {
+        let mut cmd = self.base_command(repo, pass);
+        cmd.args(["--quiet", "cat", kind, "--no-lock", object]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status(config, "cat tree", &output)?;
+        let json_slice = output
+            .stdout
+            .iter()
+            .position(|&b| b == b'{')
+            .map_or(&output.stdout[..], |idx| &output.stdout[idx..]);
+        serde_json::from_slice(json_slice).context("parse restic tree JSON")
     }
 
     /// Runs `restic backup .` from `staging_dir` for the `kind:config` snapshot.
@@ -1271,6 +1387,176 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     }
 }
 
+struct CatTreeCtx<'a> {
+    restic: &'a Restic,
+    config: &'a Config,
+    repo: &'a str,
+    pass: &'a Path,
+    fffd_dirs: &'a std::collections::BTreeSet<String>,
+    lossy_nodes: &'a [LsNode],
+    prefix: &'a str,
+    interrupt: Option<&'a Interrupt>,
+}
+
+fn collect_fffd_ancestor_dirs(
+    root: &str,
+    prefix: &str,
+    nodes: &[LsNode],
+) -> std::collections::BTreeSet<String> {
+    let mut dirs = std::collections::BTreeSet::new();
+    dirs.insert(root.to_owned());
+    for node in nodes {
+        if !node.path.starts_with(prefix) || !node.path.contains('\u{FFFD}') {
+            continue;
+        }
+        if node.kind == "dir" {
+            dirs.insert(node.path.clone());
+        }
+        let mut cur = node.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.len() < root.len() {
+                break;
+            }
+            dirs.insert(parent.to_owned());
+            if parent == root {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    dirs
+}
+
+fn walk_raw_tree(
+    ctx: &mut CatTreeCtx<'_>,
+    tree: RawTreeBlob,
+    parent_raw: &[u8],
+    parent_lossy: &str,
+    out: &mut Vec<RawLsNode>,
+) -> Result<()> {
+    for entry in tree.nodes.unwrap_or_default() {
+        let raw_name = unquote_restic_name(&entry.name)?;
+        let raw_rel = if parent_raw.is_empty() {
+            raw_name.clone()
+        } else {
+            let mut joined = Vec::with_capacity(parent_raw.len() + 1 + raw_name.len());
+            joined.extend_from_slice(parent_raw);
+            joined.push(b'/');
+            joined.extend_from_slice(&raw_name);
+            joined
+        };
+        out.push(RawLsNode {
+            raw_rel: raw_rel.clone(),
+            kind: entry.kind.clone(),
+        });
+        if entry.kind != "dir" {
+            continue;
+        }
+        let child_lossy = format!(
+            "{parent_lossy}/{}",
+            crate::exclude_walk::go_runes_string(&raw_name)
+        );
+        if ctx.fffd_dirs.contains(&child_lossy) {
+            let subtree = entry
+                .subtree
+                .as_deref()
+                .context("restic tree directory is missing a subtree ID")?;
+            let child_blob = ctx.restic.cat_json(
+                ctx.config,
+                ctx.repo,
+                ctx.pass,
+                "blob",
+                subtree,
+                ctx.interrupt,
+            )?;
+            walk_raw_tree(ctx, child_blob, &raw_rel, &child_lossy, out)?;
+        } else {
+            // Subtree has zero U+FFFD anywhere underneath, so `restic ls --json`
+            // already holds exact lossless UTF-8 paths for all descendants.
+            let sub_prefix = format!("{child_lossy}/");
+            for node in ctx.lossy_nodes {
+                if node.path.starts_with(&sub_prefix)
+                    && let Some(rel) = node.path.strip_prefix(ctx.prefix)
+                {
+                    out.push(RawLsNode {
+                        raw_rel: rel.as_bytes().to_vec(),
+                        kind: node.kind.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a Restic tree node name encoded with Go's `strconv.Quote` (without
+/// outer quotes) back into exact raw OS filename bytes.
+pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
+    let bytes = quoted.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        ensure!(i < bytes.len(), "truncated escape in restic tree node name");
+        let esc = bytes[i];
+        i += 1;
+        match esc {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(0x0B),
+            b'\\' => out.push(b'\\'),
+            b'"' => out.push(b'"'),
+            b'\'' => out.push(b'\''),
+            b'x' => {
+                let hex = take_hex(quoted, &mut i, 2)?;
+                out.push(u8::from_str_radix(hex, 16)?);
+            }
+            b'u' => push_unicode_escape(quoted, &mut i, 4, &mut out)?,
+            b'U' => push_unicode_escape(quoted, &mut i, 8, &mut out)?,
+            other => bail!(
+                "unsupported escape `\\{}` in restic tree node name",
+                char::from(other)
+            ),
+        }
+    }
+    Ok(out)
+}
+
+fn take_hex<'a>(quoted: &'a str, idx: &mut usize, len: usize) -> Result<&'a str> {
+    let end = idx
+        .checked_add(len)
+        .filter(|&end| end <= quoted.len())
+        .context("truncated hex escape in restic tree node name")?;
+    let slice = quoted
+        .get(*idx..end)
+        .context("invalid UTF-8 boundary in restic hex escape")?;
+    *idx = end;
+    Ok(slice)
+}
+
+fn push_unicode_escape(
+    quoted: &str,
+    idx: &mut usize,
+    digits: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let hex = take_hex(quoted, idx, digits)?;
+    let code = u32::from_str_radix(hex, 16)?;
+    let ch = char::from_u32(code).context("invalid Unicode scalar in restic tree node name")?;
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,6 +1599,33 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("dynamically linked"), "{err}");
+    }
+
+    #[test]
+    fn unquote_restic_name_recovers_exact_bytes_and_distinguishes_fffd_from_invalid_utf8() {
+        assert_eq!(unquote_restic_name("plain.txt").unwrap(), b"plain.txt");
+        assert_eq!(
+            unquote_restic_name("omit\u{FFFD}.tmp").unwrap(),
+            b"omit\xef\xbf\xbd.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name(r"omit\xff.tmp").unwrap(),
+            b"omit\xff.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name("omit\u{FFFD}\\xff.tmp").unwrap(),
+            b"omit\xef\xbf\xbd\xff.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name(r"lit\\xff.tmp").unwrap(),
+            b"lit\\xff.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name(r#"a\\b\"c\nd\te\rf\a\b\v\f\u0080\U0001f680"#).unwrap(),
+            b"a\\b\"c\nd\te\rf\x07\x08\x0b\x0c\xc2\x80\xf0\x9f\x9a\x80"
+        );
+        assert!(unquote_restic_name(r"bad\q").is_err());
+        assert!(unquote_restic_name(r"bad\x1").is_err());
     }
 
     #[test]

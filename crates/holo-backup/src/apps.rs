@@ -62,7 +62,7 @@ impl Plan {
         let mut apps = Vec::new();
         let mut missing = Vec::new();
         for mut app in self.apps {
-            if !selected(&app, self.addressed) {
+            if !selected(config, password, &app, self.addressed) {
                 continue;
             }
             match has_data(config, password, &app, manifest) {
@@ -104,26 +104,27 @@ pub(crate) fn name_error(name: &str) -> Option<&'static str> {
     }
 }
 
-fn selected(app: &App, addressed: bool) -> bool {
+fn selected(config: &Config, password: &str, app: &App, addressed: bool) -> bool {
     if addressed && !app.explicit {
         return false;
     }
     if let Some(reason) = name_error(&app.name) {
         warn!(
             "skipping app {}/{}: {reason}",
-            app.stack,
-            app.name.escape_debug()
+            mask(config, password, &app.stack),
+            mask(config, password, &app.name.escape_debug().to_string())
         );
         return false;
     }
     if !app.rules.skip {
         return true;
     }
+    let shown = mask(config, password, &app.name);
     if app.explicit {
-        note!("address overrides skip for {}", app.name);
+        note!("address overrides skip for {shown}");
         true
     } else {
-        note!("skip app {}", app.name);
+        note!("skip app {shown}");
         false
     }
 }
@@ -140,6 +141,7 @@ fn mask(config: &Config, password: &str, text: &str) -> String {
 
 fn has_data(config: &Config, password: &str, app: &App, manifest: &mut Manifest) -> DataFolder {
     let path = &app.source;
+    let shown_name = mask(config, password, &app.name);
     let display = mask(config, password, &path.display().to_string());
     let error = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => return DataFolder::Present,
@@ -148,7 +150,7 @@ fn has_data(config: &Config, password: &str, app: &App, manifest: &mut Manifest)
         }
         Ok(_) => format!("{display} is not a data folder"),
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            note!("{} has no data folder", app.name);
+            note!("{shown_name} has no data folder");
             return DataFolder::Missing;
         }
         Err(err) => mask(
@@ -157,7 +159,7 @@ fn has_data(config: &Config, password: &str, app: &App, manifest: &mut Manifest)
             &format!("inspect {}: {err}", path.display()),
         ),
     };
-    warn!("app {} failed: {error}", app.name);
+    warn!("app {shown_name} failed: {error}");
     let mut archive = Archive::new(
         Kind::App,
         app.name.clone(),
@@ -256,7 +258,7 @@ fn coverage(
         for service in stack.services.iter().filter(|service| !service.enabled) {
             note!(
                 "disabled service {}: labels aren't read; use backup.toml",
-                service.name
+                mask(config, password, &service.name)
             );
         }
         match stack.compose {
@@ -273,7 +275,7 @@ fn coverage(
             Err(err) => {
                 warn!(
                     "could not resolve stack {}: {}; only backup.toml rules apply",
-                    stack.name,
+                    mask(config, password, &stack.name),
                     mask(config, password, &format!("{err:#}"))
                 );
                 if let Some(record) = manifest

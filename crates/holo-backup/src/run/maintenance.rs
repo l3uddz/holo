@@ -291,20 +291,29 @@ fn prepare_remote_groups(
         repo::ensure_initialized(restic, config, remote_target, Some(local_target), interrupt)
     {
         interrupt.check()?;
-        warn!("remote repository unavailable: {err:#}");
+        warn!(
+            "remote repository unavailable: {}",
+            crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+        );
         return Ok(None);
     }
     let remote_arg = remote_target.restic_arg();
     if let Err(err) = restic.preflight_locks(config, &remote_arg, interrupt) {
         interrupt.check()?;
-        warn!("remote repository lock check failed: {err:#}");
+        warn!(
+            "remote repository lock check failed: {}",
+            crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+        );
         return Ok(None);
     }
     match restic.snapshots(config, &remote_arg, Some(interrupt), None) {
         Ok(snaps) => Ok(Some(repo::group_snapshots(snaps.unwrap_or_default()))),
         Err(err) => {
             interrupt.check()?;
-            warn!("cannot list remote repository: {err:#}");
+            warn!(
+                "cannot list remote repository: {}",
+                crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+            );
             Ok(None)
         }
     }
@@ -360,7 +369,10 @@ fn copy_pending_runs(
             }
             Err(err) => {
                 interrupt.check()?;
-                warn!("cannot upload run {run_time}: {err:#}");
+                warn!(
+                    "cannot upload run {run_time}: {}",
+                    crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+                );
                 copy_failed = true;
             }
         }
@@ -468,13 +480,12 @@ fn copy_one_run(
 
 /// Classifies upload status for `local_run` against `remote_run`.
 ///
-/// Uses the fast tag path unless `local_run` has extra local orphan app
-/// snapshots (`local_run.apps.len() > complete_apps`). Runs with fewer local
-/// app snapshots than `complete_apps` are damaged/incomplete locally and never
-/// invoke manifest lookup. If reading the manifest fails for an orphan run,
-/// interrupts propagate and other errors warn and fall back to
-/// `UploadPlace::RemoteIncomplete` so one damaged run never blocks `ls --all`,
-/// other uploads, or retention.
+/// Uses the fast tag path when `local_run.apps.len()` matches `complete_apps`.
+/// When the local app count differs (either extra local orphans or missing
+/// local app snapshots), reads `/manifest.toml` from `local_run`'s promoted
+/// config snapshot and verifies every completed app + config directly against
+/// `remote_run` so `ls --all`, upload planning, and retention agree even when
+/// local is damaged while remote is complete.
 pub(crate) fn classify_upload_accurate(
     restic: &Restic,
     config: &Config,
@@ -486,22 +497,20 @@ pub(crate) fn classify_upload_accurate(
     let Some(remote) = remote_run else {
         return Ok(UploadPlace::LocalOnly);
     };
-    let has_extra_orphans = local_run.config.is_some()
+    let count_differs = local_run.config.is_some()
         && local_run.config_tags.as_ref().is_some_and(|tags| {
-            tags.complete_apps > 0 && local_run.apps.len() > tags.complete_apps
+            tags.complete_apps > 0 && local_run.apps.len() != tags.complete_apps
         });
-    if !has_extra_orphans {
+    if !count_differs {
         return Ok(repo::classify_upload(local_run, Some(remote)));
     }
     let Some(cfg) = local_run.config.as_ref() else {
         return Ok(repo::classify_upload(local_run, Some(remote)));
     };
-    match authorized_app_snapshots(restic, config, local_arg, local_run, &cfg.id, interrupt) {
-        Ok(authorized) => Ok(repo::classify_upload_apps(
-            local_run,
-            Some(remote),
-            &authorized,
-        )),
+    match remote_matches_manifest(
+        restic, config, local_arg, local_run, remote, &cfg.id, interrupt,
+    ) {
+        Ok(place) => Ok(place),
         Err(err) => {
             if let Some(interrupt) = interrupt {
                 interrupt.check()?;
@@ -513,6 +522,61 @@ pub(crate) fn classify_upload_accurate(
             );
             Ok(UploadPlace::RemoteIncomplete)
         }
+    }
+}
+
+fn remote_matches_manifest(
+    restic: &Restic,
+    config: &Config,
+    local_arg: &str,
+    local_run: &GroupedRun,
+    remote: &GroupedRun,
+    cfg_snap_id: &str,
+    interrupt: Option<&Interrupt>,
+) -> Result<UploadPlace> {
+    let has_any =
+        remote.config.is_some() || !remote.pending_configs.is_empty() || !remote.apps.is_empty();
+    if !has_any {
+        return Ok(UploadPlace::LocalOnly);
+    }
+    let config_ok = match (&local_run.config, &remote.config) {
+        (Some(l_cfg), Some(r_cfg)) => repo::config_matches(l_cfg, r_cfg),
+        _ => false,
+    };
+    if !config_ok || remote.host != local_run.host {
+        return Ok(UploadPlace::RemoteIncomplete);
+    }
+    let raw = restic
+        .dump(config, local_arg, cfg_snap_id, "/manifest.toml", interrupt)
+        .with_context(|| format!("read manifest.toml for local run {}", local_run.time))?;
+    let text = std::str::from_utf8(&raw).context("local manifest.toml is not UTF-8")?;
+    let manifest = Manifest::parse(text)?;
+    let expected = local_run
+        .config_tags
+        .as_ref()
+        .map_or(0, |tags| tags.complete_apps);
+    let mut matched = 0usize;
+    for archive in manifest
+        .archives
+        .iter()
+        .filter(|a| a.kind == Kind::App && a.status == Status::Complete)
+    {
+        let stack = archive
+            .stack
+            .as_deref()
+            .with_context(|| format!("manifest app `{}` has no stack", archive.name))?;
+        let canonical = archive
+            .expected_canonical_id()
+            .with_context(|| format!("manifest app `{}` has no snapshot ID", archive.name))?;
+        if remote.find_app(&archive.name, stack, canonical).is_none() {
+            return Ok(UploadPlace::RemoteIncomplete);
+        }
+        matched += 1;
+    }
+    if matched >= expected {
+        Ok(UploadPlace::Synced)
+    } else {
+        Ok(UploadPlace::RemoteIncomplete)
     }
 }
 
@@ -589,12 +653,18 @@ pub(crate) fn apply_expiry_and_prune(
         && let Err(err) = restic.forget(config, repo_arg, &config_ids, None, interrupt)
     {
         interrupt.check()?;
-        warn!("cannot forget expired config snapshots: {err:#}");
+        warn!(
+            "cannot forget expired config snapshots: {}",
+            crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+        );
         return Ok(true);
     }
     if let Err(err) = finish_phase2(restic, config, repo_arg, &app_ids, needs_prune, interrupt) {
         interrupt.check()?;
-        warn!("cannot prune expired snapshots: {err:#}");
+        warn!(
+            "cannot prune expired snapshots: {}",
+            crate::restic::sanitize(config, None, restic.password(), &format!("{err:#}"))
+        );
         return Ok(true);
     }
     log_expired_runs(&expired_names, is_remote, summary);
@@ -622,7 +692,6 @@ fn confirmed_remote_runs(
             .iter()
             .find(|local| local.host == remote_run.host && local.time == remote_run.time)
         {
-            Some(local_run) if local_run.state() == repo::RunState::Incomplete => true,
             Some(local_run) => {
                 classify_upload_accurate(
                     restic,
