@@ -6,19 +6,41 @@ Define how `holo restore` puts back one app, every app, or the preferences and s
 
 ## Requirements
 
+### Requirement: Repository selection for restore
+
+`holo restore <run> [<address>…]` SHALL accept `--remote`, `--host <host>`, and `--repo <path>` (`--repo` conflicts with `--remote` but allows `--host`). Without `--repo`, `--host` implies `--remote`; with `--repo` and no `--host`, holo SHALL pick the repo's only host or fail listing its hosts. Without flags, holo follows `backup_keep_local` (remote when `0`, warning on leftover `<backup_dir>/repo`, else local). Remote restores fetch only selected snapshot chunks.
+
+#### Scenario: Restore one app directly from remote under zero local retention
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is `r2:holo-backups`
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo reads `rclone:r2:holo-backups/<host>/repo`, restores only `plex` into `/opt/plex`, and creates no local repository
+
+#### Scenario: Restore from another host on a new machine
+
+- **GIVEN** `backup_remote` is `r2:holo-backups` and `RESTIC_PASSWORD` is set on a new host with no local repository
+- **WHEN** the user runs `holo restore 20261223T030000Z --host old-host`
+- **THEN** holo reads `rclone:r2:holo-backups/old-host/repo`, restores the config, stacks, and apps, and prints the host preference review and deploy hint
+
+#### Scenario: Restore from an explicit repository path
+
+- **GIVEN** a Restic repository from `old-host` was copied to `/mnt/usb/repo` on `new-host`
+- **WHEN** the user runs `holo restore 20261223T030000Z --repo /mnt/usb/repo plex` (or passes `--host old-host` if the repo holds multiple hosts)
+- **THEN** holo selects `old-host` and restores `plex` from `/mnt/usb/repo`
+
 ### Requirement: Restore a run
 
-`holo restore <run> [<address>…]` SHALL accept `latest`, a run name, or a run folder path. By default it SHALL restore config and stacks, then completed apps in name order. `--apps` SHALL restore only completed apps, `--config` only config and stacks, and addresses only the named apps. With no address, any failed app in scope SHALL produce a warning and exit status 1 after the rest restore. holo SHALL never run `up`.
+`holo restore <run> [<address>…]` SHALL accept `latest` or a timestamp (`YYYYMMDDTHHMMSSZ`) from the chosen Restic repo, restoring config/stacks from promoted `kind:config` then completed `kind:app` snapshots (matched by `original.unwrap_or(id)` + tags) in name order. `--apps` restores apps only, `--config` config/stacks only, and addresses named apps only. With no address, failed apps warn and exit 1 after restoring the rest. holo SHALL never run `up`.
 
 #### Scenario: One app
 
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** holo restores only `/opt/plex` from the newest complete run and leaves the config and every other app alone
+- **THEN** holo restores only `/opt/plex` from the newest finished run's `plex` snapshot and leaves the config and every other app alone
 
 #### Scenario: Whole run
 
-- **WHEN** the user runs `holo restore 20261130T193000Z`
-- **THEN** holo restores the config and stacks, then every app in that run
+- **WHEN** the user runs `holo restore 20261223T030000Z`
+- **THEN** holo restores the config and stacks, then every completed app in that run
 
 ### Requirement: Addresses with a scope
 
@@ -47,26 +69,26 @@ App names SHALL follow the backup app name rule. If an address uses an unsupport
 
 ### Requirement: Checks before any change
 
-Before applying a plan, holo SHALL check hashes and free space. Selected apps SHALL have completed archives and registered services in the current or restored stacks. holo SHALL refuse incomplete or newer runs, app subvolume roots, and mounts at or in app folders. It SHALL refuse selected app folders that overlap the run, even in a dry run. Failed checks SHALL leave live data and config intact. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as for backup.
+Before applying a plan, holo SHALL verify static `restic >= 0.18.0` and `RESTIC_PASSWORD`, read `manifest.toml` from `kind:config`, confirm selected snapshots exist in the target repo for registered services, and check `data_dir` free space. holo SHALL refuse incomplete runs, newer formats, subvolume roots, mounts in app folders, and repo overlaps. Failed checks change nothing. Planning recovers `backup-stopped` and sweeps helpers/snapshots first.
 
 #### Scenario: Damaged archive
 
-- **GIVEN** `apps/plex.tar.zst` doesn't match its SHA-256
+- **GIVEN** the selected Restic snapshot cannot be read or fails integrity verification
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** holo fails, names the archive, and changes nothing
+- **THEN** holo fails, names the app, and changes nothing
 
 #### Scenario: Not enough room
 
-- **GIVEN** `data_dir` has less free space than the apps hold
+- **GIVEN** `data_dir` has less free space than the selected apps hold
 - **WHEN** the user runs `holo restore latest`
 - **THEN** holo fails with the space needed and free, and changes nothing
 
 #### Scenario: Run inside a selected app folder
 
-- **GIVEN** `/opt/plex/backup-run` is a completed backup run for `plex`
-- **WHEN** the user runs `holo restore /opt/plex/backup-run plex --discard-old`, with or without `--dry-run`
-- **THEN** holo exits with 1 and reports `restore destination /opt/plex overlaps the backup run`
-- **AND** holo leaves the app and run folders untouched
+- **GIVEN** `/opt/plex/repo` is a Restic repository passed via `--repo`
+- **WHEN** the user runs `holo restore latest plex --repo /opt/plex/repo --discard-old`, with or without `--dry-run`
+- **THEN** holo exits with 1 and reports that `/opt/plex` overlaps the repository
+- **AND** holo leaves `/opt/plex` and the repository untouched
 
 #### Scenario: App that failed in the run
 
@@ -76,9 +98,9 @@ Before applying a plan, holo SHALL check hashes and free space. Selected apps SH
 
 #### Scenario: Whole run with a failed app
 
-- **GIVEN** the run contains a completed archive for `caddy` and a failed archive for `plex`
+- **GIVEN** the run contains a completed snapshot for `caddy` and a failed record for `plex`
 - **WHEN** the user runs `holo restore latest`
-- **THEN** holo restores the configuration, stacks and `caddy`, warns that it skipped `plex`, and exits with 1
+- **THEN** holo restores the configuration, stacks, and `caddy`, warns that it skipped `plex`, and exits with 1
 
 #### Scenario: App not in the run
 
@@ -87,13 +109,13 @@ Before applying a plan, holo SHALL check hashes and free space. Selected apps SH
 
 #### Scenario: Service whose compose.yml links outside the stack
 
-- **GIVEN** the run holds the stack folder `beta` whose `compose.yml` is the relative link `../../shared/beta.yml`, and app data for `beta`
+- **GIVEN** the `kind:config` snapshot holds the stack folder `beta` whose `compose.yml` is the relative link `../../shared/beta.yml`, and an app snapshot for `beta`
 - **WHEN** the user runs `holo restore latest` on a new host without `shared/`
 - **THEN** holo restores the link and the app data of `beta`
 
 #### Scenario: Linked service named app
 
-- **GIVEN** the run holds the stack folder `app` whose `compose.yml` is the relative link `../../shared/app.yml`, and app data for `app`
+- **GIVEN** the `kind:config` snapshot holds the stack folder `app` whose `compose.yml` is the relative link `../../shared/app.yml`, and an app snapshot for `app`
 - **WHEN** the user runs `holo restore latest` on a new host without `shared/`
 - **THEN** holo restores the link and the app data of `app`, and does not take `app/` for the old layout
 
@@ -110,19 +132,19 @@ When planning a restore, holo SHALL compare the real path of each selected app d
 
 ### Requirement: Restore an app
 
-holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
+holo SHALL restore the full app snapshot into `<data_dir>/.<name>.restore-<time>` via `restic restore --sparse --no-cache` (`--no-lock` on local `/repo`) with `--exclude-xattr security.* --exclude-xattr !security.capability`, keeping root metadata and remapping UID/GID with capabilities/times intact. It SHALL stop all bound containers (rw and ro), swap `<wrap>/apps/<name>` with `<live>`, keep `.<name>.replaced-<time>`, remove empty `<wrap>` via non-recursive `rmdir`, and restart them.
 
 #### Scenario: App restored
 
-- **GIVEN** the running container `plex` binds `/opt/plex/config`
+- **GIVEN** the running container `plex` binds `/opt/plex/config` (writable or read-only)
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** `/opt/plex` holds the archived files, the old folder is `/opt/.plex.replaced-<time>`, and `plex` runs again
+- **THEN** `/opt/plex` holds the snapshot's files, the old folder is `/opt/.plex.replaced-<time>`, and `plex` runs again
 
 #### Scenario: No folder yet
 
 - **GIVEN** a new host without `/opt/plex`
 - **WHEN** the user restores `plex`
-- **THEN** holo moves the unpacked folder to `/opt/plex` and stops no container
+- **THEN** holo moves the restored `<wrap>/apps/plex` to `/opt/plex`, removes `<wrap>`, and stops no container
 
 #### Scenario: App folder is a mount point
 
@@ -132,9 +154,9 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app
 
 #### Scenario: Top folder keeps its owner
 
-- **GIVEN** `/opt/dockflare` was owned by uid 1000 with mode 2750 when backed up
+- **GIVEN** `/opt/dockflare` was owned by uid 1000 with mode `2750` and an ACL when backed up
 - **WHEN** the user restores `dockflare`
-- **THEN** `/opt/dockflare` is owned by uid 1000 with mode 2750
+- **THEN** `/opt/dockflare` keeps uid 1000, mode `2750`, and its ACL
 
 #### Scenario: Recover containers after a killed restore
 
@@ -167,13 +189,13 @@ holo SHALL keep recorded ACLs, including the app folder's. A member without a re
 
 ### Requirement: Owners on another host
 
-holo SHALL restore owners as recorded, except that when the target owner differs from the run's recorded owner, it SHALL give the target UID to files of the recorded UID and the target GID to files of the recorded GID, with a note. The target is the current config's `uid` and `gid`, else the restoring user's IDs. A config restored in the same command SHALL get the target `uid` and `gid`.
+holo SHALL restore owners as recorded, except when target owner differs from the run's recorded owner, where it SHALL remap recorded UID to target UID and recorded GID to target GID (keeping root and other IDs), preserving `security.capability`, setuid/setgid mode bits, and exact `atime`/`mtime`, with a note. Target owner is current config `uid`/`gid`, else the restoring user's IDs. Restored config gets target `uid`/`gid`.
 
 #### Scenario: New host with another UID
 
-- **GIVEN** a run from a host with `uid` 1000 and `gid` 1000, and a new host where the restoring user is 1001:1001 and no config exists
+- **GIVEN** a run from a host with `uid` 1000 and `gid` 1000 containing a binary with `security.capability`, and a new host where the restoring user is 1001:1001 with no config
 - **WHEN** the user runs `holo restore <run>`
-- **THEN** files owned by 1000:1000 belong to 1001:1001, root-owned files stay root's, and the restored config has `uid` 1001 and `gid` 1001
+- **THEN** files owned by 1000:1000 belong to 1001:1001, `security.capability` and exact timestamps are preserved, root-owned files stay root's, and restored config has `uid` 1001 and `gid` 1001
 
 #### Scenario: Same owner
 
@@ -267,13 +289,13 @@ After it restores the config, holo SHALL list the preferences that depend on the
 
 ### Requirement: Safe unpacking
 
-holo SHALL refuse an archive member whose path is absolute or contains `..`, never follow a link while it unpacks, and write the config archive's members only to the config file, `env.toml` and the stack folders. A refused member SHALL fail the restore of that archive before its folder is swapped in.
+holo SHALL never follow symbolic links outside the staging directory while restoring, and SHALL write `kind:config` snapshot members only to the config file, `env.toml`, and registered stack folders. A refused or unsafe member path SHALL fail the restore before swapping any live folder or config file.
 
 #### Scenario: Member outside the folder
 
-- **GIVEN** an app archive with the member `../etc/passwd`
-- **WHEN** the user restores that app
-- **THEN** holo fails, writes nothing outside the new folder, and keeps the live folder
+- **GIVEN** a `kind:config` snapshot contains an unexpected path outside `config/` and `stacks/`
+- **WHEN** the user restores that run
+- **THEN** holo fails, writes nothing outside the allowed targets, and keeps the live config and app folders untouched
 
 ### Requirement: Restore dry run
 
@@ -321,17 +343,17 @@ When `data_dir` has too little free space for a restore, the error SHALL give th
 
 ### Requirement: Extract progress
 
-While holo extracts an app's archive, it SHALL show the progress line of the `backup` capability, counting the archive bytes that holo has fed to the helper, with the archive's size in the manifest as the exact total.
+While `restic restore` extracts an app snapshot, holo SHALL read Restic's JSON status updates and show the progress line with restored bytes, total bytes, speed, and estimated time left, clearing the line before `✓ restored <app>`.
 
 #### Scenario: Restore of a large app
 
-- **GIVEN** a run whose archive of `plex` is 38.2 GiB
+- **GIVEN** a run whose `plex` snapshot holds 38.2 GiB of data
 - **WHEN** the user runs `holo restore <run> --apps plex` on a terminal
-- **THEN** a progress line under `→ extracting plex` shows `of 38.2 GiB`, the speed and the time left, and disappears before `✓ restored plex`
+- **THEN** a progress line under `→ restoring plex` shows `of 38.2 GiB`, the speed, and the time left, and disappears before `✓ restored plex`
 
 ### Requirement: Active configuration during app restore
 
-Before applying a restore, holo SHALL refuse any selected app destination that would move or remove the active configuration file, `env.toml` or locks beside them. It SHALL also protect the stack lock folder, the stop recovery journal, and `backup-last-run.toml`. It SHALL check the locations of the entries and their resolved paths. It SHALL exit with 1, name the app and the conflict and leave the live configuration, containers and app data alone. The same check SHALL apply to a dry run.
+Before applying a restore, holo SHALL refuse any selected app destination that would move or remove the active configuration file, `env.toml`, locks beside them, `locks`, `backup-stopped`, or `backup-state.toml`. It SHALL check both configured and resolved paths, exit with 1 naming the app and conflict, and leave live state intact, including in a dry run.
 
 #### Scenario: Configuration inside an app
 
@@ -341,7 +363,7 @@ Before applying a restore, holo SHALL refuse any selected app destination that w
 
 #### Scenario: A full restore would skip identical preferences
 
-- **GIVEN** the archived configuration matches the live configuration inside the selected app
+- **GIVEN** the backed-up configuration matches the live configuration inside the selected app
 - **WHEN** the user runs `holo restore latest`
 - **THEN** holo refuses even though the configuration itself needs no update
 
@@ -354,18 +376,24 @@ Before applying a restore, holo SHALL refuse any selected app destination that w
 #### Scenario: An app would occupy a reserved path
 
 - **GIVEN** the active configuration sits directly in the data folder
-- **WHEN** a restore would put an app at the stack lock folder `locks`, the journal path `backup-stopped`, or the cache path `backup-last-run.toml`
-- **THEN** holo refuses that restore and preserves existing locks, recovery state, and estimate cache
+- **WHEN** a restore would put an app at `locks`, `backup-stopped`, or `backup-state.toml`
+- **THEN** holo refuses that restore and preserves existing locks, recovery state, and backup state cache
 
 ### Requirement: Staging directory cleanup on interrupted restore
 
-When unpacking an app or stopping its containers fails or is interrupted before swap, holo SHALL clean up any root-owned `.restore-*` staging folder it created (even while interrupted) so failed restores leave no leftover staging directories behind. If both the folder exchange and container restart fail, holo SHALL still log the exchange error.
+When unpacking an app or stopping its containers fails or is interrupted strictly before `exchange` runs, holo SHALL recursively clean up the root-owned `.restore-*` staging wrapper it created (even while interrupted). Once `exchange` begins, holo SHALL never recursively delete `<wrap>` on error or interruption so swapped-out original live data inside `<wrap>` cannot be lost; only empty wrapper directories SHALL be removed via non-recursive `rmdir`.
 
 #### Scenario: Interrupted unpack removes root-owned staging folder
 
-- **GIVEN** `holo restore latest plex` is interrupted by Ctrl-C while unpacking into `/opt/.plex.restore-<time>`
+- **GIVEN** `holo restore latest plex` is interrupted by Ctrl-C while restoring into `/opt/.plex.restore-<time>` before exchange
 - **WHEN** holo finishes cleanup
 - **THEN** `/opt/.plex.restore-<time>` is removed by the cleanup helper and `/opt/plex` is unchanged
+
+#### Scenario: Failed post-exchange rename preserves original live data in wrapper
+
+- **GIVEN** `exchange` swapped `<wrap>/apps/plex` with `/opt/plex`, and renaming the original directory to `/opt/.plex.replaced-<time>` fails
+- **WHEN** holo handles the error
+- **THEN** holo does not recursively delete `<wrap>` and preserves the original live data inside `<wrap>`
 
 ### Requirement: Atomic config and stack replacement
 
@@ -379,25 +407,25 @@ When replacing an existing config file or stack directory under `--overwrite-con
 
 ### Requirement: Preserve nodatacow directories on btrfs restore
 
-After applying restored config and stacks, when restoring an app onto btrfs, holo SHALL resolve its `holo.btrfs.nocow` relative paths from the post-restore config (skipping silently if unreadable or non-btrfs). Extraction SHALL NOT pre-create absent paths; when unpacking a directory at or beneath a declared path—or creating missing parents for a child beneath one—holo SHALL set `+C` before unpacking children, and SHALL skip `btrfs.*` xattrs on entries at or beneath marked paths.
+After applying restored config and stacks, when restoring an app onto btrfs with declared `holo.btrfs.nocow` paths (skipping silently if unreadable or non-btrfs), holo SHALL inspect snapshot entries via `restic ls --no-lock --json` and pre-create with `+C` only declared paths that exist as real directories under `<wrap>/apps/<app>`, passing `--exclude-xattr btrfs.*` for that app restore so `btrfs.compression` cannot conflict with `+C`.
 
 #### Scenario: Full restore on a new btrfs host restores database files with +C
 
-- **GIVEN** a new host whose `data_dir` `/opt` is btrfs and has no prior `config.toml` or stacks, and a run containing stack `media` (`plex` with `holo.btrfs.nocow: /config/Library/Databases`) and app archive `plex`
-- **WHEN** the user runs `holo restore <run>`
-- **THEN** holo restores the config and stacks first, resolves `plex`'s `holo.btrfs.nocow` paths from the restored config, sets `+C` on `config/Library/Databases` as it is unpacked, and restores every database file inside it with `+C`
+- **GIVEN** a new host whose `data_dir` `/opt` is btrfs with no prior config or stacks, and a remote run containing stack `media` (`plex` with `holo.btrfs.nocow: /config/Library/Databases`) and app snapshot `plex` (including a file carrying `btrfs.compression=zstd`)
+- **WHEN** the user runs `holo restore <run> --remote`
+- **THEN** holo restores the config and stacks first, confirms `config/Library/Databases` is a directory in the snapshot, pre-creates it with `+C`, passes `--exclude-xattr btrfs.*`, restores `plex`, and every database file inside it has `+C`
 
 #### Scenario: Missing path or non-directory member in archive is not corrupted
 
-- **GIVEN** `media/plex` declares `holo.btrfs.nocow: /config/Library/Databases`, and the archive either omits `config/Library/Databases` or records a symbolic link at that path
+- **GIVEN** `media/plex` declares `holo.btrfs.nocow: /config/Library/Databases`, and the snapshot either omits `config/Library/Databases` or records a symbolic link at that path
 - **WHEN** the user runs `holo restore latest plex` on btrfs
-- **THEN** holo succeeds without failing as a duplicate archive member and without leaving a stray empty `Databases` directory
+- **THEN** holo does not pre-create a directory there and restores the snapshot cleanly
 
 #### Scenario: Restore onto ext4 skips nodatacow marking
 
 - **GIVEN** `data_dir` `/opt` is on ext4 and `media/plex` declares `holo.btrfs.nocow`
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** holo unpacks and restores `/opt/plex` normally without setting `+C` or logging a warning
+- **THEN** holo restores `/opt/plex` normally without setting `+C` or logging a warning
 
 ### Requirement: Report leftover nocow migration folders on restore
 

@@ -64,6 +64,9 @@ fn local_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
     let Some(facts) = facts else {
         return Ok("loading…".into());
     };
+    if !facts.local_enabled {
+        return Ok("disabled (backup_keep_local = 0)".into());
+    }
     let runs = facts.local.as_ref().map_err(|err| one_line(err))?;
     let total = runs
         .iter()
@@ -153,12 +156,12 @@ fn draw_backup_table(
     };
     let visible = backups.visible_rows(filter);
     let row_count = visible.len();
-    // Leave room for a full timestamp with .partial, and one cell between columns.
+    // Leave room for a 16-char timestamp and one cell between columns.
     let widths = [
-        24,
+        18,
         10,
         4,
-        area.width.saturating_sub(24 + 10 + 4 + 6 + 4).min(14),
+        area.width.saturating_sub(18 + 10 + 4 + 6 + 4).min(14),
         6,
     ];
     let rows: Vec<_> = visible

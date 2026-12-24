@@ -1,18 +1,22 @@
+//! `rclone` environment sanitization, host-path construction, and Drive
+//! chunk-size probing (`rclone config redacted`).
+
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, Result, bail};
-use holo_log::{Progress, Total, detail};
-use holo_sys::process::CancelHandle;
+use holo_config::Config;
+use holo_log::detail;
 use serde_json::Value;
 use tracing::debug;
 
 use crate::manifest::check_host_name;
-use crate::signals::{Interrupt, Stop, Ticket};
+use crate::restic;
+use crate::signals::{Interrupt, Ticket};
 
-const FILTERS: &[&str] = &[
+pub(crate) const FILTERS: &[&str] = &[
     "RCLONE_INCLUDE",
     "RCLONE_INCLUDE_FROM",
     "RCLONE_EXCLUDE",
@@ -46,6 +50,18 @@ const FILTERS: &[&str] = &[
     "RCLONE_COMPARE_DEST",
     "RCLONE_COPY_DEST",
     "RCLONE_LOG_FILE",
+    "RCLONE_LOG_FILE_COMPRESS",
+    "RCLONE_LOG_FILE_MAX_AGE",
+    "RCLONE_LOG_FILE_MAX_BACKUPS",
+    "RCLONE_LOG_FILE_MAX_SIZE",
+    "RCLONE_LOG_FORMAT",
+    "RCLONE_LOG_LEVEL",
+    "RCLONE_LOG_SYSTEMD",
+    "RCLONE_USE_JSON_LOG",
+    "RCLONE_VERBOSE",
+    "RCLONE_DUMP",
+    "RCLONE_DUMP_BODIES",
+    "RCLONE_DUMP_HEADERS",
     "RCLONE_SYSLOG",
     "RCLONE_IGNORE_ERRORS",
     "RCLONE_BACKUP_DIR",
@@ -67,6 +83,21 @@ pub(crate) fn host_path(remote: &str, host: &str) -> Result<String> {
     Ok(format!("{remote}{separator}{host}"))
 }
 
+/// Applies holo's sanitized `rclone` environment (removing disruptive
+/// filter/logging/backup-dir variables and adding Drive upload defaults) to
+/// `command` (either `rclone` itself or `restic`, which spawns `rclone`).
+pub(crate) fn apply_env(command: &mut Command, chunk_size: Option<&str>) {
+    for name in FILTERS {
+        command.env_remove(name);
+    }
+    if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
+        command.env(DRIVE_UPLOAD_LIMIT, value);
+    }
+    if let Some(size) = chunk_size {
+        command.env(DRIVE_CHUNK_SIZE, size);
+    }
+}
+
 fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -76,48 +107,42 @@ fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    for name in FILTERS {
-        command.env_remove(name);
-    }
-    if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
-        command.env(DRIVE_UPLOAD_LIMIT, value);
-    }
+    apply_env(&mut command, None);
     command
 }
 
-/// Makes Google Drive fail at once when it reaches its daily upload limit,
-/// instead of retrying for hours. Other backends ignore it.
 const DRIVE_UPLOAD_LIMIT: &str = "RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT";
 
-/// The value holo sets, or `None` to keep the user's own setting.
 fn drive_upload_limit(current: Option<&OsStr>) -> Option<&'static str> {
     current.is_none().then_some("true")
 }
 
-/// The size of the chunks that rclone sends to Google Drive one by one,
-/// waiting for a reply after each. Other backends ignore it.
 const DRIVE_CHUNK_SIZE: &str = "RCLONE_DRIVE_CHUNK_SIZE";
 
-/// The chunk size holo sets for an upload, because rclone's default of
-/// 8 MiB makes large archives slow. It is `None` to keep the user's own
-/// size: the variable wins over `rclone.conf`, so holo must not set it when
-/// a Drive remote there has a size.
-pub(crate) fn drive_chunk_size(interrupt: &Interrupt) -> Result<Option<&'static str>> {
+/// The chunk size holo sets for a remote write unless already configured in
+/// the environment or in `rclone config redacted`.
+pub(crate) fn drive_chunk_size(
+    config: &Config,
+    interrupt: &Interrupt,
+) -> Result<Option<&'static str>> {
     if std::env::var_os(DRIVE_CHUNK_SIZE).is_some() {
         return Ok(None);
     }
-    match run(interrupt, "config", ["redacted"]) {
-        Ok(config) => Ok((!sets_drive_chunk_size(&config)).then_some("128M")),
+    let password = restic::resolve_password(config).unwrap_or_default();
+    let mask = |line: &str| restic::sanitize(config, None, &password, line);
+    match run(interrupt, "config", ["redacted"], &mask) {
+        Ok(rclone_cfg) => Ok((!sets_drive_chunk_size(&rclone_cfg)).then_some("128M")),
         Err(err) => {
             interrupt.check()?;
-            debug!("cannot read the rclone configuration: {err:#}");
+            debug!(
+                "cannot read the rclone configuration: {}",
+                mask(&format!("{err:#}"))
+            );
             Ok(None)
         }
     }
 }
 
-/// Whether a Google Drive remote in `config`, the text of an `rclone.conf`,
-/// sets `chunk_size`.
 fn sets_drive_chunk_size(config: &str) -> bool {
     config.split("\n[").any(|section| {
         let value = |key: &str| {
@@ -130,99 +155,20 @@ fn sets_drive_chunk_size(config: &str) -> bool {
     })
 }
 
-pub(crate) fn run(
+fn run(
     interrupt: &Interrupt,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    mask: &(impl Fn(&str) -> String + Sync),
 ) -> Result<String> {
-    read_stdout(
-        operation,
-        output(Some(interrupt), None, operation, args, None)?,
-    )
-}
-
-/// Runs `rclone check` or `cryptcheck` like [`run`], and returns whether
-/// it passed although it could not compare the hash of some files, so it
-/// compared only their sizes.
-pub(crate) fn check(
-    interrupt: &Interrupt,
-    operation: &str,
-    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-) -> Result<bool> {
-    let output = output(Some(interrupt), None, operation, args, None)?;
-    let unchecked = output.diagnostics.unchecked_hashes;
-    read_stdout(operation, output)?;
-    Ok(unchecked)
-}
-
-/// How [`copy`] runs.
-pub(crate) struct Transfer<'a> {
-    pub progress: &'a Progress,
-    pub stop: Option<&'a Stop>,
-    pub drive_chunk_size: Option<&'static str>,
-}
-
-pub(crate) fn copy(
-    interrupt: &Interrupt,
-    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    transfer: &Transfer<'_>,
-) -> Result<()> {
-    read_stdout(
-        "copy",
-        output(Some(interrupt), None, "copy", args, Some(transfer))?,
-    )?;
-    Ok(())
-}
-
-pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: &[&str]) -> Result<Option<String>> {
-    lsjson_with(interrupt, None, args)
-}
-
-pub(crate) fn lsjson_cancellable(
-    cancel: Option<&CancelHandle>,
-    args: &[&str],
-) -> Result<Option<String>> {
-    lsjson_with(None, cancel, args)
-}
-
-fn lsjson_with(
-    interrupt: Option<&Interrupt>,
-    cancel: Option<&CancelHandle>,
-    args: &[&str],
-) -> Result<Option<String>> {
-    let output = output(interrupt, cancel, "lsjson", args, None)?;
-    if output.status.code() == Some(3) {
-        return Ok(None);
-    }
-    read_stdout("lsjson", output).map(Some)
-}
-
-fn output(
-    interrupt: Option<&Interrupt>,
-    cancel: Option<&CancelHandle>,
-    operation: &str,
-    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    transfer: Option<&Transfer<'_>>,
-) -> Result<Output> {
-    let verbose = interrupt.is_some() && tracing::enabled!(tracing::Level::DEBUG);
+    let verbose = tracing::enabled!(tracing::Level::DEBUG);
     let level = if verbose { "INFO" } else { "NOTICE" };
-    let mut command = command("rclone", operation, level);
-    if let Some(transfer) = transfer {
-        command.args(["--stats", "1s", "--stats-log-level", "NOTICE"]);
-        if let Some(size) = transfer.drive_chunk_size {
-            command.env(DRIVE_CHUNK_SIZE, size);
-        }
-    }
-    command.args(args);
-    let Some(interrupt) = interrupt else {
-        return quiet_output(&mut command, cancel);
-    };
-    let stop = transfer.and_then(|transfer| transfer.stop);
-    let (child, ticket) = interrupt.spawn_rclone(&mut command, stop)?;
-    let progress = transfer.map(|transfer| transfer.progress);
-    let output = collect(child, ticket, progress, verbose)?;
+    let mut cmd = command("rclone", operation, level);
+    cmd.args(args);
+    let (child, ticket) = interrupt.spawn_rclone(&mut cmd)?;
+    let out = collect(child, ticket, verbose, mask)?;
     interrupt.check()?;
-    Ok(output)
+    read_stdout(operation, out)
 }
 
 struct Output {
@@ -230,19 +176,6 @@ struct Output {
     stdout: Vec<u8>,
     diagnostics: Diagnostics,
     verbose: bool,
-}
-
-fn quiet_output(command: &mut Command, cancel: Option<&CancelHandle>) -> Result<Output> {
-    let captured = match cancel {
-        Some(cancel) => cancel.output(command).context("run rclone")?,
-        None => command.output().context("run rclone")?,
-    };
-    Ok(Output {
-        status: captured.status,
-        stdout: captured.stdout,
-        diagnostics: read_diagnostics(captured.stderr.as_slice(), None, |_| {})?,
-        verbose: false,
-    })
 }
 
 fn read_stdout(operation: &str, output: Output) -> Result<String> {
@@ -265,8 +198,8 @@ fn read_stdout(operation: &str, output: Output) -> Result<String> {
 fn collect(
     mut child: Child,
     ticket: Ticket<'_>,
-    progress: Option<&Progress>,
     verbose: bool,
+    mask: &(impl Fn(&str) -> String + Sync),
 ) -> Result<Output> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -286,7 +219,7 @@ fn collect(
         let diagnostics = stderr
             .context("rclone stderr is missing")
             .and_then(|stderr| {
-                read_diagnostics(BufReader::new(stderr), progress, show_message)
+                read_diagnostics(BufReader::new(stderr), mask, show_message)
                     .context("read rclone stderr")
             });
         let stdout = capture
@@ -307,15 +240,9 @@ fn collect(
 #[derive(Default)]
 struct Diagnostics {
     last: Option<String>,
-    // rclone logs follow-on errors after the cause, such as a failed
-    // chtimes after a failed mkdir, so the first error names the cause.
     first_error: Option<String>,
-    // The file and the reason of the first error, to tell a follow-on
-    // error from an error on another file.
     first_cause: Option<(String, String)>,
     more_errors: bool,
-    /// A check logged that it could not compare some hashes.
-    unchecked_hashes: bool,
 }
 
 impl Diagnostics {
@@ -332,62 +259,54 @@ impl Diagnostics {
         }
     }
 
-    fn message(&mut self, line: &[u8], progress: Option<&Progress>) -> Option<String> {
-        if let Ok(log) = serde_json::from_slice::<Value>(line) {
-            if log["stats"].is_object() {
-                if let Some(progress) = progress {
-                    record_stats(&log["stats"], progress);
-                }
-                return None;
+    fn message(&mut self, line: &[u8]) -> String {
+        if let Ok(log) = serde_json::from_slice::<Value>(line)
+            && let (Some(level), Some(reason)) = (log["level"].as_str(), log["msg"].as_str())
+        {
+            if level != "error" {
+                return reason.to_owned();
             }
-            if let (Some(level), Some(reason)) = (log["level"].as_str(), log["msg"].as_str()) {
-                if level != "error" {
-                    return Some(reason.to_owned());
-                }
-                // An error names its file in `object`, as rclone's text log
-                // does before the colon. Other levels put the whole remote
-                // there, so only errors show it.
-                let object = log["object"].as_str().unwrap_or_default();
-                let shown = if object.is_empty() {
-                    reason.to_owned()
-                } else {
-                    format!("{object}: {reason}")
-                };
-                self.record_error(object, reason, &shown);
-                return Some(shown);
-            }
+            let object = log["object"].as_str().unwrap_or_default();
+            let shown = if object.is_empty() {
+                reason.to_owned()
+            } else {
+                format!("{object}: {reason}")
+            };
+            self.record_error(object, reason, &shown);
+            return shown;
         }
-        Some(String::from_utf8_lossy(line).into_owned())
-    }
-}
-
-fn record_stats(stats: &Value, progress: &Progress) {
-    let total = stats["totalBytes"]
-        .as_u64()
-        .filter(|&bytes| bytes > 0)
-        .map_or(Total::Unknown, Total::Exact);
-    progress.set_total(total);
-    if let Some(bytes) = stats["bytes"].as_u64() {
-        progress.set(bytes);
+        String::from_utf8_lossy(line).into_owned()
     }
 }
 
 fn read_diagnostics(
     stderr: impl BufRead,
-    progress: Option<&Progress>,
+    mask: &(impl Fn(&str) -> String + Sync),
     mut show_message: impl FnMut(&str),
 ) -> io::Result<Diagnostics> {
     let mut diagnostics = Diagnostics::default();
+    let mut suppress_rest = false;
     for line in stderr.split(b'\n') {
         let line = line?;
         let line = line.strip_suffix(b"\r").unwrap_or(&line);
-        if !line.is_empty()
-            && let Some(message) = diagnostics.message(line, progress)
-        {
-            diagnostics.unchecked_hashes |= message.ends_with("hashes could not be checked");
+        if !line.is_empty() && !suppress_rest {
+            let raw_msg = diagnostics.message(line);
+            let lower = raw_msg.to_ascii_lowercase();
+            if lower.contains("failed to get bearer token using")
+                || lower.contains("failed to create file system")
+                || lower.contains("failed to load config file")
+                || lower.contains("could not parse line:")
+                || lower.contains("couldn't parse config item")
+            {
+                suppress_rest = true;
+            }
+            let message = mask(&raw_msg);
             show_message(&message);
             diagnostics.last = Some(message);
         }
+    }
+    if let Some(err) = diagnostics.first_error.take() {
+        diagnostics.first_error = Some(mask(&err));
     }
     Ok(diagnostics)
 }
@@ -395,7 +314,6 @@ fn read_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn remote_host_joins_to_root_or_subfolder() {
@@ -423,32 +341,20 @@ mod tests {
 
     #[test]
     fn rclone_removes_file_filters_and_inherits_backend_settings() {
-        let command = command("rclone", "copy", "NOTICE");
+        let command = command("rclone", "config", "NOTICE");
         let removed: std::collections::BTreeSet<_> = command
             .get_envs()
             .filter_map(|(name, value)| value.is_none().then_some(name.to_str().unwrap()))
             .collect();
         assert_eq!(removed, FILTERS.iter().copied().collect());
-        for variable in [
-            "RCLONE_MAX_SIZE",
-            "RCLONE_EXCLUDE",
-            "RCLONE_HASH_FILTER",
-            "RCLONE_COMPARE_DEST",
-            "RCLONE_METADATA_FILTER",
-            "RCLONE_FILES_FROM0",
-            "RCLONE_UPDATE",
-            "RCLONE_LOG_FILE",
-            "RCLONE_SYSLOG",
-            "RCLONE_IGNORE_ERRORS",
-            "RCLONE_BACKUP_DIR",
-            "RCLONE_SUFFIX",
-            "RCLONE_SUFFIX_KEEP_EXTENSION",
-            "RCLONE_IMMUTABLE",
-            "RCLONE_MAX_DELETE",
-            "RCLONE_MAX_DELETE_SIZE",
-            "RCLONE_NO_CHECK_DEST",
+        for var in [
+            "RCLONE_DUMP",
+            "RCLONE_DUMP_HEADERS",
+            "RCLONE_DUMP_BODIES",
+            "RCLONE_VERBOSE",
+            "RCLONE_LOG_LEVEL",
         ] {
-            assert!(removed.contains(variable));
+            assert!(removed.contains(var), "{var} must be stripped");
         }
         assert!(!removed.contains("RCLONE_CONFIG"));
     }
@@ -468,75 +374,11 @@ mod tests {
             (String::new(), false),
             (format!("{drive}{s3}"), false),
             (format!("{s3}\n{drive}"), false),
-            // rclone ignores an empty value.
             ("[c]\ntype = drive\nchunk_size = \n".to_owned(), false),
             (format!("{s3}\n[c]\nchunk_size = 32M\ntype = drive\n"), true),
             (format!("[c]\ntype = drive\nchunk_size = 32M\n\n{s3}"), true),
         ] {
             assert_eq!(sets_drive_chunk_size(&config), sets, "{config}");
-        }
-    }
-
-    #[test]
-    fn a_check_notes_hashes_it_could_not_compare() {
-        let unchecked = br#"{"level":"notice","msg":"2 hashes could not be checked"}
-{"level":"notice","msg":"2 matching files"}
-"#;
-        let diagnostics = read_diagnostics(unchecked.as_slice(), None, |_| {}).unwrap();
-        assert!(diagnostics.unchecked_hashes);
-        let matching = br#"{"level":"notice","msg":"2 matching files"}
-"#;
-        let diagnostics = read_diagnostics(matching.as_slice(), None, |_| {}).unwrap();
-        assert!(!diagnostics.unchecked_hashes);
-    }
-
-    #[test]
-    fn errors_name_their_file_and_errors_on_other_files_count_as_more() {
-        let stderr = br#"{"level":"error","msg":"md5 differ","object":"apps/alpha.tar.zst"}
-{"level":"error","msg":"md5 differ","object":"holo.tar.zst"}
-"#;
-        let diagnostics = read_diagnostics(stderr.as_slice(), None, |_| {}).unwrap();
-        assert_eq!(
-            diagnostics.first_error.as_deref(),
-            Some("apps/alpha.tar.zst: md5 differ")
-        );
-        assert!(diagnostics.more_errors);
-
-        let follow_on = br#"{"level":"error","msg":"mkdir failed","object":"apps"}
-{"level":"error","msg":"chtimes failed: mkdir failed","object":"apps"}
-"#;
-        let diagnostics = read_diagnostics(follow_on.as_slice(), None, |_| {}).unwrap();
-        assert!(!diagnostics.more_errors);
-    }
-
-    #[test]
-    fn quiet_list_prefers_the_first_error_but_can_fall_back_to_plain_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("rclone");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-if [ "$1 $2 $3 $4" != 'lsjson --log-level NOTICE --use-json-log' ]; then exit 1; fi
-if [ "$5" = errors ]; then
-    printf '%s\n' '{"level":"error","msg":"first error"}' \
-        '{"level":"error","msg":"last error"}' >&2
-fi
-printf '%s\n' '{"level":"notice","msg":"later notice"}' 'plain diagnostic' >&2
-exit 7
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let first = "first error; run with -v to see every rclone message";
-        for (logs, last) in [("errors", first), ("notice", "plain diagnostic")] {
-            let mut command = command(&script, "lsjson", "NOTICE");
-            let error = read_stdout("lsjson", quiet_output(command.arg(logs), None).unwrap())
-                .unwrap_err()
-                .to_string();
-            assert_eq!(
-                error,
-                format!("rclone lsjson failed (exit status: 7): {last}")
-            );
         }
     }
 }

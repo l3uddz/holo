@@ -175,8 +175,8 @@ folder:
   Make sure `data_dir` has room for both the uncompressed database and one
   temporary copy during `holo system btrfs nocow`.
 - **No btrfs per-block data checksums or multi-device data self-healing:**
-  btrfs keeps metadata checksums on, and `holo backup` still compresses and
-  SHA-256-verifies every archive.
+  btrfs keeps metadata checksums on, and `holo backup` still compresses,
+  encrypts, and verifies every snapshot in its Restic repository.
 - **Snapshot backups:** while `holo backup create` holds a temporary read-only
   btrfs snapshot of `data_dir`, blocks written during that snapshot do a
   one-time copy-on-write. Once holo deletes the snapshot, unshared blocks

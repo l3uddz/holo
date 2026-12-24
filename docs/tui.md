@@ -86,47 +86,54 @@ Press `b` to open the Backups pane in place of the Stacks and services
 panes. Press `b` again to return to the selected stack. Tab and Shift-Tab
 move between the Backups pane and the Output pane.
 
-The Local line shows the number and total size of the runs in `backup_dir`
-and the path to that folder. The Remote line shows the number and total
-size of the runs on the backup remote, the location, and when holo last
-listed it. While holo lists the remote, the line shows `listing…`. If
-the remote is unset, it shows `not set`. If the list fails, it shows
-`cannot list` with the error.
+The Local line shows the number and total logical size of runs in
+`<backup_dir>/repo` and its path, or `disabled (backup_keep_local = 0)` when
+local backups are disabled. The Remote line shows the number and total logical
+size of runs in `<backup_remote>/<host>/repo`, the location, and when holo
+last listed it. While holo lists the remote, the line shows `listing…`. If the
+remote is unset, it shows `not set`. If the list fails, it shows `cannot list`
+with the error.
 
-The Schedule line shows the schedule and the time of the next run. It
-shows when the last run started and its result. If there is no schedule,
-it shows `off`. The table lists the runs from newest to oldest. Each row
-shows the name, state, number of apps, size, and where the run is. `both`
-means that the run is in `backup_dir` and has an uploaded copy.
+The Schedule line shows the schedule and the time of the next run. It shows
+when the last run started and its result. If there is no schedule, it shows
+`off`. The table lists the runs from newest to oldest. Each row shows the run
+timestamp, state (`complete`, `failed: <n>`, or `incomplete`), number of apps,
+logical size, and where the run is (`local`, `remote`, or `both`).
 
 | Key | What it does |
 | --- | --- |
 | `c` | Create a backup with `holo backup create` |
-| `u` | Upload missing runs and apply keep limits with `holo backup upload` |
-| `i` | Show manifest details of the selected finished local run in the Output pane |
-| `v` | Check the selected finished local run in the Output pane |
-| `d` | Download the selected uploaded run when it is only on the remote |
-| `x` | Remove the selected local run from `backup_dir` with `holo backup rm` |
+| `u` | Copy missing runs and apply retention with `holo backup upload` |
+| `p` | Reclaim unreferenced data in the active repository with `holo backup prune` |
+| `i` | Show manifest details of the selected finished run in the Output pane (`--remote` for remote-only runs or when only the remote copy is finished) |
+| `v` | Verify the repository in the Output pane (`--remote` for remote-only runs or when only the remote copy is finished) |
+| `x` | Remove the selected run with `holo backup rm` (`--remote` for remote-only runs) |
 | `/` | Filter backup runs by name, state, or location |
 | Enter | Open the action menu for the selected run |
-| `r` | Read the local runs, the remote list, and the schedule again |
+| `r` | Read the local repository, the remote list, and the schedule again |
 
-`c` and `u` work from either pane. To use `i`, `v`, `d`, `x`, `/`, or Enter,
-focus the Backups pane. The menu offers Details, Verify, Restore dry run,
-Restore, and Remove local for a finished local run. It offers Remove local for
-an incomplete or unreadable local run, and Download for an uploaded run that is
-only on the remote. More commands… opens the command list. Create, Upload,
-Restore, and Remove local ask for confirmation. See
+`c`, `u`, and `p` work from either pane. To use `i`, `v`, `x`, `/`, or Enter,
+focus the Backups pane. For a finished local or remote run, the menu
+offers Details, Verify, Restore dry run, Restore, and Remove local (or Remove
+remote), passing `--remote` automatically for remote-only runs and for read
+actions when an incomplete local run shares a timestamp with a finished remote
+copy. For an incomplete or unreadable run with no finished remote copy, it
+offers only Remove. More commands… opens the command list. Create, Upload,
+Prune, Restore, and Remove ask for confirmation. See
 [Backup and restore](backup.md).
 
-While the view is open, holo reads the local runs and the schedule every
-three seconds. When you open the view, holo lists the remote if the last
-list failed, is missing, or is more than five minutes old. It also lists
-the remote when you press `r` in this view, and when a command ends while
-the view is open. A command that ends in the stacks view makes the next
-opening of the view list the remote. If you
-request another list while one runs, holo lists the remote once more when
-it finishes.
+While the view is open, holo refreshes `<backup_dir>/repo` (when
+`backup_keep_local >= 1`) with a cancellable `restic snapshots --no-lock`
+query on open, on `r`, after commands, or when `<backup_dir>/repo/snapshots`
+changes (reusing cached local runs on unchanged three-second ticks), plus the
+schedule. When you open the view, holo lists the remote with `--no-lock` if
+the last list failed, is missing, or is more than five minutes old. It also
+lists the remote when you press `r` in this view, when a command ends while
+the view is open, and when the effective hostname or `backup_remote` changes
+while the view is open (discarding results from the previous host or remote).
+A command that ends in the stacks view makes the next opening of the view
+list the remote. If you request another list while one runs, holo lists the
+remote once more when it finishes.
 
 ## Keys
 
@@ -272,7 +279,7 @@ the commands in the list above run in the Output pane. A command that asks
 you something, opens an editor, or prints a secret always gets the
 terminal. Examples are `holo env get`, `holo env set`,
 `holo docker override`, `holo docker configure`, `holo docker new` with
-`--template`, `holo backup create`,
+`--template`, `holo backup create`, `holo backup upload`, `holo backup prune`,
 `holo restore`, `holo system btrfs nocow`, `holo update`, and every plugin.
 `holo backup create` and `holo system btrfs nocow` run in the terminal so they
 handle Ctrl-C directly: a first Ctrl-C requests a clean stop and restarts any
@@ -308,8 +315,8 @@ The screen shows the full command and asks before it runs one of these:
 - `holo stack rm`.
 - `holo plugin rm`.
 - `holo env unset`.
-- `holo backup create`, `holo restore`, and `holo system btrfs nocow`,
-  without `--dry-run`.
+- `holo backup create`, `holo backup prune`, `holo restore`, and
+  `holo system btrfs nocow`, without `--dry-run`.
 - `holo backup rm`, `holo backup upload`, and `holo backup schedule off`.
 - `holo update`, without `--check`.
 

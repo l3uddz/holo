@@ -8985,12 +8985,65 @@ fn config_allows_backup_keep_local_zero_and_warns_without_remote() {
 
     // Invalid ranges name the exact range per key.
     fx.holo()
-        .args(["config", "set", "backup_keep_remote", "0"])
+        .args(["config", "set", "backup_keep_remote", "1001"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("1 to 1000"));
+        .stderr(predicate::str::contains("0 to 1000"));
     fx.holo()
         .args(["config", "set", "backup_keep_local", "many"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("0 to 1000"));
+}
+
+#[test]
+fn config_validates_gfs_retention_keys_and_warns_when_all_remote_counts_zero() {
+    let fx = Fixture::new();
+
+    // Setting backup_keep_remote = 0 with all GFS keys unset saves and warns.
+    fx.holo()
+        .args(["config", "set", "backup_keep_remote", "0"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("at least 1"));
+    fx.holo()
+        .args(["config", "get", "backup_keep_remote"])
+        .assert()
+        .success()
+        .stdout("0\n");
+
+    // With a GFS key set, backup_keep_remote = 0 logs no warning and exports HOLO_*.
+    fx.holo()
+        .args(["config", "set", "backup_keep_daily", "7"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("! ").not());
+    fx.holo()
+        .args(["config", "set", "backup_keep_remote", "0"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("! ").not());
+    fx.holo()
+        .args(["config", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("HOLO_BACKUP_KEEP_DAILY"));
+
+    // Unsetting the last non-zero GFS key while backup_keep_remote = 0 warns.
+    fx.holo()
+        .args(["config", "unset", "backup_keep_daily"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("at least 1"));
+
+    // Invalid GFS values fail naming 0 to 1000 and leave the file unchanged.
+    fx.holo()
+        .args(["config", "set", "backup_keep_daily", "1001"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("0 to 1000"));
+    fx.holo()
+        .args(["config", "set", "backup_keep_monthly", "many"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("0 to 1000"));

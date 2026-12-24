@@ -6,24 +6,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
+use holo_config::Config;
 use holo_log::{detail, note};
 use holo_sys::btrfs::is_btrfs_magic;
 use holo_sys::mountinfo::Mount;
 use tracing::{debug, warn};
 
 use crate::manifest::is_timestamp;
-use crate::walk;
 
 const PREFIX: &str = ".holo-snapshot-";
 
 pub(crate) struct Snapshot {
     path: PathBuf,
     delete: bool,
+    secrets: Vec<String>,
 }
 
 impl Snapshot {
-    pub(crate) fn take(data: &Path, time: &str) -> Option<Self> {
+    pub(crate) fn take(config: &Config, password: &str, data: &Path, time: &str) -> Option<Self> {
         let path = data.join(format!("{PREFIX}{time}"));
+        let mask = |text: &str| crate::restic::sanitize(config, None, password, text);
         match btrfs([
             "subvolume".as_ref(),
             "snapshot".as_ref(),
@@ -32,11 +34,27 @@ impl Snapshot {
             path.as_os_str(),
         ]) {
             Ok(stderr) => {
-                log_stderr(&stderr);
-                Some(Self { path, delete: true })
+                log_stderr(&stderr, mask);
+                let mut secrets: Vec<String> = config
+                    .secret_values()
+                    .into_iter()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !password.is_empty() {
+                    secrets.push(password.to_owned());
+                }
+                Some(Self {
+                    path,
+                    delete: true,
+                    secrets,
+                })
             }
             Err(err) => {
-                note!("snapshot failed: {err:#}; stopping per app instead");
+                note!(
+                    "snapshot failed: {}; stopping per app instead",
+                    mask(&format!("{err:#}"))
+                );
                 None
             }
         }
@@ -48,7 +66,7 @@ impl Snapshot {
 
     pub(crate) fn clean(&mut self) -> Result<()> {
         self.delete = false;
-        remove(&self.path)
+        remove(&self.path, |text| mask_list(&self.secrets, text))
     }
 }
 
@@ -57,9 +75,14 @@ impl Drop for Snapshot {
         if self.delete
             && let Err(err) = self.clean()
         {
-            warn!("{err:#}");
+            warn!("{}", mask_list(&self.secrets, &format!("{err:#}")));
         }
     }
+}
+
+fn mask_list(secrets: &[String], text: &str) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    holo_config::mask_in_text(text, &refs)
 }
 
 pub(crate) struct Host {
@@ -72,7 +95,7 @@ pub(crate) struct Host {
 impl Host {
     pub(crate) fn read(data: &Path) -> Result<Self> {
         let data = crate::manifest::existing_prefix(data)?;
-        let mounts = holo_sys::mountinfo::parse(&walk::read_mountinfo()?);
+        let mounts = holo_sys::mountinfo::parse(&holo_sys::mountinfo::read()?);
         let info = fs::metadata(&data);
         let device = info.as_ref().ok().map(MetadataExt::dev);
         let eligible = check(&data, &mounts, info.as_ref().ok()).map_err(|err| err.to_string());
@@ -118,7 +141,7 @@ impl Host {
             .any(|mount| mount.path != path && mount.path.starts_with(path))
     }
 
-    pub(crate) fn sweep(&self, dry_run: bool) -> Result<()> {
+    pub(crate) fn sweep(&self, config: &Config, password: &str, dry_run: bool) -> Result<()> {
         if !self.data.try_exists()? {
             return Ok(());
         }
@@ -128,33 +151,28 @@ impl Host {
         for entry in fs::read_dir(&self.data)? {
             let entry = entry?;
             if is_stale(&entry)? {
-                sweep_one(&entry.path(), dry_run)?;
+                sweep_one(config, password, &entry.path(), dry_run)?;
             }
         }
         Ok(())
     }
 }
 
-fn sweep_one(path: &Path, dry_run: bool) -> Result<()> {
+fn sweep_one(config: &Config, password: &str, path: &Path, dry_run: bool) -> Result<()> {
     let available = btrfs_available();
+    let mask = |text: &str| crate::restic::sanitize(config, None, password, text);
+    let shown = mask(&path.display().to_string());
     if dry_run {
         if available {
-            note!("would remove stale snapshot {}", path.display());
+            note!("would remove stale snapshot {shown}");
         } else {
-            warn!(
-                "stale snapshot {} requires btrfs on PATH to be removed",
-                path.display()
-            );
+            warn!("stale snapshot {shown} requires btrfs on PATH to be removed");
         }
         return Ok(());
     }
-    ensure!(
-        available,
-        "stale snapshot {} requires btrfs on PATH",
-        path.display()
-    );
-    remove(path)?;
-    note!("removed stale snapshot {}", path.display());
+    ensure!(available, "stale snapshot {shown} requires btrfs on PATH");
+    remove(path, mask)?;
+    note!("removed stale snapshot {shown}");
     Ok(())
 }
 
@@ -218,7 +236,7 @@ fn mount_allows_delete(data: &Path, mounts: &[Mount]) -> bool {
     holo_sys::mountinfo::containing(mounts, data).is_some_and(|mount| mount.user_delete)
 }
 
-fn remove(path: &Path) -> Result<()> {
+fn remove(path: &Path, mask: impl Fn(&str) -> String) -> Result<()> {
     let path_arg = path.as_os_str();
     btrfs([
         "property".as_ref(),
@@ -230,15 +248,17 @@ fn remove(path: &Path) -> Result<()> {
     ])
     .and_then(|property| {
         let deleted = btrfs(["subvolume".as_ref(), "delete".as_ref(), path_arg])?;
-        log_stderr(&property);
-        log_stderr(&deleted);
+        log_stderr(&property, &mask);
+        log_stderr(&deleted, &mask);
         Ok(())
     })
-    .with_context(|| format!(
-        "could not remove snapshot {}\n  btrfs property set -ts {quoted} ro false\n  btrfs subvolume delete {quoted}",
-        path.display(),
-        quoted = shell_path(path)
-    ))
+    .with_context(|| {
+        mask(&format!(
+            "could not remove snapshot {}\n  btrfs property set -ts {quoted} ro false\n  btrfs subvolume delete {quoted}",
+            path.display(),
+            quoted = shell_path(path)
+        ))
+    })
 }
 
 /// btrfs-progs prints this on every `subvolume delete` by a user, even
@@ -246,12 +266,12 @@ fn remove(path: &Path) -> Result<()> {
 const DEFAULT_SUBVOLUME_WARNING: &str =
     "WARNING: cannot read default subvolume id: Operation not permitted";
 
-fn log_stderr(stderr: &str) {
+fn log_stderr(stderr: &str, mask: impl Fn(&str) -> String) {
     for line in stderr.lines() {
         if expected(line) {
-            debug!("{line}");
+            debug!("{}", mask(line));
         } else {
-            detail!("{line}");
+            detail!("{}", mask(line));
         }
     }
 }

@@ -1438,15 +1438,194 @@ fn holo_static_bin() -> PathBuf {
 }
 
 fn static_holo(fx: &Fixture, config: &str) -> Command {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for bin in [restic_bin_path(), rclone_bin_path()] {
+        if let Some(dir) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            paths.push(dir.to_path_buf());
+        }
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let joined_path = std::env::join_paths(&paths).unwrap();
     let mut cmd = Command::new(holo_static_bin());
     cmd.current_dir(fx.tmp.path())
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", joined_path)
         .env("HOME", std::env::var_os("HOME").unwrap_or_default())
         .env("HOLO_CONFIG", fx.path(config))
         .env("XDG_DATA_HOME", fx.path("data"))
-        .env("XDG_STATE_HOME", fx.path("state"));
+        .env("XDG_STATE_HOME", fx.path("state"))
+        .env("XDG_CACHE_HOME", fx.path("cache"));
+    for key in ["MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
     cmd
+}
+
+fn restic_bin_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HOLO_TEST_RESTIC_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let out = Process::new("mise").args(["which", "restic"]).output();
+    if let Ok(out) = out
+        && out.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !resolved.is_empty() {
+            return PathBuf::from(resolved);
+        }
+    }
+    PathBuf::from("restic")
+}
+
+fn rclone_bin_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HOLO_TEST_RCLONE_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let out = Process::new("mise").args(["which", "rclone"]).output();
+    if let Ok(out) = out
+        && out.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !resolved.is_empty() {
+            return PathBuf::from(resolved);
+        }
+    }
+    PathBuf::from("rclone")
+}
+
+/// Ensures root-owned test files inside a `TempDir` are chowned back to the
+/// host user on drop so temporary directories remove cleanly.
+struct RootCleanupGuard {
+    prefix: String,
+    dir: PathBuf,
+}
+
+impl Drop for RootCleanupGuard {
+    fn drop(&mut self) {
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let name = format!("{}-cleanup", self.prefix);
+        let mount = format!("{}:/work", self.dir.display());
+        let owner = format!("{uid}:{gid}");
+        docker_lenient(&[
+            "run", "--rm", "--name", &name, "-v", &mount, BASE, "chown", "-R", &owner, "/work",
+        ]);
+    }
+}
+
+/// Compiles a tiny static C helper with `x86_64-linux-musl-gcc` to set a real
+/// `security.capability` v2 xattr (`CAP_NET_BIND_SERVICE` effective+permitted)
+/// inside a root container without requiring `setcap` in busybox.
+fn compile_setcap_helper(dir: &Path) -> PathBuf {
+    let src = dir.join("setcap_helper.c");
+    let bin = dir.join("setcap_helper");
+    fs::write(
+        &src,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <sys/xattr.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    uint32_t data[5] = { 0x02000001u, 1u << 10, 0u, 0u, 0u };
+    if (lsetxattr(argv[1], "security.capability", data, sizeof(data), 0) != 0) {
+        perror("lsetxattr");
+        return 1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let out = Process::new("x86_64-linux-musl-gcc")
+        .args(["-static", "-O2", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "compile setcap_helper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    bin
+}
+
+/// Builds a valid Linux v2 `system.posix_acl_access` binary payload:
+/// `u::rwx, u:12345:r-x, g::r-x, m::r-x, o::---`.
+fn sample_posix_acl_v2() -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + 5 * 8);
+    buf.extend_from_slice(&2u32.to_le_bytes()); // POSIX_ACL_XATTR_VERSION
+    for (tag, perm, id) in [
+        (0x01u16, 7u16, u32::MAX),  // ACL_USER_OBJ rwx
+        (0x02u16, 5u16, 12_345u32), // ACL_USER 12345 r-x
+        (0x04u16, 5u16, u32::MAX),  // ACL_GROUP_OBJ r-x
+        (0x10u16, 5u16, u32::MAX),  // ACL_MASK r-x
+        (0x20u16, 0u16, u32::MAX),  // ACL_OTHER ---
+    ] {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&perm.to_le_bytes());
+        buf.extend_from_slice(&id.to_le_bytes());
+    }
+    buf
+}
+
+fn read_xattr_bytes(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 256];
+    match rustix::fs::lgetxattr(path, name, &mut buf) {
+        Ok(len) => {
+            buf.truncate(len);
+            Some(buf)
+        }
+        Err(_) => None,
+    }
+}
+
+fn assert_tree_owned_by(root: &Path, owner: (u32, u32)) {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut stack = vec![root.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            owner,
+            "unexpected owner on {}",
+            path.display()
+        );
+        count += 1;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path).unwrap() {
+                stack.push(entry.unwrap().path());
+            }
+        }
+    }
+    assert!(count > 0, "expected files under {}", root.display());
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if path.exists() {
+            return true;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn wait_for_non_empty_dir(dir: &Path, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if fs::read_dir(dir).is_ok_and(|mut it| it.next().is_some()) {
+            return true;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 fn assert_real_nocow(path: &Path, expected: bool) {
@@ -1539,6 +1718,7 @@ fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups
 
     let backup = static_holo(fx, "config.toml")
         .env("HOLO_BACKUP_DIR", backups)
+        .env("RESTIC_PASSWORD", "btrfs-real-docker-test-password")
         .args(["backup", "create"])
         .output()
         .unwrap();
@@ -1551,6 +1731,7 @@ fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups
     fs::write(&db_file, b"stale-before-restore").unwrap();
     let restore = static_holo(fx, "config.toml")
         .env("HOLO_BACKUP_DIR", backups)
+        .env("RESTIC_PASSWORD", "btrfs-real-docker-test-password")
         .args(["restore", "latest", "app", "--discard-old"])
         .output()
         .unwrap();
@@ -1631,4 +1812,454 @@ fn real_btrfs_nocow_deploy_migrate_and_restore_contract() {
 
     // 4. Backup & restore a +c / btrfs.compression tree onto real btrfs with +C.
     verify_restore_compressed_archive_on_btrfs(&fx, &data, &backups);
+}
+
+fn seed_real_restic_app_tree(
+    fx: &Fixture,
+    app_dir: &Path,
+    owner: (u32, u32),
+) -> (Vec<u8>, Vec<u8>) {
+    use rustix::fs::XattrFlags;
+
+    fs::create_dir_all(app_dir.join("cache")).unwrap();
+    fs::create_dir_all(app_dir.join("slashless")).unwrap();
+    fs::create_dir_all(app_dir.join("nested")).unwrap();
+    fs::write(app_dir.join("keep.txt"), b"keep-me").unwrap();
+    fs::write(app_dir.join("cache/drop.txt"), b"drop-cache").unwrap();
+    fs::write(app_dir.join("slashless/drop.txt"), b"drop-slashless").unwrap();
+    fs::write(app_dir.join("ephemeral.tmp"), b"drop-tmp").unwrap();
+    fs::write(app_dir.join("lit$var.log"), b"drop-dollar").unwrap();
+    fs::write(app_dir.join("trail "), b"drop-trailing-space").unwrap();
+    fs::write(app_dir.join("trail"), b"keep-unspaced").unwrap();
+    fs::write(app_dir.join("nested/inside.txt"), b"nested-data").unwrap();
+    fs::write(app_dir.join("cap-bin"), b"cap-payload").unwrap();
+
+    // Set real POSIX ACL on the app root directory.
+    let acl = sample_posix_acl_v2();
+    rustix::fs::lsetxattr(
+        app_dir,
+        "system.posix_acl_access",
+        &acl,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    let expected_acl = read_xattr_bytes(app_dir, "system.posix_acl_access").unwrap();
+
+    // Use a short-lived root busybox container to create root-only 0600 data,
+    // a char device node, a custom-owned file with `security.capability`, and
+    // mode `2750` on the app root.
+    let setcap_bin = compile_setcap_helper(fx.tmp.path());
+    let setup_name = format!("{}-seed", fx.prefix);
+    let script = format!(
+        "set -eu; \
+         printf 'root-secret' > /app/root-only.txt; \
+         chown 0:0 /app/root-only.txt; \
+         chmod 0600 /app/root-only.txt; \
+         mknod /app/dev-null c 1 3; \
+         chown 23456:23456 /app/cap-bin; \
+         chmod 0755 /app/cap-bin; \
+         /usr/local/bin/setcap_helper /app/cap-bin; \
+         chown {}:{} /app; \
+         chmod 2750 /app",
+        owner.0, owner.1
+    );
+    docker(&[
+        "run",
+        "--rm",
+        "--name",
+        &setup_name,
+        "--cap-add",
+        "SETFCAP",
+        "-v",
+        &format!("{}:/app", app_dir.display()),
+        "-v",
+        &format!("{}:/usr/local/bin/setcap_helper:ro", setcap_bin.display()),
+        BASE,
+        "sh",
+        "-c",
+        &script,
+    ]);
+    let expected_cap = read_xattr_bytes(&app_dir.join("cap-bin"), "security.capability").unwrap();
+    (expected_acl, expected_cap)
+}
+
+fn assert_restored_exclusions_and_root_metadata(app_dir: &Path, expected_acl: &[u8]) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let root_meta = fs::symlink_metadata(app_dir).unwrap();
+    assert_eq!(
+        (
+            root_meta.mode() & 0o7777,
+            read_xattr_bytes(app_dir, "system.posix_acl_access").as_deref(),
+            fs::read(app_dir.join("keep.txt")).unwrap(),
+            fs::read(app_dir.join("trail")).unwrap(),
+            fs::read(app_dir.join("nested/inside.txt")).unwrap(),
+        ),
+        (
+            0o2750,
+            Some(expected_acl),
+            b"keep-me".to_vec(),
+            b"keep-unspaced".to_vec(),
+            b"nested-data".to_vec(),
+        )
+    );
+    assert_eq!(
+        (
+            app_dir.join("cache").is_dir(),
+            app_dir.join("cache/drop.txt").exists(),
+            app_dir.join("slashless").is_dir(),
+            app_dir.join("slashless/drop.txt").exists(),
+        ),
+        (true, false, true, false)
+    );
+    for excluded in ["ephemeral.tmp", "lit$var.log", "trail ", "dev-null"] {
+        assert!(
+            !app_dir.join(excluded).exists(),
+            "{excluded} should not be restored"
+        );
+    }
+}
+
+fn verify_restored_tree_and_remap(
+    fx: &Fixture,
+    app_dir: &Path,
+    expected_acl: &[u8],
+    expected_cap: &[u8],
+    expected_owner: (u32, u32),
+) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    assert_restored_exclusions_and_root_metadata(app_dir, expected_acl);
+
+    // Root-only file was backed up via ambient CAP_DAC_READ_SEARCH and stayed root-owned.
+    let inspect_name = format!("{}-check-root", fx.prefix);
+    let root_info = docker(&[
+        "run",
+        "--rm",
+        "--name",
+        &inspect_name,
+        "-v",
+        &format!("{}:/app:ro", app_dir.display()),
+        BASE,
+        "sh",
+        "-c",
+        "printf '%s|' \"$(stat -c '%u:%g:%a' /app/root-only.txt)\"; cat /app/root-only.txt",
+    ]);
+    assert_eq!(root_info, "0:0:600|root-secret");
+
+    // Remapped file got new UID/GID while keeping `security.capability` and mode.
+    let cap_meta = fs::symlink_metadata(app_dir.join("cap-bin")).unwrap();
+    assert_eq!(
+        (
+            (cap_meta.uid(), cap_meta.gid()),
+            cap_meta.mode() & 0o7777,
+            read_xattr_bytes(&app_dir.join("cap-bin"), "security.capability").as_deref(),
+        ),
+        (expected_owner, 0o755, Some(expected_cap))
+    );
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn verify_sigint_releases_remote_lock(
+    fx: &Fixture,
+    work_dir: &Path,
+    rclone_conf: &Path,
+    remote_store: &Path,
+    app_dir: &Path,
+    password: &str,
+) {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    // Write a 3 MiB pseudo-random incompressible file and throttle rclone so
+    // the direct-to-remote backup holds a real remote lock long enough for SIGINT.
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let payload: Vec<u8> = (0..3 * 1024 * 1024)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng & 0xff) as u8
+        })
+        .collect();
+    fs::write(app_dir.join("random-sigint.bin"), &payload).unwrap();
+
+    let slow_bin = work_dir.join("slow-bin");
+    let marker = work_dir.join("bridge-started");
+    let real_rclone = rclone_bin_path();
+    let real_restic = restic_bin_path();
+    common::write_executable(
+        &slow_bin.join("rclone"),
+        format!(
+            "#!/bin/sh\ntouch \"{}\"\nexec \"{}\" --bwlimit 64K \"$@\"\n",
+            marker.display(),
+            real_rclone.display()
+        ),
+    );
+    let path_env = format!(
+        "{}:{}:{}",
+        slow_bin.display(),
+        real_restic.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let mut child = ChildGuard(Some(
+        Process::new(holo_static_bin())
+            .current_dir(fx.tmp.path())
+            .env_clear()
+            .env("PATH", &path_env)
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("HOLO_CONFIG", fx.path("config.toml"))
+            .env("XDG_DATA_HOME", fx.path("data"))
+            .env("XDG_STATE_HOME", fx.path("state"))
+            .env("XDG_CACHE_HOME", fx.path("cache"))
+            .env("RCLONE_CONFIG", rclone_conf)
+            .env("RESTIC_PASSWORD", password)
+            .args(["backup", "create"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let locks_dir = remote_store.join("testhost/repo/locks");
+    assert!(
+        wait_for_file(&marker, Duration::from_secs(20)),
+        "rclone bridge did not start"
+    );
+    assert!(
+        wait_for_non_empty_dir(&locks_dir, Duration::from_secs(20)),
+        "remote restic lock never appeared under {}",
+        locks_dir.display()
+    );
+
+    let child = child.0.take().unwrap();
+    let pid = Pid::from_child(&child);
+    kill_process(pid, Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "expected exit 130 on SIGINT, got {:?}\n{stderr}",
+        out.status
+    );
+
+    let remaining_locks: Vec<_> = fs::read_dir(&locks_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        remaining_locks,
+        Vec::<std::ffi::OsString>::new(),
+        "stale remote restic locks left after SIGINT:\n{stderr}"
+    );
+
+    run_static_holo_ok(
+        fx,
+        rclone_conf,
+        password,
+        &["backup", "prune", "--remote"],
+        "prune after SIGINT",
+    );
+    fs::remove_file(app_dir.join("random-sigint.bin")).unwrap();
+}
+
+fn run_static_holo_ok(
+    fx: &Fixture,
+    rclone_conf: &Path,
+    password: &str,
+    args: &[&str],
+    label: &str,
+) {
+    let out = static_holo(fx, "config.toml")
+        .env("RCLONE_CONFIG", rclone_conf)
+        .env("RESTIC_PASSWORD", password)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{label} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn verify_direct_to_remote_roundtrip(
+    fx: &Fixture,
+    rclone_conf: &Path,
+    password: &str,
+    backups: &Path,
+    app_dir: &Path,
+) {
+    fs::write(app_dir.join("keep.txt"), b"direct-v2").unwrap();
+    run_static_holo_ok(
+        fx,
+        rclone_conf,
+        password,
+        &["backup", "create"],
+        "direct-to-remote backup",
+    );
+    assert!(
+        !backups.join("repo").exists(),
+        "backup_keep_local = 0 must not create a local repo"
+    );
+    fs::write(app_dir.join("keep.txt"), b"stale").unwrap();
+    run_static_holo_ok(
+        fx,
+        rclone_conf,
+        password,
+        &["restore", "latest", "app", "--remote", "--discard-old"],
+        "direct-to-remote restore",
+    );
+    assert_eq!(fs::read(app_dir.join("keep.txt")).unwrap(), b"direct-v2");
+}
+
+fn configure_restic_contract(
+    fx: &Fixture,
+    data: &Path,
+    backups: &Path,
+    remote_store: &Path,
+    rclone_conf: &Path,
+) -> String {
+    fs::create_dir_all(data).unwrap();
+    fs::create_dir_all(remote_store).unwrap();
+    fs::write(
+        rclone_conf,
+        format!(
+            "[localremote]\ntype = alias\nremote = {}\n",
+            remote_store.display()
+        ),
+    )
+    .unwrap();
+    for (key, value) in [
+        ("data_dir", data.to_str().unwrap()),
+        ("backup_dir", backups.to_str().unwrap()),
+        ("backup_remote", "localremote:"),
+        ("hostname", "testhost"),
+        ("uid", "23456"),
+        ("gid", "23456"),
+    ] {
+        fx.holo("config.toml")
+            .args(["config", "set", key, value])
+            .assert()
+            .success();
+    }
+    let image = fx.image("restic-app", "v1");
+    fx.publish("restic-app", "v1");
+    let stack_dir = fx.stack_dir("stacks", "restic");
+    Fixture::service(
+        &stack_dir,
+        "app",
+        &image,
+        "    labels:\n      holo.backup.exclude: |\n        lit$$var.log\n    volumes:\n      - ${HOLO_DATA_DIR}/app:/config\n      - ${HOLO_DATA_DIR}/app/nested:/config/nested:ro\n",
+    );
+    fs::write(
+        stack_dir.join("app/backup.toml"),
+        "exclude = [\"cache/\", \"slashless\", \"*.tmp\", \"trail\\\\ \"]\n",
+    )
+    .unwrap();
+    fx.add("config.toml", &stack_dir);
+    let stack = format!("{}-restic", fx.prefix);
+    fx.up(&stack);
+    stack
+}
+
+/// Exercises the full Restic helper container contract against a real Docker
+/// daemon with the static musl `holo` binary, static `restic`, and `rclone`:
+/// privilege drop + host-owned repo/cache, `.gitignore` exclusions + empty
+/// dirs + literal `$` + trailing whitespace + device skipping + nested bind,
+/// Unix-socket `rclone` bridge, `restic copy` + remote restore after local
+/// expiry, root `2750` + POSIX ACLs, UID remap + `security.capability`, and
+/// graceful SIGINT lock release.
+#[test]
+#[ignore = "needs a real Docker daemon and static musl binary; run `mise run test:docker`"]
+fn real_restic_backup_bridge_copy_metadata_and_sigint_contract() {
+    let fx = Fixture::new();
+    assert_eq!(
+        docker(&["ps", "-q", "--filter", "label=holo.helper=1"]).trim(),
+        "",
+        "refusing to run while holo.helper=1 containers are running"
+    );
+
+    let host_owner = (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    );
+    let password = "real-docker-restic-test-pass";
+    let work_tmp = TempDir::new().unwrap();
+    let _cleanup = RootCleanupGuard {
+        prefix: fx.prefix.clone(),
+        dir: work_tmp.path().to_path_buf(),
+    };
+    let data = work_tmp.path().join("appdata");
+    let backups = work_tmp.path().join("backups");
+    let remote_store = work_tmp.path().join("remote-store");
+    let rclone_conf = work_tmp.path().join("rclone.conf");
+    let stack = configure_restic_contract(&fx, &data, &backups, &remote_store, &rclone_conf);
+
+    let app_dir = data.join("app");
+    let (expected_acl, expected_cap) = seed_real_restic_app_tree(&fx, &app_dir, host_owner);
+
+    // 1. Local + remote copy backup via real holo-helper:empty.
+    run_static_holo_ok(
+        &fx,
+        &rclone_conf,
+        password,
+        &["backup", "create"],
+        "local+remote backup",
+    );
+    assert!(running(&container(&stack, "app")));
+    assert_tree_owned_by(&backups.join("repo"), host_owner);
+    assert_tree_owned_by(&fx.path("cache/holo/restic"), host_owner);
+
+    // 2. Expire local repo, remap uid/gid, and restore from remote via Unix-socket bridge.
+    fs::remove_dir_all(backups.join("repo")).unwrap();
+    for (key, value) in [
+        ("backup_keep_local", "0"),
+        ("uid", &host_owner.0.to_string()),
+        ("gid", &host_owner.1.to_string()),
+    ] {
+        fx.holo("config.toml")
+            .args(["config", "set", key, value])
+            .assert()
+            .success();
+    }
+    fs::write(
+        app_dir.join("keep.txt"),
+        b"overwritten-before-remote-restore",
+    )
+    .unwrap();
+    run_static_holo_ok(
+        &fx,
+        &rclone_conf,
+        password,
+        &["restore", "latest", "app", "--remote", "--discard-old"],
+        "remote restore",
+    );
+    assert!(running(&container(&stack, "app")));
+    verify_restored_tree_and_remap(&fx, &app_dir, &expected_acl, &expected_cap, host_owner);
+
+    // 3. Direct-to-remote backup & restore through Unix-socket rclone bridge.
+    verify_direct_to_remote_roundtrip(&fx, &rclone_conf, password, &backups, &app_dir);
+
+    // 4. Graceful SIGINT during direct-to-remote bridge backup releases the remote lock.
+    verify_sigint_releases_remote_lock(
+        &fx,
+        work_tmp.path(),
+        &rclone_conf,
+        &remote_store,
+        &app_dir,
+        password,
+    );
+    assert!(running(&container(&stack, "app")));
 }

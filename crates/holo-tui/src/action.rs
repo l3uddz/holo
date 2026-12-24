@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 const PANE_COMMANDS: &[&str] = &[
     "agent",
@@ -51,7 +52,7 @@ const TERMINAL_COMMANDS: &[&str] = &[
     "docker override",
     "backup create",
     "backup upload",
-    "backup download",
+    "backup prune",
     "backup schedule daily",
     "backup schedule weekly",
     "backup schedule off",
@@ -78,7 +79,12 @@ const DRY_RUN: &str = "--dry-run";
 /// A template can ask questions, so `docker new` needs the terminal then.
 const NEW: &str = "docker new";
 const TEMPLATE: &str = "--template";
-const DRY_RUN_COMMANDS: &[&str] = &["backup create", "restore", "system btrfs nocow"];
+const DRY_RUN_COMMANDS: &[&str] = &[
+    "backup create",
+    "backup prune",
+    "restore",
+    "system btrfs nocow",
+];
 
 pub(crate) fn routed_paths() -> impl Iterator<Item = &'static str> {
     PANE_COMMANDS
@@ -106,6 +112,18 @@ pub(crate) enum Destination {
     Restart,
 }
 
+/// Repository identity a backup-run action was built against, used to
+/// invalidate pending run menus/confirmations and reject execution if
+/// `backup_remote`, `backup_dir`, or `hostname` changed before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackupTarget {
+    Local {
+        folder: Option<PathBuf>,
+        host: Option<String>,
+    },
+    Remote(Option<String>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Action {
     pub(crate) args: Vec<String>,
@@ -115,6 +133,8 @@ pub(crate) struct Action {
     /// terminal banner (used for `docker exec` so command arguments stay out
     /// of terminal scrollback).
     pub(crate) redact_from: Option<usize>,
+    /// Backup repository identity bound at menu/shortcut creation time.
+    pub(crate) backup_target: Option<BackupTarget>,
 }
 
 impl Action {
@@ -142,7 +162,13 @@ impl Action {
             destination,
             confirm,
             redact_from,
+            backup_target: None,
         }
+    }
+
+    pub(crate) fn with_backup_target(mut self, target: BackupTarget) -> Self {
+        self.backup_target = Some(target);
+        self
     }
 
     pub(crate) fn plugin(args: Vec<String>) -> Self {
@@ -151,6 +177,7 @@ impl Action {
             destination: Destination::Terminal,
             confirm: false,
             redact_from: None,
+            backup_target: None,
         }
     }
 
@@ -235,10 +262,12 @@ mod tests {
             ("backup create", &[], Terminal, true),
             ("backup create", &["--dry-run"], Terminal, false),
             ("backup upload", &[], Terminal, true),
-            ("backup download", &[], Terminal, false),
+            ("backup prune", &[], Terminal, true),
+            ("backup prune", &["--dry-run"], Terminal, false),
             ("backup ls", &["--remote"], Pane, false),
             ("backup ls", &["--all"], Pane, false),
             ("backup show", &[], Pane, false),
+            ("backup verify", &[], Pane, false),
             ("backup rm", &[], Pane, true),
             ("backup schedule daily", &["--at=02:30"], Terminal, false),
             ("backup schedule weekly", &["--day=sat"], Terminal, false),

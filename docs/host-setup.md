@@ -148,14 +148,16 @@ exec zsh
 Then install the tools for every folder:
 
 ```sh
-mise use -g gh btop topgrade rclone zoxide fzf
+mise use -g gh btop topgrade restic rclone zoxide fzf
 ```
 
 - `gh` is the GitHub CLI.
 - `btop` shows the use of CPU, memory, disks and network.
 - `topgrade` updates the system packages and the tools in one run.
-- `rclone` uploads backups to a remote. See
-  [Backup and restore](backup.md).
+- `restic` (0.18.0 or newer, static binary) writes encrypted, incremental
+  backups. See [Backup and restore](backup.md).
+- `rclone` connects Restic to remote backup storage such as Google Drive or
+  Cloudflare R2. See [Backup and restore](backup.md).
 - `zoxide` gives you the `z` command, which jumps to a folder that you
   used before from a part of its name, such as `z media`.
 - `fzf` finds items in a list as you type. In zsh, `Ctrl+R` searches your
@@ -472,7 +474,7 @@ holo uses `/opt` as `data_dir` by default, so you do not need to set it.
 
 Run read-only diagnostic checks across Docker, Compose, configuration,
 `env.toml` permissions, `data_dir`, btrfs, `btrfs_nocow`, registered stacks,
-`rclone`, and credential presence:
+`restic`, `rclone`, and credential presence:
 
 ```sh
 holo system doctor
@@ -483,8 +485,9 @@ with `0` when no check fails (`1` when one or more checks fail). Each command
 check times out after 10 seconds and fails if the tool hangs. If
 `config.toml` or `env.toml` is invalid, holo prints the load error on stderr
 and exits with `1` before the checks run, so no check rows are printed. It
-prints only known credential variable names (including `GITHUB_TOKEN` and
-`GH_TOKEN`), never values, and changes nothing on the host.
+prints only known credential variable names (including `GITHUB_TOKEN`,
+`GH_TOKEN`, and `RESTIC_PASSWORD`), never values, and changes nothing on the
+host.
 
 Check the btrfs filesystem of `data_dir`:
 

@@ -89,11 +89,11 @@ The rules in the overview of `holo agent` SHALL say that holo acts only on the r
 - **AND** stdout tells the agent to ask which `holo.ingress` kind a new service needs and never to set `caddy_ingress_network` or attach ingress networks by hand
 - **AND** stdout ends with `https://l3uddz.github.io/holo/networks.html`
 
-### Requirement: Backup topic covers zero local retention
+### Requirement: Backup topic covers Restic workflow
 
-`holo agent backup` SHALL explain `backup_keep_local = 0` when `backup_remote` is configured: holo stages one run in `backup_dir`, removes the local copy only after upload and post-upload verification succeed, keeps failed uploads locally for retry with `holo backup upload`, and retains the last-known run size for `backup_min_free` and `--dry-run` estimates.
+`holo agent backup` SHALL explain Restic backups: `RESTIC_PASSWORD` in `holo env` (with an offline copy), static `restic >= 0.18.0`, direct-to-remote streaming when `backup_keep_local = 0`, local repo + `restic copy` when `backup_keep_local >= 1`, GFS retention keys, `holo backup prune`, and direct remote `show`, `verify`, `rm`, and `restore --remote`.
 
-#### Scenario: Backup topic explains backup_keep_local 0
+#### Scenario: Backup topic documents Restic workflow
 
 - **WHEN** a user or coding agent runs `holo agent backup`
-- **THEN** stdout describes `backup_keep_local` set to `0` with `backup_remote`, including post-upload local removal and keeping failed uploads for `holo backup upload`
+- **THEN** stdout describes `RESTIC_PASSWORD`, static `restic` 0.18.0+, direct-to-remote `backup_keep_local = 0`, GFS retention keys, `holo backup prune`, and `holo restore <run> <service> --remote`, and omits removed `holo backup download` commands

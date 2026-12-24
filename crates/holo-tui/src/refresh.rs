@@ -3,10 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
-use holo_backup::overview::{LocalRun, ScheduleStatus, local_runs, schedule_cancellable};
+use holo_backup::overview::{
+    LocalRun, ScheduleStatus, effective_host, local_enabled, local_repo_dir,
+    local_runs_cancellable, remote_location, repo_snapshots_mtime, schedule_cancellable,
+};
 use holo_config::Config;
 use holo_docker::overview::{Overview, overview_cancellable};
 use holo_sys::process::CancelHandle;
@@ -28,11 +31,19 @@ struct Control {
     changed: Condvar,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum RunState {
+    #[default]
+    Running,
+    Paused,
+    Stopped,
+}
+
 #[derive(Default)]
 struct ControlState {
-    paused: bool,
-    stopped: bool,
+    run: RunState,
     wake: bool,
+    force_local: bool,
 }
 
 impl Control {
@@ -43,43 +54,53 @@ impl Control {
     fn wake(&self) {
         let mut state = self.lock();
         state.wake = true;
+        state.force_local = true;
         self.changed.notify_all();
+    }
+
+    fn take_force_local(&self) -> bool {
+        let mut state = self.lock();
+        std::mem::take(&mut state.force_local)
     }
 
     fn pause(&self) {
         let mut state = self.lock();
-        state.paused = true;
+        if state.run != RunState::Stopped {
+            state.run = RunState::Paused;
+        }
         self.changed.notify_all();
     }
 
     fn resume(&self) {
         let mut state = self.lock();
-        state.paused = false;
+        if state.run != RunState::Stopped {
+            state.run = RunState::Running;
+        }
         state.wake = true;
+        state.force_local = true;
         self.changed.notify_all();
     }
 
     fn stop(&self) {
         let mut state = self.lock();
-        state.stopped = true;
-        state.paused = false;
+        state.run = RunState::Stopped;
         self.changed.notify_all();
     }
 
     fn wait_while_paused(&self) -> bool {
         let mut state = self.lock();
-        while state.paused && !state.stopped {
+        while state.run == RunState::Paused {
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        !state.stopped
+        state.run != RunState::Stopped
     }
 
     fn wait_interval(&self, interval: Duration) -> bool {
         let mut state = self.lock();
-        if state.stopped {
+        if state.run == RunState::Stopped {
             return false;
         }
         if state.wake {
@@ -91,7 +112,7 @@ impl Control {
             .wait_timeout(state, interval)
             .unwrap_or_else(PoisonError::into_inner);
         state.wake = false;
-        !state.stopped
+        state.run != RunState::Stopped
     }
 }
 
@@ -101,21 +122,75 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) struct BackupFacts {
+    pub(crate) local_enabled: bool,
     pub(crate) folder: Option<PathBuf>,
+    pub(crate) host: Option<String>,
+    pub(crate) remote_location: Option<String>,
     pub(crate) local: Result<Vec<LocalRun>, String>,
     pub(crate) schedule: Result<ScheduleStatus, String>,
 }
 
+#[derive(PartialEq, Eq)]
+struct LocalCacheKey {
+    folder: Option<PathBuf>,
+    host: Option<String>,
+    mtime: Option<SystemTime>,
+}
+
+struct LocalCache {
+    key: LocalCacheKey,
+    runs: Vec<LocalRun>,
+}
+
+impl LocalCache {
+    fn read(
+        slot: &mut Option<Self>,
+        key: LocalCacheKey,
+        enabled: bool,
+        force: bool,
+        fetch: impl FnOnce() -> Result<Vec<LocalRun>, String>,
+    ) -> Result<Vec<LocalRun>, String> {
+        if !enabled {
+            *slot = None;
+            return Ok(Vec::new());
+        }
+        if !force
+            && let Some(cached) = slot.as_ref()
+            && key.mtime.is_some()
+            && cached.key == key
+        {
+            return Ok(cached.runs.clone());
+        }
+        match fetch() {
+            Ok(runs) => {
+                *slot = Some(Self {
+                    key,
+                    runs: runs.clone(),
+                });
+                Ok(runs)
+            }
+            Err(err) => {
+                *slot = None;
+                Err(err)
+            }
+        }
+    }
+}
+
 impl Refresh {
     pub(crate) fn start() -> Result<Self> {
-        Self::start_with(INTERVAL, |show_backups, cancel| {
-            snapshot(show_backups, cancel).map_err(|err| format!("{err:#}"))
+        let mut local_cache = None;
+        Self::start_with(INTERVAL, move |show_backups, force_local, cancel| {
+            snapshot(show_backups, force_local, &mut local_cache, cancel)
+                .map_err(|err| format!("{err:#}"))
         })
     }
 
     fn start_with(
         interval: Duration,
-        mut make: impl FnMut(&AtomicBool, &CancelHandle) -> Result<Snapshot, String> + Send + 'static,
+        mut make: impl FnMut(&AtomicBool, bool, &CancelHandle) -> Result<Snapshot, String>
+        + Send
+        + 'static,
     ) -> Result<Self> {
         // One pending snapshot at most: while the terminal belongs to
         // another command, the loop reads none, and the worker waits.
@@ -131,7 +206,8 @@ impl Refresh {
             .spawn(move || {
                 let _quiet = set_default(NoSubscriber::default());
                 poll(&send, &worker_control, interval, || {
-                    make(&watching_backups, &worker_cancel)
+                    let force_local = worker_control.take_force_local();
+                    make(&watching_backups, force_local, &worker_cancel)
                 });
             })
             .context("failed to start the stack refresh thread")?;
@@ -203,15 +279,41 @@ fn poll<T>(
     }
 }
 
-fn snapshot(show_backups: &AtomicBool, cancel: &CancelHandle) -> Result<Snapshot> {
+fn snapshot(
+    show_backups: &AtomicBool,
+    force_local: bool,
+    local_cache: &mut Option<LocalCache>,
+    cancel: &CancelHandle,
+) -> Result<Snapshot> {
     let config = Config::load()?;
     let stacks = overview_cancellable(&config, cancel);
-    let backups =
-        (show_backups.load(Ordering::Acquire) && !cancel.is_cancelled()).then(|| BackupFacts {
-            folder: config.backup_dir(),
-            local: local_runs(&config).map_err(|err| format!("{err:#}")),
-            schedule: schedule_cancellable(cancel).map_err(|err| format!("{err:#}")),
+    let backups = if show_backups.load(Ordering::Acquire) && !cancel.is_cancelled() {
+        let enabled = local_enabled(&config);
+        let folder = local_repo_dir(&config);
+        let host = effective_host(&config);
+        let key = LocalCacheKey {
+            folder: folder.clone(),
+            host: host.clone(),
+            mtime: repo_snapshots_mtime(&config),
+        };
+        let local = LocalCache::read(local_cache, key, enabled, force_local, || {
+            local_runs_cancellable(&config, cancel).map_err(|err| format!("{err:#}"))
         });
+        if cancel.is_cancelled() {
+            *local_cache = None;
+        }
+        Some(BackupFacts {
+            local_enabled: enabled,
+            folder,
+            host,
+            remote_location: remote_location(&config),
+            local,
+            schedule: schedule_cancellable(cancel).map_err(|err| format!("{err:#}")),
+        })
+    } else {
+        *local_cache = None;
+        None
+    };
     Ok(Snapshot { stacks, backups })
 }
 
@@ -283,7 +385,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("probe.pid");
         let worker_pid_file = pid_file.clone();
-        let refresh = Refresh::start_with(Duration::from_secs(60), move |_, cancel| {
+        let refresh = Refresh::start_with(Duration::from_secs(60), move |_, _, cancel| {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", r#"printf '%s\n' "$$" > "$1"; exec sleep 30"#, "sh"])
                 .arg(&worker_pid_file);
@@ -309,6 +411,62 @@ mod tests {
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "refresh probe {pid} survived drop"
+        );
+    }
+
+    #[test]
+    fn local_cache_skips_automatic_ticks_when_mtime_matches_and_refreshes_on_change_or_force() {
+        use std::cell::Cell;
+
+        use holo_backup::overview::LocalRunState;
+
+        let folder = Some(PathBuf::from("/srv/backups/repo"));
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let mut cache = None;
+        let calls = Cell::new(0_usize);
+
+        let steps: Vec<_> = [
+            (true, Some("host-a"), Some(t1), false),  // initial read
+            (true, Some("host-a"), Some(t1), false),  // unchanged automatic tick -> cached
+            (true, Some("host-b"), Some(t1), false),  // changed hostname -> re-probed
+            (true, Some("host-b"), Some(t1), true),   // forced refresh -> re-probed
+            (true, Some("host-b"), Some(t2), false),  // changed mtime -> re-probed
+            (false, Some("host-b"), Some(t2), false), // local disabled -> cleared without probing
+        ]
+        .into_iter()
+        .map(|(enabled, host, mtime, force)| {
+            let key = LocalCacheKey {
+                folder: folder.clone(),
+                host: host.map(str::to_owned),
+                mtime,
+            };
+            let runs = LocalCache::read(&mut cache, key, enabled, force, || {
+                let next = calls.get() + 1;
+                calls.set(next);
+                Ok(vec![LocalRun {
+                    name: format!("2026120{next}T030000Z"),
+                    state: LocalRunState::Complete,
+                    apps: 1,
+                    bytes: 1024,
+                    modes: "snapshot".into(),
+                }])
+            })
+            .unwrap();
+            (runs.into_iter().next().map(|r| r.name), calls.get())
+        })
+        .collect();
+
+        assert_eq!(
+            steps,
+            [
+                (Some("20261201T030000Z".into()), 1),
+                (Some("20261201T030000Z".into()), 1),
+                (Some("20261202T030000Z".into()), 2),
+                (Some("20261203T030000Z".into()), 3),
+                (Some("20261204T030000Z".into()), 4),
+                (None, 4),
+            ]
         );
     }
 }

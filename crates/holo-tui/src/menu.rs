@@ -2,8 +2,8 @@ use holo_docker::overview::{ServiceRow, StackOverview};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
 
-use crate::action::Action;
-use crate::backups::RunRow;
+use crate::action::{Action, BackupTarget};
+use crate::backups::{RunPlace, RunRow};
 
 pub(crate) struct Menu {
     pub(crate) title: String,
@@ -31,26 +31,38 @@ pub(crate) enum RunAction {
     Verify,
     RestoreDryRun,
     Restore,
-    Download,
     Remove,
 }
 
 impl RunAction {
-    pub(crate) fn action(self, row: &RunRow) -> Result<Action, &'static str> {
-        match self {
-            Self::Download => row.download?,
-            Self::Remove => row.remove_local?,
-            Self::Show | Self::Verify | Self::RestoreDryRun | Self::Restore => row.read_local?,
+    pub(crate) fn action(
+        self,
+        row: &RunRow,
+        target: impl FnOnce(bool) -> BackupTarget,
+    ) -> Result<Action, &'static str> {
+        if !matches!(self, Self::Remove) {
+            row.read?;
         }
-        let (path, options) = match self {
-            Self::Show => ("backup show", vec![]),
-            Self::Verify => ("backup verify", vec![]),
-            Self::RestoreDryRun => ("restore", vec!["--dry-run".into()]),
-            Self::Restore => ("restore", vec![]),
-            Self::Download => ("backup download", vec![]),
-            Self::Remove => ("backup rm", vec![]),
+        let remote = if matches!(self, Self::Remove) {
+            row.place == RunPlace::Remote
+        } else {
+            row.read_remote
         };
-        Ok(Action::builtin(path, options, vec![row.name.clone()]))
+        let mut options = Vec::new();
+        if remote {
+            options.push("--remote".into());
+        }
+        let (path, positionals) = match self {
+            Self::Show => ("backup show", vec![row.name.clone()]),
+            Self::Verify => ("backup verify", vec![]),
+            Self::RestoreDryRun => {
+                options.push("--dry-run".into());
+                ("restore", vec![row.name.clone()])
+            }
+            Self::Restore => ("restore", vec![row.name.clone()]),
+            Self::Remove => ("backup rm", vec![row.name.clone()]),
+        };
+        Ok(Action::builtin(path, options, positionals).with_backup_target(target(remote)))
     }
 }
 
@@ -103,25 +115,40 @@ impl Menu {
         Self::with_items(title, anchor, items)
     }
 
-    pub(crate) fn for_run(row: &RunRow, anchor: Position) -> Self {
+    pub(crate) fn for_run(
+        row: &RunRow,
+        anchor: Position,
+        target: impl Fn(bool) -> BackupTarget,
+    ) -> Self {
+        let remove_label = if row.place == RunPlace::Remote {
+            "Remove remote"
+        } else {
+            "Remove local"
+        };
         let items = [
             ("Details", Some("i"), RunAction::Show),
             ("Verify", Some("v"), RunAction::Verify),
             ("Restore dry run", None, RunAction::RestoreDryRun),
             ("Restore", None, RunAction::Restore),
-            ("Download", Some("d"), RunAction::Download),
-            ("Remove local", Some("x"), RunAction::Remove),
+            (remove_label, Some("x"), RunAction::Remove),
         ]
         .into_iter()
         .filter_map(|(name, key, command)| {
             Some(Item {
                 name,
                 key,
-                command: Command::Run(command.action(row).ok()?),
+                command: Command::Run(command.action(row, &target).ok()?),
             })
         })
         .collect();
         Self::with_items(row.name.clone(), anchor, items)
+    }
+
+    pub(crate) fn backup_targets_match(&self, matches: impl Fn(&BackupTarget) -> bool) -> bool {
+        self.items.iter().all(|item| match &item.command {
+            Command::Run(action) => action.backup_target.as_ref().is_none_or(&matches),
+            Command::OpenPalette => true,
+        })
     }
 
     fn with_items(title: String, anchor: Position, mut items: Vec<Item>) -> Self {

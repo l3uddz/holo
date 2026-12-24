@@ -28,7 +28,7 @@ pub use crate::cli::{
     ConfigArgs, STACK_DISABLED_MARKER, is_stack_enabled, run, write_preferences, write_stacks,
     write_stacks_json,
 };
-pub use crate::env::{FILE_NAME as ENV_FILE_NAME, mask, shown};
+pub use crate::env::{FILE_NAME as ENV_FILE_NAME, mask, mask_in_text, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
 use crate::file::default_path;
 pub use crate::file::{dangling_link_error, read_or_empty};
@@ -123,28 +123,14 @@ impl Config {
     /// unknown keys or invalid values, or when an override is invalid. Also
     /// returns an error when `env.toml` next to it is invalid.
     pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let env_path = env::path_for(&path)?;
-        let file::Contents { values, stacks } = file::read(&path)?;
-        debug!(
-            "loaded {} preference(s) from {}",
-            values.len(),
-            path.display()
-        );
-        let mut overrides = BTreeMap::new();
-        for key in Key::ALL {
-            let var = key.env_var();
-            if let Some(value) = env(&var).filter(|value| !value.is_empty()) {
-                key.validate(&value)
-                    .with_context(|| format!("invalid {var}"))?;
-                debug!("{var} overrides {}", key.name());
-                overrides.insert(key, value);
-            }
-        }
-        let home = env("HOME");
-        let stacks_default = home_default(home.as_deref(), Key::StacksDir, "holo");
-        let backup_default = home_default(home.as_deref(), Key::BackupDir, "holo-backups");
-        let variables = env::Store::load(env_path)?;
-        let variable_overrides = variables
+        let restic_pass = env("RESTIC_PASSWORD").filter(|value| !value.is_empty());
+        let env_path = env::path_for(&path).map_err(|err| {
+            scrub_unloaded_error(&err, &path, env::FILE_NAME, restic_pass.as_deref())
+        })?;
+        let variables = env::Store::read_quiet(env_path.clone()).map_err(|err| {
+            scrub_unloaded_error(&err, &env_path, env::FILE_NAME, restic_pass.as_deref())
+        })?;
+        let variable_overrides: env::VariableValues = variables
             .iter()
             .filter_map(|(name, _)| {
                 let value = env(name).filter(|value| !value.is_empty())?;
@@ -152,6 +138,36 @@ impl Config {
                 Some((name.to_owned(), value))
             })
             .collect();
+        let secrets = collect_load_secrets(&variables, &variable_overrides, restic_pass.as_deref());
+        let file::Contents { values, stacks } = file::read(&path)
+            .map_err(|err| anyhow::anyhow!("{}", mask_in_text(&format!("{err:#}"), &secrets)))?;
+        let pref_count = values.len();
+        let mut overrides = BTreeMap::new();
+        for key in Key::ALL {
+            let var = key.env_var();
+            if let Some(value) = env(&var).filter(|value| !value.is_empty()) {
+                key.validate(&value)
+                    .with_context(|| format!("invalid {var}"))
+                    .map_err(|err| {
+                        anyhow::anyhow!("{}", mask_in_text(&format!("{err:#}"), &secrets))
+                    })?;
+                debug!("{var} overrides {}", key.name());
+                overrides.insert(key, value);
+            }
+        }
+        let home = env("HOME");
+        let stacks_default = home_default(home.as_deref(), Key::StacksDir, "holo");
+        let backup_default = home_default(home.as_deref(), Key::BackupDir, "holo-backups");
+        env::warn_if_readable(variables.path(), &secrets);
+        debug!(
+            "loaded {} variable(s) from {}",
+            variables.len(),
+            mask_in_text(&variables.path().display().to_string(), &secrets)
+        );
+        debug!(
+            "loaded {pref_count} preference(s) from {}",
+            mask_in_text(&path.display().to_string(), &secrets)
+        );
         Ok(Self {
             path,
             values,
@@ -401,18 +417,24 @@ impl Config {
         self.variables.iter().map(|(name, _)| name)
     }
 
+    /// Returns every stored `holo env` value and every active environment
+    /// override so callers can redact both together.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<&str> {
+        self.variables
+            .iter()
+            .map(|(_, value)| value)
+            .chain(self.variable_overrides.values())
+            .collect()
+    }
+
     /// Replaces occurrences of stored `holo env` values (and their active
     /// environment overrides) in `text` with eight `*`, keeping surrounding
     /// text visible.
     #[must_use]
     pub fn mask_stored_values(&self, text: &str) -> String {
-        let secrets: Vec<&str> = self
-            .variables
-            .iter()
-            .map(|(_, value)| value)
-            .chain(self.variable_overrides.values())
-            .collect();
-        env::mask_in_text(text, &secrets)
+        let secrets = self.secret_values();
+        mask_in_text(text, &secrets)
     }
 
     /// Stores `value` as `name` after checking both, and saves `env.toml`
@@ -496,6 +518,43 @@ impl Config {
         self.variables = store;
         Ok(changed)
     }
+}
+
+fn collect_load_secrets<'a>(
+    variables: &'a env::Store,
+    variable_overrides: &'a env::VariableValues,
+    restic_pass: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut secrets: Vec<&str> = variables
+        .iter()
+        .map(|(_, value)| value)
+        .chain(variable_overrides.values())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if let Some(pw) = restic_pass {
+        secrets.push(pw);
+    }
+    secrets
+}
+
+fn scrub_unloaded_error(
+    err: &anyhow::Error,
+    path: &Path,
+    generic_name: &str,
+    restic_pass: Option<&str>,
+) -> anyhow::Error {
+    let raw = format!("{err:#}");
+    let full = path.display().to_string();
+    let scrubbed = if full.is_empty() {
+        raw
+    } else {
+        raw.replace(&full, generic_name)
+    };
+    let masked = match restic_pass {
+        Some(pw) => mask_in_text(&scrubbed, &[pw]),
+        None => scrubbed,
+    };
+    anyhow::anyhow!("{masked}")
 }
 
 /// A home-relative default, when HOME gives a valid absolute path.
@@ -810,6 +869,31 @@ mod tests {
         fs::write(path.with_file_name("env.toml"), "A = 1\n").unwrap();
         let err = Config::load_from(path, no_env).unwrap_err();
         assert!(format!("{err:#}").contains("env.toml"), "{err:#}");
+    }
+
+    #[test]
+    fn config_load_errors_mask_secret_bearing_directories() {
+        let secret = "cfg-err-secret-555";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(format!("dir-{secret}"));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        let env_file = dir.join("env.toml");
+
+        // Valid env.toml + invalid config.toml: error masks the stored secret in the path.
+        fs::write(&env_file, format!("TOKEN = \"{secret}\"\n")).unwrap();
+        fs::write(&cfg, "unknown_key = \"x\"\n").unwrap();
+        let err = format!("{:#}", Config::load_from(cfg.clone(), no_env).unwrap_err());
+        assert!(err.contains("unknown key `unknown_key`"), "{err}");
+        assert!(err.contains("dir-********"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        // Invalid env.toml (secrets cannot be loaded): directory path is scrubbed to `env.toml`.
+        fs::write(&env_file, "TOKEN = 123\n").unwrap();
+        fs::write(&cfg, "").unwrap();
+        let err = format!("{:#}", Config::load_from(cfg, no_env).unwrap_err());
+        assert!(err.contains("env.toml"), "{err}");
+        assert!(!err.contains(secret), "{err}");
     }
 
     #[test]

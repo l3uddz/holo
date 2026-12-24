@@ -58,10 +58,11 @@ reviews:
     - path: "crates/holo/tests/**"
       instructions: >-
         Check that each test asserts behavior and fails without the change.
-        Tests use fake docker, rclone and systemd scripts and local servers.
-        They must not need network access, a real Docker daemon or a btrfs
-        filesystem, except the ignored tests in docker_real.rs, which must
-        name every object holo-it-<random> and remove only such objects.
+        Tests use fake docker and systemd scripts, local servers, and local
+        restic/rclone binaries. They must not need network access, a real
+        Docker daemon or a btrfs filesystem, except the ignored tests in
+        docker_real.rs, which must name every object holo-it-<random> and
+        remove only such objects.
     - path: "crates/holo-templates/src/templates/**"
       instructions: >-
         holo update rewrites these managed files on every host. A change must

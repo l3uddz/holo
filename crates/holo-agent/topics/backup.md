@@ -1,6 +1,17 @@
 # Backup and restore
 
-How to include a service in backups, and how to back up, verify and restore.
+How to include a service in backups, and how to back up, verify, prune, and
+restore with Restic.
+
+## Requirements
+
+- Static `restic` 0.18.0 or newer on `PATH` (for example `mise use -g restic`).
+  Dynamic builds are refused before stopping containers.
+- `RESTIC_PASSWORD` set with `holo env set RESTIC_PASSWORD` (or in the process
+  environment). Remind the user to keep an offline copy: without the password,
+  backups cannot be decrypted or restored.
+- `rclone` on `PATH` when `backup_remote` is set (supports Google Drive,
+  Cloudflare R2, S3, SFTP, and any other rclone backend).
 
 ## Make a service backup-ready
 
@@ -18,11 +29,12 @@ How to include a service in backups, and how to back up, verify and restore.
   ```
 
 - Or set labels on the Compose service that binds the app folder:
-  `holo.backup.skip`, `holo.backup.exclude` (one pattern per line) and
-  `holo.backup.stop: "false"` to keep a container running.
-- Patterns use `.gitignore` syntax, relative to the app folder.
-- The preview and debug log mask stored values in exclusions. The manifest
-  keeps the full patterns.
+  `holo.backup.skip`, `holo.backup.exclude` (one pattern per line, with `$$`
+  for a literal `$`), and `holo.backup.stop: "false"` to keep a container
+  running.
+- Patterns use `.gitignore` syntax, relative to the app folder. Excluded
+  directories stay empty in snapshots; device nodes and FIFOs are skipped with
+  a warning; sockets are skipped silently.
 
 ## Back up
 
@@ -33,59 +45,74 @@ How to include a service in backups, and how to back up, verify and restore.
 4. Use `holo backup create --live` only when the user accepts files from
    different moments.
 
-A run holds the configuration, `env.toml`, every registered stack and the
-app data. It leaves out `.compose.auto*.yml`. Runs contain secrets: never
-copy or share one.
+Each run writes encrypted, deduplicated Restic snapshots under one UTC
+timestamp: one `kind:app` snapshot per app and one `kind:config` snapshot
+holding `manifest.toml`, `config.toml`, `env.toml`, and every registered stack
+(excluding `.compose.auto*.yml`).
 
-With `backup_remote` set, `backup_keep_local` can be `0` to stage one run at
-a time and remove the local copy only after upload and post-upload
-verification succeed. On upload or check failure, the run stays in
-`backup_dir` until `holo backup upload` succeeds. While `backup_keep_local`
-is `0`, holo caches non-secret last-run sizes in `backup-last-run.toml`
-next to `config.toml` so free-space checks, `backup_min_free`, `--dry-run`,
-and missing-data checks keep working when `backup_dir` is empty.
+- `backup_keep_local >= 1` (default `1`): writes to `<backup_dir>/repo` and,
+  when `backup_remote` is set, copies missing runs to
+  `<backup_remote>/<host>/repo` with `restic copy`. Local retention uses
+  keep-last only (`backup_keep_local`).
+- `backup_keep_local = 0` (requires `backup_remote`): streams app data directly
+  from the `--network none` helper container through a private Unix-socket
+  `rclone` bridge into `<backup_remote>/<host>/repo`, without creating a local
+  repository.
+- Remote retention keeps the union of `backup_keep_remote` (default `14`,
+  `0..=1000`) and optional GFS keys `backup_keep_daily`, `backup_keep_weekly`
+  (ISO weeks), and `backup_keep_monthly` (`0..=1000`, evaluated in `timezone`
+  or UTC when unset). Failed and incomplete runs are capped at the newest `2`
+  without displacing healthy runs.
+- Non-secret run metadata and deferred prune flags live in `backup-state.toml`
+  next to `config.toml` (mode `0600`).
+- For Google Drive remotes, holo sets `RCLONE_DRIVE_CHUNK_SIZE=128M` unless
+  the user configured `chunk_size` in rclone's config or set
+  `RCLONE_DRIVE_CHUNK_SIZE`. Never print `rclone`'s config file: it holds
+  credentials.
 
-holo uploads to a Google Drive remote in 128 MiB chunks, which can use
-512 MiB of memory for four files at once. On a host with little memory,
-suggest a smaller `chunk_size`, such as `32M`, under the Drive remote in the
-file that `rclone config file` names. holo keeps that value. Change that file
-only when the user asks, and never print it: it holds credentials.
+## List, verify, prune, and remove
 
-## List and verify runs
-
-- `holo backup ls`: local runs, newest first.
+- `holo backup ls`: runs in the active repository, newest first.
+- `holo backup ls --remote`: runs on `backup_remote` (add `--host <host>` for
+  another host).
 - `holo backup ls --all`: local and remote runs in one list.
-- `holo backup show latest` or `holo backup show <run>`: prints the
-  manifest details of a finished run (metadata, archives, exclusions,
-  skipped files, errors).
-- `holo backup verify latest` or `holo backup verify <run>`: checks the
-  hashes and archives of a run.
-- `holo backup rm <run>`: removes a local run (`YYYYMMDDTHHMMSSZ` or
-  `YYYYMMDDTHHMMSSZ.partial`) from `backup_dir` only (ask the user first).
-- `holo backup upload`: uploads missing runs to `backup_remote`.
-- `holo backup download <run>`: copies a run from the remote.
+- `holo backup show latest` or `holo backup show <run> --remote`: prints the
+  manifest details of a finished run with secrets masked.
+- `holo backup verify` or `holo backup verify --remote --read-data-subset 5%`:
+  runs `restic check` under the backup lock (`--read-data` checks all pack
+  data; `--host <host>` implies `--remote`).
+- `holo backup prune` or `holo backup prune --remote --dry-run`: runs
+  `restic prune` under the backup lock (default `--max-unused 5%`).
+- `holo backup rm <run>` or `holo backup rm <run> --remote`: unpublishes and
+  forgets a run's snapshots and prunes the repository (ask the user first).
+- `holo backup upload`: copies missing local runs to `backup_remote` and
+  applies remote and local retention (or applies remote retention and pending
+  prune when `backup_keep_local = 0`).
 
 ## Restore
 
-Restore only when the user asks.
+Restore only when the user asks. Remote runs restore directly without a
+separate download step.
 
-1. Preview: `holo restore <run> <service> --dry-run`.
+1. Preview: `holo restore <run> <service> --dry-run` (add `--remote` for a
+   remote run, `--host <host>` for another host, or `--repo <path>` for an
+   explicit local repository).
 2. Show the user the result and get a yes.
-3. Run `holo restore <run> <service>`.
+3. Repeat the exact preview command from step 1 with only `--dry-run` removed
+   (keeping any `--remote`, `--host <host>`, or `--repo <path>` flags), such as
+   `holo restore <run> <service>` or
+   `holo restore <run> <service> --remote --host <host>`.
 
-If `backup_keep_local` is `0` and `backup_dir` is empty, run
-`holo backup download latest` (or `holo backup download <run>`) before
-`holo restore latest`.
+An app restore stops the app's containers, preserves root metadata and POSIX
+ACLs, remaps recorded `uid`/`gid` (preserving `security.capability` and
+timestamps), keeps old data as `.<service>.replaced-<time>` in `data_dir`, and
+on btrfs marks declared `holo.btrfs.nocow` directories `+C`. Never add
+`--discard-old`, `--overwrite-config`, `--config`, or `--apps` unless the user
+asks. A restore without an address also restores configuration and stacks.
 
-An app restore stops the app's containers and keeps the old data as
-`.<service>.replaced-<time>` in `data_dir`. On btrfs, restore also preserves
-`+C` (`nodatacow`) on directories declared with `holo.btrfs.nocow`. Never add
-`--discard-old`, `--overwrite-config`, `--config` or `--apps` unless the user
-asks. A restore without an address also writes the configuration and stacks.
-
-Keep the active configuration, `env.toml`, `backup-last-run.toml`, locks and
-recovery journal outside the app folder. A restore checks both links and
-their targets.
+Keep the active configuration, `env.toml`, `backup-state.toml`, locks, and
+recovery journal outside the app folder. A restore checks both links and their
+targets.
 
 ## Schedule
 

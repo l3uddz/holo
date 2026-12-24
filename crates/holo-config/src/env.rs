@@ -104,33 +104,7 @@ pub fn shown(name: &str, value: &str) -> String {
     }
 }
 
-/// Replaces every occurrence of any non-empty secret in `text` with `STARS`.
-/// Overlapping matches stay redacted across their full union.
-pub(crate) fn mask_in_text(text: &str, secrets: &[&str]) -> String {
-    if secrets.is_empty() {
-        return text.to_owned();
-    }
-    let mut masked = String::with_capacity(text.len());
-    let mut hidden_until = 0;
-    for (start, ch) in text.char_indices() {
-        let length = secrets
-            .iter()
-            .copied()
-            .filter(|secret| !secret.is_empty() && text[start..].starts_with(*secret))
-            .map(str::len)
-            .max()
-            .unwrap_or_default();
-        if start >= hidden_until {
-            if length == 0 {
-                masked.push(ch);
-            } else {
-                masked.push_str(STARS);
-            }
-        }
-        hidden_until = hidden_until.max(start + length);
-    }
-    masked
-}
+pub use holo_log::mask_in_text;
 
 pub(super) struct VariableValues(BTreeMap<String, String>);
 
@@ -179,32 +153,53 @@ pub(crate) struct Store {
 
 impl Store {
     /// Loads the store at `path`; a missing file stores nothing. Warns when
-    /// other users can read the file.
+    /// other users can read the file, masking any stored values in the path.
     ///
     /// # Errors
     ///
     /// Returns an error when the file cannot be read, is not TOML, or holds
     /// an invalid name, a value that is not a string, or a NUL character.
+    #[cfg(test)]
     pub(crate) fn load(path: PathBuf) -> Result<Self> {
-        warn_if_readable(&path);
-        Self::read(path)
+        let store = Self::read(path)?;
+        let secrets: Vec<&str> = store.values.values().collect();
+        warn_if_readable(&store.path, &secrets);
+        Ok(store)
     }
 
-    /// Loads the store at `path` as [`Store::load`] does, without the
-    /// warning about its permissions, which `load` already gave.
+    /// Loads the store at `path` as [`Store::read`] does, without emitting the
+    /// debug load line yet so callers can mask with overrides too.
     ///
     /// # Errors
     ///
-    /// As [`Store::load`].
-    pub(crate) fn read(path: PathBuf) -> Result<Self> {
+    /// Returns an error when the file cannot be read, is not TOML, or holds
+    /// an invalid name, a value that is not a string, or a NUL character.
+    pub(crate) fn read_quiet(path: PathBuf) -> Result<Self> {
         let text = read_or_empty(&path)?;
         let values = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
-        debug!(
-            "loaded {} variable(s) from {}",
-            values.0.len(),
-            path.display()
-        );
         Ok(Self { path, values })
+    }
+
+    /// Loads the store at `path`, masking any stored values in the debug path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read, is not TOML, or holds
+    /// an invalid name, a value that is not a string, or a NUL character.
+    pub(crate) fn read(path: PathBuf) -> Result<Self> {
+        let store = Self::read_quiet(path)?;
+        let secrets: Vec<&str> = store.values.values().collect();
+        let masked_path = mask_in_text(&store.path.display().to_string(), &secrets);
+        debug!(
+            "loaded {} variable(s) from {masked_path}",
+            store.values.0.len()
+        );
+        Ok(store)
+    }
+
+    /// Number of stored variables.
+    pub(crate) fn len(&self) -> usize {
+        self.values.0.len()
     }
 
     /// File the variables are loaded from and saved to.
@@ -307,16 +302,13 @@ fn check_value(name: &str, value: &str) -> Result<()> {
 }
 
 /// Warns when group or other users can read or write `path`.
-fn warn_if_readable(path: &Path) {
+pub(crate) fn warn_if_readable(path: &Path, secrets: &[&str]) {
     let Ok(meta) = fs::metadata(path) else {
         return;
     };
     if meta.permissions().mode() & 0o077 != 0 {
-        warn!(
-            "other users can read {}; run `chmod 600 {}`",
-            path.display(),
-            path.display()
-        );
+        let shown = mask_in_text(&path.display().to_string(), secrets);
+        warn!("other users can read {shown}; run `chmod 600 {shown}`");
     }
 }
 

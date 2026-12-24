@@ -70,7 +70,7 @@ The screen SHALL list registered stacks in the order of `holo docker ls`. It SHA
 
 ### Requirement: Refresh
 
-The screen SHALL reload configuration and refresh every three seconds. It SHALL also refresh when the user presses `r` or an action ends. Each refresh SHALL use one host-wide `docker ps -a` filtered by `label=holo.managed=true`. While another command holds the terminal, at most one refresh SHALL wait, and no further refresh SHALL run. When the TUI exits or restarts, holo SHALL stop any running background refresh or backup-probe subprocess.
+The screen SHALL reload configuration and refresh every three seconds, on `r`, or when an action ends, using one host-wide `docker ps -a --filter label=holo.managed=true`. While a terminal command runs, at most one refresh SHALL wait. When the TUI exits or restarts, holo SHALL stop and reap any running background `docker ps`, local or remote `restic`, or `systemctl` probe subprocess.
 
 #### Scenario: Docker unavailable
 
@@ -96,7 +96,7 @@ The screen SHALL reload configuration and refresh every three seconds. It SHALL 
 
 #### Scenario: TUI exits while a background probe is running
 
-- **GIVEN** a background `docker ps` or `rclone lsjson` probe is still running
+- **GIVEN** a background `docker ps` or `restic snapshots` probe is still running
 - **WHEN** the user quits `holo tui` or restarts after an update
 - **THEN** holo terminates and reaps the background probe without leaving it orphaned
 
@@ -172,7 +172,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for agent, agent init, completions, config, stack, env (list, unset, path), Docker (up, down, config, ls, ps, restart, enable, disable, new --image, templates), backup (ls, show, rm, verify, schedule show), plugin (ls, add, rm), system (btrfs status, doctor), update --check. It SHALL show the last 2,000 lines of merged output in order and the final exit or interrupt status, keeping stored `holo env` values and resolved Compose configuration out of the pane.
+The screen SHALL capture output only for agent, agent init, completions, config, stack, env (list, unset, path), Docker (up, down, config, ls, ps, restart, enable, disable, new --image, templates), backup (ls, show, rm, verify, schedule show), plugin (ls, add, rm), system (btrfs status, doctor), and update --check. It SHALL show the last 2,000 lines in order and the exit status, keeping stored `holo env` values and resolved Compose output out of the pane.
 
 #### Scenario: Output from a new action
 
@@ -189,9 +189,9 @@ The screen SHALL capture output only for agent, agent init, completions, config,
 
 #### Scenario: Read-only status and agent commands stay in the output pane
 
-- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `agent`, `agent init`, `completions`, `docker ps`, `docker templates check`, `docker templates render`, or `docker restart` from the command palette
+- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `backup verify`, `agent`, `agent init`, `completions`, `docker ps`, `docker templates check`, `docker templates render`, or `docker restart` from the command palette
 - **THEN** the screen runs the command in the Output pane without leaving the alternate screen
-- **AND** no stored `holo env` value appears in the output
+- **AND** no stored `holo env` value such as `RESTIC_PASSWORD` appears in the output
 
 ### Requirement: Screen styles
 
@@ -301,7 +301,7 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 
 ### Requirement: Commands in the terminal
 
-The screen SHALL run prompts, editors, env get/set, Docker logs/exec, backup create, restore, real updates, plugins, and unknown commands with direct terminal access. Before starting, holo SHALL print the command and arguments (showing `docker exec` command args as `<command>`). While handed off, background panics SHALL NOT alter terminal mode. After `holo update`, holo SHALL restart into `holo tui` whenever it succeeds or whenever the `holo` binary changed on disk even if a later step failed.
+The screen SHALL run prompts, editors, env get/set, Docker logs/exec, backup create/upload/prune/schedule (daily, weekly, off), restore, real updates, plugins, and unknown commands with direct terminal access. It SHALL print the command first (redacting `docker exec` args as `<command>`). Background panics SHALL NOT alter terminal mode. After `holo update`, holo SHALL restart into `holo tui` whenever it succeeds or replaced the binary on disk.
 
 #### Scenario: Return from a command
 
@@ -321,9 +321,14 @@ The screen SHALL run prompts, editors, env get/set, Docker logs/exec, backup cre
 - **WHEN** an update without `--check` replaces the `holo` binary on disk, a later plugin or template step exits non-zero, and the user presses Enter
 - **THEN** the new holo binary opens the terminal UI with its own command palette
 
+#### Scenario: Terminal hand-off for backup prune
+
+- **WHEN** the user runs `backup prune` from the command palette
+- **THEN** holo hands off the terminal, prints the command before running it, restores the terminal on exit, and waits for Enter before refreshing
+
 ### Requirement: Confirm destructive commands
 
-The screen SHALL require `y` before running Docker up, down, or restart, stack removal, plugin removal, env unset, backup creation without `--dry-run`, backup rm, backup upload, backup schedule off, restore without `--dry-run`, `system btrfs nocow` without `--dry-run`, or update without `--check`.
+The screen SHALL require `y` before running Docker up, down, or restart, stack removal, plugin removal, env unset, backup creation without `--dry-run`, backup rm, backup upload, backup prune without `--dry-run`, backup schedule off, restore without `--dry-run`, `system btrfs nocow` without `--dry-run`, or update without `--check`.
 
 #### Scenario: Confirm a command
 
@@ -335,13 +340,19 @@ The screen SHALL require `y` before running Docker up, down, or restart, stack r
 #### Scenario: Upload deletes remote runs
 
 - **WHEN** the user picks `backup upload` in the palette
-- **THEN** the screen asks for `y` before it runs, because the upload can delete expired runs on the remote
+- **THEN** the screen asks for `y` before it runs, because the upload can forget and prune expired runs on the remote
 
 #### Scenario: Dry-run btrfs nocow skips confirmation
 
 - **WHEN** the user submits `system btrfs nocow` with `--dry-run`
 - **THEN** the screen hands off to the terminal without asking for `y`
 - **AND** submitting `system btrfs nocow` without `--dry-run` asks for `y` first
+
+#### Scenario: Confirm backup prune unless dry run
+
+- **WHEN** the user submits `backup prune` without `--dry-run`
+- **THEN** the screen asks for `y` before running
+- **AND** submitting `backup prune --dry-run` skips confirmation
 
 ### Requirement: Mouse navigation
 
@@ -497,66 +508,66 @@ The key `b` SHALL switch the main area between the stacks view and the backups v
 
 ### Requirement: Backups summary
 
-The Backups pane SHALL start with three lines:
-- `Local`, the number of runs in `backup_dir`, their total size, and the folder.
-- `Remote`, the number of runs in `<backup_remote>/<host>` and their total size with the time of the list; or `not set`, `listing…`, or the error of the last list.
-- `Schedule`, the schedule as `holo backup schedule show` prints it, the next run, and the last start and result; or `off`, or the error.
-
-Sizes SHALL use the units of `holo backup ls`.
+The Backups pane SHALL start with three lines: `Local` (run count, repository size, and folder for `<backup_dir>/repo`, or `disabled (backup_keep_local = 0)` when zero), `Remote` (run count, repository size, and listing age for `<backup_remote>/<host>/repo`, or `not set`, `listing…`, or the last error), and `Schedule` (schedule, next run, and last start/result, or `off`). Sizes SHALL use the units of `holo backup ls`.
 
 #### Scenario: No remote set
 
 - **GIVEN** `backup_remote` is unset
 - **WHEN** the backups view shows
-- **THEN** the Remote line shows `not set`, and the screen runs no `rclone` command
+- **THEN** the Remote line shows `not set`, and the screen runs no remote listing
 
 #### Scenario: Remote list failed
 
-- **GIVEN** `rclone lsjson -R` fails
+- **GIVEN** listing the remote Restic repository fails
 - **WHEN** the backups view lists the remote
-- **THEN** the Remote line shows `cannot list` and the first error that rclone reports
-- **AND** if rclone reports no error message, holo uses its last diagnostic when available
+- **THEN** the Remote line shows `cannot list` and the sanitized first error
 - **AND** the table shows the local runs
+
+#### Scenario: Direct-to-remote mode shows disabled local repo
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
+- **WHEN** the backups view shows
+- **THEN** the Local line reports that local backups are disabled (`backup_keep_local = 0`), and the Remote line shows the remote repository runs
 
 ### Requirement: Backup runs table
 
-Below the summary, the Backups pane SHALL show one row per run name from `backup_dir` and from the host folder on the remote, newest first, with the columns RUN, STATE, APPS, SIZE and WHERE. A local run SHALL show its state (`complete`, `failed: <n>`, `incomplete` or `unreadable`), its number of apps and its size. A run only on the remote SHALL show `uploaded` or `incomplete`, `–` for APPS, and its remote size. WHERE SHALL be `local`, `remote`, or `both` when the remote run is uploaded.
+Below the summary, the Backups pane SHALL show one row per run timestamp from `<backup_dir>/repo` (when `backup_keep_local >= 1`) and `<backup_remote>/<host>/repo`, newest first, with columns RUN, STATE, APPS, SIZE, and WHERE. Each run SHALL show its state (`complete`, `failed: <n>`, or `incomplete`), app count, logical size, and WHERE (`local`, `remote`, or `both`).
 
 #### Scenario: Runs in both places
 
-- **GIVEN** the local runs `20261202T030000Z` and `20261201T030000Z`, and the uploaded remote runs `20261201T030000Z` and `20261120T030000Z`
+- **GIVEN** `backup_keep_local` is `1`, `<backup_dir>/repo` holds `20261223T030000Z` and `20261222T030000Z`, and the remote repository holds `20261222T030000Z` and `20261220T030000Z`
 - **WHEN** the backups view shows after a remote list
-- **THEN** the table lists `20261202T030000Z` as `local`, `20261201T030000Z` as `both`, and `20261120T030000Z` as `remote`
+- **THEN** the table lists `20261223T030000Z` as `local`, `20261222T030000Z` as `both`, and `20261220T030000Z` as `remote`
 
 ### Requirement: Backups refresh
 
-While the backups view shows, each refresh SHALL also read the runs in `backup_dir` and the schedule, without the backup lock and without changing any file. At most one remote list SHALL run at a time. A list SHALL never block the screen, and nothing from `rclone` SHALL reach the terminal.
+While the backups view shows, holo SHALL refresh `<backup_dir>/repo` (when `backup_keep_local >= 1`) with a single cancellable `restic snapshots --no-lock --json` call using summary tags (no per-run `restic dump` or lock files) on view open, `r`, command completion, or when `<backup_dir>/repo/snapshots` mtime changes (reusing cached local runs on unchanged automatic three-second ticks), plus schedule. At most one remote `--no-lock` list SHALL run at a time without blocking.
 
 #### Scenario: Slow remote
 
-- **GIVEN** `rclone lsjson -R` takes a minute
+- **GIVEN** `restic snapshots --no-lock --json` against the remote takes a minute
 - **WHEN** the backups view lists the remote
 - **THEN** the Remote line shows `listing…`, and keys and refreshes keep working
 
 ### Requirement: When the remote is listed
 
-The screen SHALL list the remote with `rclone lsjson -R` only when the view opens and the last list is missing, failed or older than five minutes, when the user presses `r` in the view, and when a command ends while the view shows. A command that ends in the stacks view SHALL make the next opening of the view list the remote.
+The screen SHALL list the remote Restic repository with `--no-lock` only when the view opens and the last list is missing, failed, or older than five minutes, when the user presses `r` in the view, when a command ends while the view shows, and when the effective hostname or `backup_remote` changes while the view shows (discarding cached and in-flight listings from the previous host or remote). A command that ends in the stacks view SHALL make the next opening of the view list the remote.
 
 #### Scenario: Command in the stacks view
 
 - **WHEN** a command ends while the stacks view shows
-- **THEN** the screen runs no `rclone` command, and lists the remote when the user opens the backups view
+- **THEN** the screen runs no remote listing, and lists the remote when the user opens the backups view
 
 #### Scenario: No list on every refresh
 
 - **GIVEN** the backups view shows and the last remote list is one minute old
 - **WHEN** three refreshes pass
-- **THEN** the screen runs no `rclone` command
+- **THEN** the screen runs no remote listing
 
 #### Scenario: Refresh by hand
 
 - **WHEN** the user presses `r` in the backups view
-- **THEN** the screen reads `backup_dir` and the schedule again and lists the remote
+- **THEN** the screen reads `<backup_dir>/repo` and the schedule again and lists the remote Restic repository
 
 ### Requirement: Incremental pane filter
 
@@ -590,9 +601,9 @@ Pressing `/` in the Stacks, services, or Backups pane SHALL open incremental cas
 - **THEN** the pane shows a dim empty-match message and selection is cleared
 - **AND** pressing Esc restores all rows
 
-### Requirement: Backup run actions
+### Requirement: Restic backup run actions
 
-In the backups view, `c` SHALL run `holo backup create` and `u` SHALL run `holo backup upload` after confirmation. `i` SHALL run `holo backup show <run>` and `v` SHALL run `holo backup verify <run>` for a finished local run in the Output pane. `d` SHALL download a remote-only uploaded run. `x` SHALL run `holo backup rm <run>` after confirmation for any local run. Enter SHALL open the run's action menu. Inapplicable keys SHALL show a footer hint without running a command.
+In the backups view, `c` SHALL run `holo backup create`, `u` SHALL run `holo backup upload`, and `p` SHALL run `holo backup prune` after confirmation. `i` (`backup show`), `v` (`backup verify`), and `x` (`backup rm`, confirmed) SHALL pass `--remote` for remote-only runs, and read actions SHALL also pass `--remote` when only the remote copy is finished. Enter SHALL open the action menu for finished local and remote runs.
 
 #### Scenario: Run menu of a local run
 
@@ -601,28 +612,24 @@ In the backups view, `c` SHALL run `holo backup create` and `u` SHALL run `holo 
 - **AND** Details runs `holo backup show <run>` in the Output pane without confirmation
 - **AND** Restore and Remove local require confirmation
 
-#### Scenario: Remove an incomplete local run
+#### Scenario: Run menu of a remote-only run
 
-- **GIVEN** `<run>.partial` is in `backup_dir`
-- **WHEN** the user selects `<run>.partial` and presses `x`
-- **THEN** the screen asks for confirmation for `holo backup rm <run>.partial`
-- **AND** pressing `i` on `<run>.partial` shows that the run is incomplete and runs no command
+- **WHEN** the user presses Enter on a finished remote-only run
+- **THEN** the menu offers Details (`backup show <run> --remote`), Verify (`backup verify --remote`), Restore dry run (`restore <run> --remote --dry-run`), Restore (`restore <run> --remote`), Remove remote (`backup rm <run> --remote`), and More commands…
+- **AND** Restore and Remove remote require confirmation
 
-#### Scenario: Download a remote run
+#### Scenario: Incomplete run rejects show and restore
 
-- **WHEN** the user presses `d` on a run that is only on the remote
-- **THEN** the screen runs `holo backup download <run>` with the terminal
+- **GIVEN** a run in the table has state `incomplete`
+- **WHEN** the user presses `i` on it
+- **THEN** the footer says that the run is incomplete and runs no command
+- **AND** pressing `x` asks for confirmation to remove the incomplete run
 
-#### Scenario: Key that does not apply
+#### Scenario: Repository change cancels pending run menus and confirmations
 
-- **WHEN** the user presses `i`, `v`, or `x` on a run that is only on the remote
-- **THEN** the footer says that the run is not in `backup_dir`, and no command runs
-
-#### Scenario: Download with a partial copy
-
-- **GIVEN** an uploaded remote run and `<run>.partial` in `backup_dir`, left by an interrupted download
-- **WHEN** the user selects the remote run and presses `d`
-- **THEN** the footer says `An unfinished copy is in backup_dir. Remove it first.`, and no command runs
+- **GIVEN** a run action menu or confirmation is open in the backups view
+- **WHEN** `backup_remote`, `backup_dir`, `hostname`, or `backup_keep_local` changes the target repository before the action runs
+- **THEN** the screen cancels the stale menu or confirmation and runs no command against the new repository
 
 ### Requirement: Template questions from the screen
 

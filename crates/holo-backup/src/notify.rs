@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,6 @@ use ureq::Agent;
 use crate::apps::App;
 use crate::manifest::{self, Archive, Kind, Status};
 use crate::overview::size;
-use crate::retention::RemotePlan;
 use crate::{Interrupted, Skipped};
 
 const API: &str = "https://api.pushover.net";
@@ -80,6 +80,7 @@ impl Notifier {
     }
 
     fn request(&self, title: &str, body: &str, priority: &str) -> Result<()> {
+        let title = holo_log::mask_text(title);
         let mut response = self
             .http
             .post(&self.endpoint)
@@ -89,7 +90,7 @@ impl Notifier {
             .send_form([
                 ("token", self.app.expose()),
                 ("user", self.user.expose()),
-                ("title", &cut(title, 250)),
+                ("title", &cut(&title, 250)),
                 ("message", &cut_markup(body, BODY_LIMIT)),
                 ("priority", priority),
                 ("html", "1"),
@@ -213,6 +214,7 @@ pub(crate) struct Notification {
 impl Notification {
     pub(crate) fn scheduled(config: &Config) -> Option<Self> {
         let notifier = Notifier::from_config(config)?;
+        let direct = crate::repo::keep_local_count(config).unwrap_or(1) == 0;
         let upload = if config.get(Key::BackupRemote).is_some() {
             Upload::NotStarted
         } else {
@@ -226,11 +228,12 @@ impl Notification {
                 apps: Vec::new(),
                 failures: Vec::new(),
                 bytes: 0,
+                total_bytes: 0,
                 published: false,
+                direct,
                 upload,
                 older_pending: 0,
                 removed_local: 0,
-                removed_current_local: false,
                 removed_remote: 0,
                 free: None,
             },
@@ -264,14 +267,15 @@ impl Notification {
 pub(crate) struct Summary {
     since: Instant,
     name: String,
-    apps: Vec<(String, u64)>,
+    apps: Vec<(String, u64, u64)>,
     failures: Vec<String>,
     bytes: u64,
+    total_bytes: u64,
     published: bool,
+    direct: bool,
     upload: Upload,
     older_pending: usize,
     pub removed_local: usize,
-    pub removed_current_local: bool,
     pub removed_remote: usize,
     pub free: Option<u64>,
 }
@@ -282,6 +286,7 @@ enum Upload {
     NotStarted,
     Pending,
     Uploaded,
+    Direct,
 }
 
 impl Upload {
@@ -291,6 +296,7 @@ impl Upload {
             Self::NotStarted => "not uploaded",
             Self::Pending => "upload failed",
             Self::Uploaded => "uploaded",
+            Self::Direct => "direct",
         }
     }
 }
@@ -299,12 +305,14 @@ impl Summary {
     pub(crate) fn record_archives(&mut self, archives: &[Archive]) {
         for archive in archives {
             self.bytes = self.bytes.saturating_add(archive.size);
+            self.total_bytes = self.total_bytes.saturating_add(archive.bytes_read);
             match (archive.status, archive.kind) {
                 (Status::Complete, Kind::App) => {
-                    self.apps.push((archive.name.clone(), archive.size));
+                    self.apps
+                        .push((archive.name.clone(), archive.size, archive.bytes_read));
                 }
                 (Status::Failed, Kind::App) => {
-                    let stage = archive.failure_stage.unwrap_or("archive");
+                    let stage = archive.failure_stage.unwrap_or("backup");
                     self.failures.push(format!("{} ({stage})", archive.name));
                 }
                 _ => {}
@@ -315,25 +323,31 @@ impl Summary {
     pub(crate) fn published(&mut self) {
         self.published = true;
         if self.upload == Upload::NotStarted {
-            self.upload = Upload::Pending;
+            self.upload = if self.direct {
+                Upload::Direct
+            } else {
+                Upload::Pending
+            };
         }
     }
 
-    pub(crate) fn record_local_removal(&mut self, name: &str) {
+    pub(crate) fn record_local_removal(&mut self, _name: &str) {
         self.removed_local += 1;
-        if name == self.name {
-            self.removed_current_local = true;
-        }
     }
 
-    pub(crate) fn record_uploads(&mut self, plan: &RemotePlan<'_>) {
-        if plan.uploaded.contains_key(&self.name) {
+    pub(crate) fn record_remote_sync(
+        &mut self,
+        uploaded_times: &BTreeSet<String>,
+        planned_uploads: &[String],
+    ) {
+        if uploaded_times.contains(&self.name) {
             self.upload = Upload::Uploaded;
         }
-        self.older_pending = plan
-            .uploads
+        self.older_pending = planned_uploads
             .iter()
-            .filter(|run| run.name < self.name && !plan.uploaded.contains_key(&run.name))
+            .filter(|run| {
+                run.as_str() < self.name.as_str() && !uploaded_times.contains(run.as_str())
+            })
             .count();
     }
 
@@ -389,7 +403,12 @@ impl Summary {
             label("Run", &format!("{}, took {took}", run_time(&self.name))),
             label(
                 "Apps",
-                &format!("{}, {}", self.apps.len(), size(self.bytes)),
+                &format!(
+                    "{}, added {}, {} total",
+                    self.apps.len(),
+                    size(self.bytes),
+                    size(self.total_bytes)
+                ),
             ),
         ];
         let tail = [
@@ -420,12 +439,23 @@ impl Summary {
         lines.join("\n")
     }
 
-    /// One row per app, largest first.
+    /// One row per app, largest total size first.
     fn app_rows(&self) -> Vec<String> {
         let mut apps = self.apps.iter().collect::<Vec<_>>();
-        apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        apps.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         apps.iter()
-            .map(|(name, bytes)| format!("• {} {}", escape(name), size(*bytes)))
+            .map(|(name, added, total)| {
+                format!(
+                    "• {} (added {}, {} total)",
+                    escape(name),
+                    size(*added),
+                    size(*total)
+                )
+            })
             .collect()
     }
 
@@ -470,25 +500,8 @@ impl Summary {
     }
 
     fn local_cleanup(&self) -> Option<String> {
-        if self.removed_local == 0 {
-            return None;
-        }
-        if !self.removed_current_local {
-            return Some(format!(
-                "{} local {}",
-                self.removed_local,
-                runs(self.removed_local)
-            ));
-        }
-        let older = self.removed_local - 1;
-        if older == 0 {
-            Some("local copy after upload".to_owned())
-        } else {
-            Some(format!(
-                "local copy and {older} older local {}",
-                runs(older)
-            ))
-        }
+        (self.removed_local > 0)
+            .then(|| format!("{} local {}", self.removed_local, runs(self.removed_local)))
     }
 }
 
@@ -528,9 +541,11 @@ fn label(name: &str, value: &str) -> String {
     format!("<b>{name}</b> {value}")
 }
 
-/// Escapes text for Pushover's HTML mode.
+/// Masks registered secrets and escapes text for Pushover's HTML mode so
+/// secrets containing `&`, `<`, or `>` are redacted before HTML encoding.
 fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
+    holo_log::mask_text(text)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -578,16 +593,17 @@ mod tests {
             since: Instant::now(),
             name: "20261203T060045Z".to_owned(),
             apps: vec![
-                ("dockflare".to_owned(), 3 << 10),
-                ("a&b".to_owned(), 77 << 20),
+                ("dockflare".to_owned(), 0, 3 << 10),
+                ("a&b".to_owned(), 12 << 20, 77 << 20),
             ],
             failures: Vec::new(),
-            bytes: (77 << 20) + (3 << 10),
+            bytes: 12 << 20,
+            total_bytes: (77 << 20) + (3 << 10),
             published: true,
+            direct: false,
             upload: Upload::Uploaded,
             older_pending: 0,
             removed_local: 1,
-            removed_current_local: false,
             removed_remote: 0,
             free: Some(59 << 30),
         }
@@ -600,9 +616,9 @@ mod tests {
         assert_eq!(
             body,
             "<b>Run</b> 2026-12-03 06:00 UTC, took 0s\n\
-             <b>Apps</b> 2, 77.0 MiB\n\
-             • a&amp;b 77.0 MiB\n\
-             • dockflare 3.0 KiB\n\
+             <b>Apps</b> 2, added 12.0 MiB, 77.0 MiB total\n\
+             • a&amp;b (added 12.0 MiB, 77.0 MiB total)\n\
+             • dockflare (added 0 B, 3.0 KiB total)\n\
              <b>Remote</b> uploaded\n\
              <b>Cleanup</b> removed 1 local run\n\
              <b>Free in backup_dir</b> 59.0 GiB"
@@ -624,53 +640,30 @@ mod tests {
     }
 
     #[test]
-    fn formats_zero_local_retention_cleanup_wording_and_keeps_older_wording() {
-        for (local, current, remote, expected) in [
-            (1, true, 0, Some("removed local copy after upload")),
-            (
-                1,
-                true,
-                2,
-                Some("removed local copy after upload and 2 remote runs"),
-            ),
-            (2, true, 0, Some("removed local copy and 1 older local run")),
-            (
-                3,
-                true,
-                1,
-                Some("removed local copy and 2 older local runs and 1 remote run"),
-            ),
-            (2, false, 1, Some("removed 2 local runs and 1 remote run")),
-            (0, false, 0, None),
-        ] {
-            let mut summary = summary();
-            summary.removed_local = local;
-            summary.removed_current_local = current;
-            summary.removed_remote = remote;
-            assert_eq!(summary.cleanup().as_deref(), expected);
-        }
-
+    fn formats_direct_remote_summary_without_local_free_space() {
         let mut summary = summary();
+        summary.direct = true;
+        summary.upload = Upload::NotStarted;
         summary.removed_local = 0;
-        summary.record_local_removal("20261202T060045Z");
-        assert!(!summary.removed_current_local);
-        assert_eq!(summary.cleanup().as_deref(), Some("removed 1 local run"));
-        summary.record_local_removal("20261203T060045Z");
-        assert!(summary.removed_current_local);
-        assert_eq!(
-            summary.cleanup().as_deref(),
-            Some("removed local copy and 1 older local run")
+        summary.removed_remote = 1;
+        summary.free = None;
+        summary.published();
+        let (action, body) = summary.message(&Ok(ExitCode::SUCCESS));
+        assert_eq!(action, "finished");
+        assert!(body.contains("\n<b>Remote</b> direct\n"), "{body}");
+        assert!(
+            body.contains("\n<b>Cleanup</b> removed 1 remote run"),
+            "{body}"
         );
+        assert!(!body.contains("Free in backup_dir"), "{body}");
     }
 
     fn long_summary(apps: u64, failures: usize) -> Summary {
         let mut summary = summary();
         summary.apps = (1..=apps)
-            .map(|n| (format!("application-{n:02}"), n << 20))
+            .map(|n| (format!("application-{n:02}"), n << 10, n << 20))
             .collect();
-        summary.failures = (0..failures)
-            .map(|n| format!("plex{n} (archive)"))
-            .collect();
+        summary.failures = (0..failures).map(|n| format!("plex{n} (backup)")).collect();
         summary.older_pending = 2;
         summary
     }
@@ -691,7 +684,7 @@ mod tests {
     fn keeps_every_labelled_line_and_the_largest_apps_in_a_long_summary() {
         let (_, body) = long_summary(60, 1).message(&Err(anyhow!("app failed")));
         assert_fits(&body, BODY_LIMIT);
-        assert!(body.contains("\n<b>Failed</b> plex0 (archive)\n"), "{body}");
+        assert!(body.contains("\n<b>Failed</b> plex0 (backup)\n"), "{body}");
         let rows = body
             .lines()
             .filter_map(|line| line.strip_prefix("• application-"))
@@ -788,6 +781,21 @@ mod tests {
             assert_eq!(err.to_string(), expected);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn masks_secrets_with_html_special_chars_before_escaping() {
+        let secret = "sec&<tok>99";
+        let _guard = holo_log::mask_secrets([secret.to_owned()]);
+        let mut s = summary();
+        s.apps = vec![(format!("ok-{secret}"), 10, 20)];
+        s.failures = vec![format!("bad-{secret} (backup)")];
+        let body = s.body(Some("uploaded"), BODY_LIMIT);
+        assert!(!body.contains(secret), "{body}");
+        assert!(!body.contains("sec&amp;"), "{body}");
+        assert!(!body.contains("tok&gt;"), "{body}");
+        assert!(body.contains("ok-********"), "{body}");
+        assert!(body.contains("bad-******** (backup)"), "{body}");
     }
 
     fn reject(listener: &TcpListener, body: &str) {

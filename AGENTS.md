@@ -96,40 +96,49 @@ Cargo workspace; run commands from the repository root.
   terminal UI.
 - `crates/holo-backup`: `holo backup`, `holo restore` and the hidden
   `__helper` entry point (depends on `holo-docker-core` rather than
-  `holo-docker`). `apps.rs` selects registered apps and reports
-  uncovered mounts. `rules.rs` combines backup files, Compose labels and
-  command-line exclusions. `run/` (`mod.rs`, `archive_run.rs`, `estimate.rs`
-  and `retention_run.rs`) plans or writes one backup, caches per-host last-run
-  estimates in `backup-last-run.toml` beside `config.toml` when
-  `backup_keep_local` is `0`, and applies retention.
+  `holo-docker`). Backups and restores run on encrypted Restic (`>= 0.18.0`)
+  repositories (`<backup_dir>/repo` locally, `rclone:<backup_remote>/<host>/repo`
+  remotely). `apps.rs` selects registered apps and reports uncovered mounts.
+  `rules.rs` combines `backup.toml`, Compose labels and command-line
+  exclusions. `restic.rs` resolves static `restic` (unwrapping `mise` shims),
+  transports `RESTIC_PASSWORD` via private `0600` password files, strips
+  conflicting `RESTIC_*` env vars, and wraps Restic CLI/JSON commands.
+  `repo.rs` selects the active repository from `backup_keep_local`, groups
+  snapshots by run/host, matches canonical IDs (`original.unwrap_or(id)`),
+  and handles chunker-aligned initialization. `bridge.rs` serves a mode-`0700`
+  Unix socket bridging the `--network none` helper container to host-side
+  `rclone serve restic --stdio`. `exclude_walk.rs` walks app trees with
+  `rules::matcher` and `/proc/self/mountinfo` to emit exact Restic
+  `--exclude-file` rules and detect mutable-source raced entries.
+  `restic_helper.rs` implements `__helper restic-backup` (dropping to host
+  UID/GID with ambient `CAP_DAC_READ_SEARCH` before `exec`ing `restic`) and
+  `__helper restic-restore` (forwarding `SIGINT`/`SIGTERM` to `restic`).
+  `restore_post.rs` pre-creates verified btrfs `+C` directories, remaps
+  owners preserving `security.capability`, mode, and timestamps, and runs
+  non-recursive `rmdir` wrapper cleanup. `config_snapshot.rs` stages and
+  promotes `kind:config` snapshots (`state:pending` → `restic tag`) and
+  restores configuration/stacks. `run/` (`mod.rs`, `backup_run.rs`,
+  `maintenance.rs`, `state.rs`) orchestrates backup runs, write-ahead
+  `prune_pending` flags and cached last-run metadata in `backup-state.toml`
+  beside `config.toml`, `restic copy` sync, and expiry/pruning.
   `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
-  `stops.rs` plans the order of container stops and starts and writes
-  the recovery journal. `signals.rs` tracks helpers and rclone process
-  groups during interruptions.
-  `proc.rs` runs Docker commands in their own process groups.
-  `helper.rs` runs only holo's own static binary in the helper container.
-  Keep the archive stream on stdout and away from container logs.
-  `walk.rs` reads entries ahead of the writer in `archive.rs`.
-  `extract.rs` unpacks app data (including lazy btrfs `+C` marking for
-  `holo.btrfs.nocow` directories, skipping `btrfs.*` xattrs under marked paths)
-  and exchanges folders.
-  `nocow/` (`mod.rs`, `scan.rs`, `migrate.rs`) implements `run_nocow` and the
-  `nocow-scan`, `nocow-copy`, and `nocow-swap` helper subcommands for
-  `holo system btrfs nocow`.
-  `config_archive/` (`backup.rs` and `restore.rs`) saves and restores host
-  preferences and stack files.
-  `manifest.rs` records archives and publishes finished runs.
-  `overview.rs` reads local runs, remote runs and the schedule without
-  printing. `inspect.rs` is `holo backup show` and `holo backup rm`.
-  `verify.rs` lists and verifies runs. `restore.rs` checks and
-  applies a restore.
-  `retention.rs` decides which runs to keep, upload and remove.
-  `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
-  uploads, downloads and removes runs on the backup remote. `combined.rs`
-  joins the local and remote lists for `holo backup ls --all`.
-  `table.rs` adds the age after each run name.
-  `schedule.rs` writes, removes and shows the systemd user timer.
-  `notify.rs` sends scheduled backup summaries and test messages to Pushover.
+  `stops.rs` plans container stop/start order and writes `backup-stopped`.
+  `signals.rs` tracks helpers and bridge `rclone` processes, signalling
+  `restic` before closing the bridge on `SIGINT`/`SIGTERM`. `proc.rs` runs
+  Docker commands in their own process groups. `helper.rs` mounts static
+  `holo` and `restic` into `holo-helper:empty`. `extract.rs` swaps restored
+  folders and cleans ACLs. `xattr.rs` shares xattr helpers with `nocow/`
+  (`mod.rs`, `scan.rs`, `migrate.rs`) for `holo system btrfs nocow`.
+  `manifest.rs` holds format 2 `manifest.toml` records and redaction.
+  `overview.rs` reads local runs, remote runs (via `--no-lock` summary tags),
+  snapshots mtime, and schedule without printing. `inspect.rs` is
+  `holo backup show` and `holo backup rm`. `restore.rs` checks and applies
+  local, `--remote`, and `--repo` restores. `retention.rs` plans local
+  keep-last and remote GFS/keep-last run expiry using `jiff`. `rclone.rs`
+  sanitizes `RCLONE_*` env vars and resolves Google Drive chunk settings.
+  `remote.rs` implements `holo backup ls`, `upload`, `verify`, and `prune`.
+  `table.rs` adds the age after each run name. `schedule.rs` manages the
+  systemd user timer. `notify.rs` sends scheduled Pushover summaries.
 - `crates/holo-agent`: `holo agent`, the instructions for coding agents.
   `topics/` holds the overview and each topic as Markdown, built into the
   binary. A test in `crates/holo/src/main.rs` parses every `holo …` command
@@ -181,7 +190,8 @@ Cargo workspace; run commands from the repository root.
   reports the btrfs filesystem that holds `data_dir`. `btrfs_nocow.rs` is
   `holo system btrfs nocow`, which delegates to `holo_backup::run_nocow`.
   `doctor.rs` and `doctor_nocow.rs` implement `holo system doctor`, which runs
-  read-only host diagnostic checks including `btrfs_nocow`.
+  read-only host diagnostic checks including `btrfs_nocow`, `restic`, and
+  `RESTIC_PASSWORD` presence.
 - `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
   `refresh.rs` reloads configuration and reads the stacks, local backup runs
   and schedule in the background. `backups.rs` keeps the backup rows and
@@ -387,27 +397,29 @@ needs no Docker:
   `compose config`, in
   `crates/holo/tests/system.rs`, which run `holo system btrfs status`
   against a fake sysfs tree and mount table, and in
-  `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
-  helper with the same arguments and streams. A fake `btrfs` copies folders.
-  Fake `rclone`, `systemctl`, `systemd-analyze` and `loginctl` cover remote
-  backups and schedules in temporary folders.
+  `crates/holo/tests/backup.rs`, which run real `restic` and `rclone` binaries
+  against a fake Docker that invokes `__helper` directly in a sandbox. A fake
+  `btrfs` copies folders, and fake `systemctl`, `systemd-analyze` and
+  `loginctl` cover schedules in temporary folders.
   Only debug builds accept `HOLO_TEST_SNAPSHOT=1` to use that fake without a
-  btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
-  mount data from a fixture, `HOLO_TEST_SYSFS` to read sysfs from a folder, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
-  one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
-  `/dev/full` and exercise disk-full cleanup. `HOLO_TEST_FREE_SPACE` reports
-  a fixed number of free bytes. `HOLO_TEST_PROGRESS_MS` changes the time
-  between detail lines when stderr goes to a log. `HOLO_TEST_PARALLEL_ARCHIVES=1`
-  enables parallel archives on hosts with fewer than four CPUs.
-  `HOLO_TEST_CHECK_AFTER` names a file that the archive check of an upload
-  waits for, so that the copy is ahead of it.
+  btrfs filesystem, `HOLO_TEST_ALLOW_DYNAMIC_HELPER=1` to run the debug
+  binary in fake-Docker tests, `HOLO_TEST_FAKE_CONTAINER=1` (with
+  `HOLO_TEST_MOUNT_*`) to map container mount points to sandbox paths,
+  `HOLO_TEST_RACE_FILE` to deterministically inject a raced file between
+  pre-walk and `restic`, and `HOLO_TEST_NOW` to fix UTC run timestamps. Debug
+  builds also accept `HOLO_TEST_MOUNTINFO` to read mount data from a fixture,
+  `HOLO_TEST_SYSFS` to read sysfs from a folder, `HOLO_TEST_PLACEHOLDER` to
+  report inode 2 at one path, `HOLO_TEST_FREE_SPACE` to report a fixed number
+  of free bytes, and `HOLO_TEST_PROGRESS_MS` to change the time between detail
+  lines when stderr goes to a log.
   `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
   `holo system doctor`. `HOLO_TEST_BTRFS_NOCOW` points to a debug-only state
   file simulating btrfs detection and per-inode flags (`nocow`, `compr`,
   `nocomp`, `immut`, `append`, `subvol`, `fail_set`) on non-btrfs runners.
   In `.github/workflows/docker.yml`, `HOLO_TEST_REAL_BTRFS_DIR` points to a
-  loop-mounted btrfs image and `HOLO_TEST_STATIC_BIN` points to the static musl
-  binary for real-btrfs helper tests. The `holo-tui`
+  loop-mounted btrfs image, `HOLO_TEST_STATIC_BIN` points to the static musl
+  binary, and `HOLO_TEST_RESTIC_BIN`/`HOLO_TEST_RCLONE_BIN` point to the
+  verified static backup tools for real-Docker helper tests. The `holo-tui`
   tests use the `ratatui` test backend and shell scripts. They need no terminal
   or Docker.
 - `mise run deny`: `cargo deny check`.

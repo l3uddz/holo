@@ -24,9 +24,12 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use crossterm::event::Event;
+use holo_backup::overview::{effective_host, local_enabled, local_repo_dir, remote_location};
+use holo_config::Config;
 use tracing::subscriber::{NoSubscriber, set_default};
 
-use crate::app::{App, Effect};
+use crate::action::{Action, BackupTarget};
+use crate::app::{App, Effect, REPO_CHANGED};
 use crate::output::Status;
 use crate::refresh::Refresh;
 use crate::runner::Runner;
@@ -81,7 +84,9 @@ fn interact(
         for view in refresh.drain() {
             app.apply_refresh(view);
         }
-        app.poll_remote();
+        if app.poll_remote() && app.show_backups {
+            refresh.request();
+        }
         let more_pending = poll_runner(&mut runner, &mut app, &refresh)?;
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))
@@ -95,15 +100,21 @@ fn interact(
             Effect::Quit => return Ok(()),
             Effect::Refresh => refresh.request(),
             Effect::BackupsToggled => refresh.set_backups(app.show_backups),
-            Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
+            Effect::Run(action) => {
+                if verify_live_backup_target(&action, &mut app, &refresh) {
+                    runner = start_runner(program, action, &mut app, &refresh);
+                }
+            }
             Effect::Handoff(action) => {
-                refresh.pause();
-                terminal::handoff(terminal, program, started_binary, &action, signals, || {
-                    refresh.stop();
-                    app.backups.stop();
-                })?;
-                refresh.resume();
-                refresh_after_command(&mut app, &refresh);
+                if verify_live_backup_target(&action, &mut app, &refresh) {
+                    refresh.pause();
+                    terminal::handoff(terminal, program, started_binary, &action, signals, || {
+                        refresh.stop();
+                        app.backups.stop();
+                    })?;
+                    refresh.resume();
+                    refresh_after_command(&mut app, &refresh);
+                }
             }
             Effect::Interrupt => {
                 if let Some(runner) = &mut runner {
@@ -120,7 +131,7 @@ fn interact(
 
 fn start_runner(
     program: &Path,
-    action: action::Action,
+    action: Action,
     app: &mut App,
     refresh: &Refresh,
 ) -> Option<Runner> {
@@ -157,10 +168,91 @@ fn refresh_after_command(app: &mut App, refresh: &Refresh) {
     app.backups.after_command(app.show_backups);
 }
 
+fn backup_target_matches_config(target: &BackupTarget, config: &Config) -> bool {
+    match target {
+        BackupTarget::Remote(expected) => remote_location(config) == *expected,
+        BackupTarget::Local { folder, host } => {
+            local_enabled(config)
+                && local_repo_dir(config) == *folder
+                && effective_host(config) == *host
+        }
+    }
+}
+
+fn verify_live_backup_target(action: &Action, app: &mut App, refresh: &Refresh) -> bool {
+    let Some(expected) = &action.backup_target else {
+        return true;
+    };
+    let hint = match Config::load() {
+        Ok(config) if backup_target_matches_config(expected, &config) => return true,
+        Ok(_) => REPO_CHANGED,
+        Err(_) => "Could not read configuration; action cancelled.",
+    };
+    app.hint = Some(hint.into());
+    refresh.request();
+    if app.show_backups {
+        app.backups.request_remote();
+    }
+    false
+}
+
 fn next_effect(app: &mut App, signals: &SessionSignals, wait: Duration) -> Result<Effect> {
     match terminal::next_event(signals, wait)? {
         Some(Event::Key(key)) => Ok(input::key(app, key)),
         Some(Event::Mouse(mouse)) => Ok(input::mouse(app, mouse)),
         _ => Ok(Effect::None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_backup_target_rejects_changed_remote_host_or_local_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "hostname = \"host-a\"\nbackup_remote = \"r2:bucket-a\"\nbackup_dir = \"/srv/a\"\n",
+        )
+        .unwrap();
+        let cfg_a = Config::load_from(path.clone(), |_| None).unwrap();
+        let remote_a = BackupTarget::Remote(remote_location(&cfg_a));
+        let local_a = BackupTarget::Local {
+            folder: local_repo_dir(&cfg_a),
+            host: effective_host(&cfg_a),
+        };
+        assert!(backup_target_matches_config(&remote_a, &cfg_a));
+        assert!(backup_target_matches_config(&local_a, &cfg_a));
+
+        std::fs::write(
+            &path,
+            "hostname = \"host-a\"\nbackup_remote = \"r2:bucket-b\"\nbackup_dir = \"/srv/b\"\n",
+        )
+        .unwrap();
+        let cfg_b = Config::load_from(path.clone(), |_| None).unwrap();
+        assert!(!backup_target_matches_config(&remote_a, &cfg_b));
+        assert!(!backup_target_matches_config(&local_a, &cfg_b));
+
+        std::fs::write(
+            &path,
+            "hostname = \"host-b\"\nbackup_remote = \"r2:bucket-a\"\nbackup_dir = \"/srv/a\"\n",
+        )
+        .unwrap();
+        let cfg_host = Config::load_from(path.clone(), |_| None).unwrap();
+        assert!(!backup_target_matches_config(&remote_a, &cfg_host));
+        assert!(!backup_target_matches_config(&local_a, &cfg_host));
+
+        // Disabling local retention redirects unflagged `backup rm` to remote,
+        // so a local-bound target must be rejected while remote-bound stays valid.
+        std::fs::write(
+            &path,
+            "hostname = \"host-a\"\nbackup_remote = \"r2:bucket-a\"\nbackup_dir = \"/srv/a\"\nbackup_keep_local = 0\n",
+        )
+        .unwrap();
+        let cfg_direct = Config::load_from(path, |_| None).unwrap();
+        assert!(backup_target_matches_config(&remote_a, &cfg_direct));
+        assert!(!backup_target_matches_config(&local_a, &cfg_direct));
     }
 }

@@ -3,7 +3,7 @@
 use ratatui::widgets::ListState;
 
 use crate::action::{Action, CHECK_ID, Destination};
-use crate::app::{App, Effect, Overlay, Palette, Pane, SELECT_RUN};
+use crate::app::{App, Effect, Overlay, Palette, Pane, REPO_CHANGED, SELECT_RUN};
 use crate::form::FieldValue;
 use crate::menu::RunAction;
 
@@ -61,6 +61,14 @@ pub(crate) fn request(app: &mut App, action: Action) -> Effect {
 
 pub(crate) fn dispatch(app: &mut App, action: Action) -> Effect {
     app.overlay = None;
+    if action
+        .backup_target
+        .as_ref()
+        .is_some_and(|target| !app.backups.target_matches(target))
+    {
+        app.hint = Some(REPO_CHANGED.into());
+        return Effect::Refresh;
+    }
     match action.destination {
         Destination::Pane => Effect::Run(action),
         Destination::Terminal | Destination::Restart => Effect::Handoff(action),
@@ -71,9 +79,9 @@ fn backup_shortcut(app: &App, code: char) -> Result<Option<Action>, &'static str
     match code {
         'c' => Ok(Some(Action::builtin("backup create", vec![], vec![]))),
         'u' => Ok(Some(Action::builtin("backup upload", vec![], vec![]))),
+        'p' => Ok(Some(Action::builtin("backup prune", vec![], vec![]))),
         'i' => selected_run_action(app, RunAction::Show).map(Some),
         'v' => selected_run_action(app, RunAction::Verify).map(Some),
-        'd' => selected_run_action(app, RunAction::Download).map(Some),
         'x' => selected_run_action(app, RunAction::Remove).map(Some),
         _ => Ok(None),
     }
@@ -83,7 +91,8 @@ fn selected_run_action(app: &App, action: RunAction) -> Result<Action, &'static 
     if app.focus != Pane::Backups {
         return Err("Focus the Backups pane to choose a run.");
     }
-    action.action(app.selected_backup().ok_or(SELECT_RUN)?)
+    let row = app.selected_backup().ok_or(SELECT_RUN)?;
+    action.action(row, |remote| app.backups.target_for_run(remote))
 }
 
 fn stack_shortcut(app: &App, code: char) -> Option<Action> {

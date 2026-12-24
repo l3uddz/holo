@@ -5,6 +5,85 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Backups now use Restic
+
+holo replaced its tar+zstd backup and restore engine with encrypted,
+deduplicated Restic repositories (`restic` 0.18.0 or newer). Existing tar run
+folders in `backup_dir` and on `backup_remote` are not imported or deleted
+automatically; `holo backup` ignores them and creates fresh Restic
+repositories at `<backup_dir>/repo` and `<backup_remote>/<host>/repo`.
+
+What changed:
+
+- `holo backup create`, `ls`, `show`, `verify`, `prune`, `rm`, `upload`, and
+  `holo restore` require a static `restic` 0.18.0 or newer binary on `PATH`
+  and `RESTIC_PASSWORD` in `holo env` (or the environment).
+- `holo backup download` is removed. Restore remote runs directly with
+  `holo restore <run> [app...] --remote [--host <host>]`.
+- `holo backup verify` now checks the whole repository (`restic check`, with
+  optional `--remote`, `--host`, `--read-data`, or `--read-data-subset`) and
+  no longer takes a run name.
+- `holo backup prune` is new for reclaiming unreferenced repository data.
+- `backup_keep_local = 0` now streams directly to `<backup_remote>/<host>/repo`
+  over a private Unix-socket `rclone` bridge instead of staging a local copy.
+- Remote retention now supports GFS windows (`backup_keep_daily`,
+  `backup_keep_weekly`, and `backup_keep_monthly`) alongside
+  `backup_keep_remote` (`0` to `1000`).
+- `backup-last-run.toml` is replaced by `backup-state.toml`.
+
+To migrate an existing host:
+
+1. Install a static `restic` 0.18.0 or newer binary (for example
+   `mise use -g restic`) and confirm with `holo system doctor`.
+2. Store a repository password and keep an offline copy:
+
+   ```sh
+   holo env set RESTIC_PASSWORD
+   ```
+
+3. Optionally switch to direct-to-remote mode or GFS remote retention. If you
+   previously used an `rclone crypt` remote solely for tar backup encryption
+   and want to drop the extra `crypt` layer, point `backup_remote` at the
+   underlying remote now, before creating your first Restic repository:
+
+   ```sh
+   holo config set backup_keep_local 0
+   holo config set backup_keep_remote 0
+   holo config set backup_keep_daily 7
+   holo config set backup_keep_weekly 4
+   holo config set backup_keep_monthly 6
+   ```
+
+4. Run a first backup, verify pack data on every repository you rely on, and
+   confirm a restore preview works:
+
+   ```sh
+   holo backup create
+   holo backup verify --read-data
+   holo restore latest --dry-run
+   ```
+
+   If `backup_keep_local` is at least `1` and `backup_remote` is set, verify
+   the remote repository too:
+
+   ```sh
+   holo backup verify --remote --read-data
+   holo restore latest --remote --dry-run
+   ```
+
+   If you run scheduled backups, check `holo backup schedule show` and confirm
+   that the systemd service can find static `restic` and `RESTIC_PASSWORD`.
+
+5. Keep your old tar backups and a tool that can extract them until every
+   repository you rely on passes `--read-data` verification and a recovery
+   check. Once verified, you can remove old tar run folders from `backup_dir`
+   and `backup_remote`, and remove the obsolete `backup-last-run.toml` file
+   beside `config.toml`. If you created the Restic repository through an
+   `rclone crypt` remote, keep `backup_remote` pointed at that `crypt` remote;
+   switching it to the underlying remote hides the encrypted `<host>/repo`
+   path unless you copy the repository out through the `crypt` remote and
+   verify it at the new path first.
+
 ## Caddy template sets per-namespace TCP defaults
 
 `holo update` raises the built-in Caddy template from version 8 to version 9

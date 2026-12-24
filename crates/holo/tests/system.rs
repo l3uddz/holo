@@ -225,7 +225,14 @@ fn doctor_bins() -> &'static Path {
         let root = common::process_bin_root("holo-system-bins");
         common::write_executable(&root.join("healthy/docker"), HEALTHY_DOCKER);
         common::write_executable(&root.join("healthy/rclone"), HEALTHY_RCLONE);
+        common::write_executable(&root.join("healthy/restic"), HEALTHY_RESTIC);
         common::write_executable(&root.join("healthy-no-rclone/docker"), HEALTHY_DOCKER);
+        common::write_executable(&root.join("old-restic/docker"), HEALTHY_DOCKER);
+        common::write_executable(&root.join("old-restic/rclone"), HEALTHY_RCLONE);
+        common::write_executable(&root.join("old-restic/restic"), OLD_RESTIC);
+        common::write_executable(&root.join("hung-restic/docker"), HEALTHY_DOCKER);
+        common::write_executable(&root.join("hung-restic/rclone"), HEALTHY_RCLONE);
+        common::write_executable(&root.join("hung-restic/restic"), HUNG_RESTIC);
         common::write_executable(&root.join("broken/docker"), BROKEN_DOCKER);
         common::write_executable(&root.join("hung/docker"), HUNG_DOCKER);
         root
@@ -240,6 +247,7 @@ const HEALTHY_DOCKER: &str = r#"#!/bin/sh
 if [ -n "${HOLO_DOCTOR_ENV_LOG:-}" ]; then
   [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && echo "CLOUDFLARE_API_TOKEN" >> "$HOLO_DOCTOR_ENV_LOG"
   [ -n "${TUNNEL_TOKEN:-}" ] && echo "TUNNEL_TOKEN" >> "$HOLO_DOCTOR_ENV_LOG"
+  [ -n "${RESTIC_PASSWORD:-}" ] && echo "RESTIC_PASSWORD" >> "$HOLO_DOCTOR_ENV_LOG"
 fi
 case "$1" in
   version) echo "28.1.0" ;;
@@ -272,6 +280,19 @@ const HEALTHY_RCLONE: &str = r#"#!/bin/sh
 echo "rclone v1.69.0"
 "#;
 
+const HEALTHY_RESTIC: &str = r#"#!/bin/sh
+if [ -n "${HOLO_DOCTOR_ENV_LOG:-}" ] && [ -n "${RESTIC_PASSWORD:-}" ]; then
+  echo "RESTIC_PASSWORD" >> "$HOLO_DOCTOR_ENV_LOG"
+fi
+echo "restic 0.18.0 compiled with go1.24.0 on linux/amd64"
+"#;
+
+const OLD_RESTIC: &str = r#"#!/bin/sh
+echo "restic 0.17.3 compiled with go1.23.0 on linux/amd64"
+"#;
+
+const HUNG_RESTIC: &str = "#!/bin/sh\nPATH=/usr/bin:/bin exec sleep 30\n";
+
 fn doctor_cmd(host: &Host, bin: &Path) -> assert_cmd::Command {
     let mut cmd = host.sandbox.holo(&[]);
     cmd.env("PATH", bin)
@@ -282,6 +303,7 @@ fn doctor_cmd(host: &Host, bin: &Path) -> assert_cmd::Command {
         .env_remove("TUNNEL_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
+        .env_remove("RESTIC_PASSWORD")
         .env_remove("PUSHOVER_APP_TOKEN")
         .env_remove("PUSHOVER_USER_KEY")
         .args(["system", "doctor"]);
@@ -325,6 +347,11 @@ fn doctor_passes_on_healthy_host_and_never_exposes_secrets() {
         .args(["env", "set", "TUNNEL_TOKEN", "tunnel-super-secret-value"])
         .assert()
         .success();
+    host.sandbox
+        .holo(&[])
+        .args(["env", "set", "RESTIC_PASSWORD", "restic-super-secret-pass"])
+        .assert()
+        .success();
 
     let env_log = host.path("probe.env");
     doctor_cmd(&host, &bin)
@@ -343,18 +370,23 @@ fn doctor_passes_on_healthy_host_and_never_exposes_secrets() {
                     "ok    stacks       1 registered\n",
                 ))
                 .and(predicate::str::contains(
+                    "ok    restic       restic 0.18.0\n",
+                ))
+                .and(predicate::str::contains(
                     "ok    rclone       rclone v1.69.0\n",
                 ))
                 .and(predicate::str::contains(
-                    "ok    credentials  set: CLOUDFLARE_API_TOKEN, TUNNEL_TOKEN\n",
+                    "ok    credentials  set: CLOUDFLARE_API_TOKEN, TUNNEL_TOKEN, RESTIC_PASSWORD\n",
                 ))
                 .and(predicate::str::contains("cf-super-secret-value").not())
-                .and(predicate::str::contains("tunnel-super-secret-value").not()),
+                .and(predicate::str::contains("tunnel-super-secret-value").not())
+                .and(predicate::str::contains("restic-super-secret-pass").not()),
         )
         .stderr(
             predicate::str::contains("cf-super-secret-value")
                 .not()
-                .and(predicate::str::contains("tunnel-super-secret-value").not()),
+                .and(predicate::str::contains("tunnel-super-secret-value").not())
+                .and(predicate::str::contains("restic-super-secret-pass").not()),
         );
     // Diagnostic subprocesses must not receive stored `holo env` secrets.
     let seen = fs::read_to_string(&env_log).unwrap_or_default();
@@ -401,6 +433,9 @@ fn doctor_exits_nonzero_on_failures_and_zero_on_warnings_only() {
     doctor_cmd(&host, &healthy).assert().success().stdout(
         predicate::str::contains("warn  config       ")
             .and(predicate::str::contains("warn  credentials  "))
+            .and(predicate::str::contains(
+                "skip  restic       backups not configured\n",
+            ))
             .and(predicate::str::contains(
                 "skip  rclone       backup_remote is not set\n",
             ))
@@ -468,7 +503,7 @@ fn system_doctor_outputs_valid_json_with_exit_codes() {
     let ok_json: serde_json::Value = serde_json::from_str(&ok_text).unwrap();
     assert_eq!(
         (&ok_json["ok"], ok_json["checks"].as_array().unwrap().len()),
-        (&serde_json::json!(true), 10)
+        (&serde_json::json!(true), 11)
     );
 
     let mut fail_cmd = doctor_cmd(&host, &broken);
@@ -573,6 +608,82 @@ fn doctor_times_out_hung_probe_and_reports_github_tokens_without_leaking_values(
                 .not()
                 .and(predicate::str::contains("gho-env-secret-token").not()),
         );
+}
+
+#[test]
+fn doctor_restic_check_warns_when_missing_or_old_and_fails_on_timeout() {
+    let host = Host::new();
+    let apps = host.path("stacks/apps");
+    fs::create_dir_all(apps.join("web")).unwrap();
+    fs::write(apps.join("web/compose.yml"), "services: {}\n").unwrap();
+    for args in [
+        vec!["config", "set", "uid", "1000"],
+        vec!["config", "set", "gid", "1000"],
+        vec![
+            "config",
+            "set",
+            "data_dir",
+            host.path("opt").to_str().unwrap(),
+        ],
+        vec!["config", "set", "backup_remote", "b2:holo-bucket"],
+        vec!["stack", "add", apps.to_str().unwrap()],
+    ] {
+        host.sandbox.holo(&[]).args(args).assert().success();
+    }
+
+    // Missing restic warns and exits 0 (using a bin dir that has docker + rclone? wait:
+    // healthy-no-rclone lacks rclone, which fails when backup_remote is set, so trigger
+    // backups via RESTIC_PASSWORD with backup_remote unset for the missing-restic case!).
+    let no_remote_host = Host::new();
+    let apps2 = no_remote_host.path("stacks/apps");
+    fs::create_dir_all(apps2.join("web")).unwrap();
+    fs::write(apps2.join("web/compose.yml"), "services: {}\n").unwrap();
+    for args in [
+        vec!["config", "set", "uid", "1000"],
+        vec!["config", "set", "gid", "1000"],
+        vec![
+            "config",
+            "set",
+            "data_dir",
+            no_remote_host.path("opt").to_str().unwrap(),
+        ],
+        vec!["stack", "add", apps2.to_str().unwrap()],
+    ] {
+        no_remote_host
+            .sandbox
+            .holo(&[])
+            .args(args)
+            .assert()
+            .success();
+    }
+    doctor_cmd(&no_remote_host, &doctor_bin("healthy-no-rclone"))
+        .env("RESTIC_PASSWORD", "env-restic-secret")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("warn  restic       ")
+                .and(predicate::str::contains("0.18.0"))
+                .and(predicate::str::contains("set: RESTIC_PASSWORD"))
+                .and(predicate::str::contains("env-restic-secret").not()),
+        );
+
+    // Outdated restic (0.17.3) with backup_remote set warns and exits 0.
+    doctor_cmd(&host, &doctor_bin("old-restic"))
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("warn  restic       restic 0.17.3 is older than 0.18.0")
+                .and(predicate::str::contains("ok    rclone       ")),
+        );
+
+    // Hung restic times out and exits 1.
+    doctor_cmd(&host, &doctor_bin("hung-restic"))
+        .env("HOLO_TEST_PROBE_TIMEOUT_MS", "100")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "fail  restic       timed out running `restic version`",
+        ));
 }
 
 const NOCOW_DOCKER: &str = r#"#!/bin/sh

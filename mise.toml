@@ -6,6 +6,8 @@ cargo-deny = "0.22.1"
 # The musl build of lychee runs on any glibc; its default asset needs glibc 2.38
 # or newer. The pattern pins x86_64 Linux, the only platform holo builds for.
 "github:lycheeverse/lychee" = { version = "0.24.2", version_prefix = "lychee-v", asset_pattern = "lychee-x86_64-unknown-linux-musl.tar.gz" }
+rclone = "1.76.1"
+restic = "0.20.0"
 taplo = "0.10.0"
 typos = "1.52.2"
 

@@ -1,0 +1,2828 @@
+//! Restic subprocess runner, binary validation, secret transport, and JSON models.
+
+use std::env;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt,
+};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use holo_config::Config;
+use holo_log::{Progress, Total, detail};
+use holo_sys::process::CancelHandle;
+use serde::Deserialize;
+use tempfile::TempDir;
+use tracing::debug;
+
+use crate::rclone;
+use crate::signals::{Interrupt, Ticket};
+
+/// Minimum supported `restic` release (`--exclude-xattr`, exit codes 10/11/12,
+/// and `RESTIC_FEATURES=device-id-for-hardlinks=true`).
+pub const MIN_VERSION: (u32, u32, u32) = (0, 18, 0);
+
+pub(crate) const EXIT_INCOMPLETE_BACKUP: i32 = 3;
+pub(crate) const EXIT_REPO_MISSING: i32 = 10;
+pub(crate) const EXIT_LOCKED: i32 = 11;
+pub(crate) const EXIT_WRONG_PASSWORD: i32 = 12;
+
+pub(crate) const PACK_SIZE_MIB: &str = "64";
+pub(crate) const COMPRESSION: &str = "auto";
+pub(crate) const RETRY_LOCK: &str = "30s";
+pub(crate) const HARDLINK_FEATURE: &str = "device-id-for-hardlinks=true";
+
+/// Inherited `RESTIC_*` variables stripped from every child `restic` command
+/// so user shell settings cannot conflict with holo's repository or password.
+pub const CONFLICTING_VARS: &[&str] = &[
+    "RESTIC_PASSWORD",
+    "RESTIC_PASSWORD_FILE",
+    "RESTIC_PASSWORD_COMMAND",
+    "RESTIC_FROM_PASSWORD",
+    "RESTIC_FROM_PASSWORD_FILE",
+    "RESTIC_FROM_PASSWORD_COMMAND",
+    "RESTIC_REPOSITORY",
+    "RESTIC_REPOSITORY_FILE",
+    "RESTIC_FROM_REPOSITORY",
+    "RESTIC_FROM_REPOSITORY_FILE",
+    "RESTIC_KEY_HINT",
+    "RESTIC_HOST",
+    "RESTIC_COMPRESSION",
+    "RESTIC_PACK_SIZE",
+    "RESTIC_IGNORE_CACHES",
+    "RESTIC_IGNORE_INODE",
+    "RESTIC_FEATURES",
+    "RESTIC_PROGRESS_FPS",
+    "RESTIC_READ_CONCURRENCY",
+];
+
+/// Validated `restic` runner ready for host-side repository operations.
+#[derive(Clone)]
+pub(crate) struct Restic {
+    bin: PathBuf,
+    password: String,
+    cache_dir: PathBuf,
+    drive_chunk_size: Option<&'static str>,
+}
+
+/// Snapshot metadata returned by `restic snapshots --json`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Snapshot {
+    pub id: String,
+    #[serde(default)]
+    pub original: Option<String>,
+    pub hostname: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<SnapshotSummary>,
+}
+
+impl Snapshot {
+    /// Persistent snapshot identity preserved across `restic tag`, `rewrite`,
+    /// and `copy`.
+    pub(crate) fn canonical_id(&self) -> &str {
+        self.original.as_deref().unwrap_or(&self.id)
+    }
+
+    pub(crate) fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|candidate| candidate == tag)
+    }
+
+    pub(crate) fn tag_value(&self, prefix: &str) -> Option<&str> {
+        self.tags.iter().find_map(|tag| tag.strip_prefix(prefix))
+    }
+}
+
+/// Summary block embedded in `restic snapshots --json` and `restic backup --json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct SnapshotSummary {
+    #[serde(default)]
+    pub data_added_packed: u64,
+    #[serde(default)]
+    pub total_files_processed: u64,
+    #[serde(default)]
+    pub total_bytes_processed: u64,
+}
+
+/// Result of a `restic backup --json` invocation (exit code 0 or 3).
+#[derive(Debug, Clone)]
+pub(crate) struct BackupResult {
+    pub exit_code: i32,
+    pub snapshot_id: Option<String>,
+    pub summary: SnapshotSummary,
+    pub errors: Vec<BackupErrorRecord>,
+}
+
+/// One `message_type: "error"` record emitted by `restic backup --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackupErrorRecord {
+    pub item: String,
+    pub message: String,
+}
+
+/// Classification of one JSON line emitted on stderr by `restic --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsonStderrLine {
+    Error(BackupErrorRecord),
+    ExitError { message: String },
+    Other,
+}
+
+/// One node entry from `restic ls --json`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LsNode {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// One lossless node entry under an app root with exact raw OS bytes for its
+/// relative path (distinguishing valid UTF-8 U+FFFD from invalid UTF-8 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawLsNode {
+    pub raw_rel: Vec<u8>,
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+struct RawTreeBlob {
+    #[serde(default)]
+    nodes: Option<Vec<RawTreeEntry>>,
+}
+
+#[derive(Deserialize)]
+struct RawTreeEntry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    subtree: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawStats {
+    total_size: u64,
+}
+
+#[derive(Deserialize)]
+struct RepoConfig {
+    version: u32,
+}
+
+/// RAII private directory (`0700`) holding ephemeral `0600` password files.
+pub(crate) struct PasswordDir {
+    dir: TempDir,
+}
+
+impl PasswordDir {
+    pub(crate) fn create() -> Result<Self> {
+        let dir = runtime_temp_dir("holo-restic-pass-")?;
+        Ok(Self { dir })
+    }
+
+    pub(crate) fn write_file(&self, name: &str, password: &str) -> Result<PathBuf> {
+        let path = self.dir.path().join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("create password file {}", path.display()))?;
+        file.write_all(password.as_bytes())
+            .context("write restic password file")?;
+        file.write_all(b"\n")
+            .context("write restic password file")?;
+        Ok(path)
+    }
+}
+
+/// Creates a mode-`0700` temporary directory under `$XDG_RUNTIME_DIR` when it
+/// exists and is owned by the current user, falling back to the system temp dir.
+pub(crate) fn runtime_temp_dir(prefix: &str) -> Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700));
+    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && is_owned_dir(&runtime)
+        && let Ok(dir) = builder.tempdir_in(&runtime)
+    {
+        return Ok(dir);
+    }
+    builder.tempdir().context("create private temporary folder")
+}
+
+fn is_owned_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw())
+}
+
+/// Finds `restic` on `PATH`, resolving `mise` shims to the real executable.
+pub(crate) fn find_binary() -> Result<PathBuf> {
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let candidate = env::split_paths(&path_var)
+        .map(|dir| dir.join("restic"))
+        .find(|path| {
+            fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .context("restic is missing from PATH; install static restic 0.18.0 or newer")?;
+    let resolved = unwrap_mise_shim(&candidate)?;
+    resolved
+        .canonicalize()
+        .with_context(|| format!("resolve restic binary {}", resolved.display()))
+}
+
+fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
+    let canonical = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.to_path_buf());
+    let looks_like_shim = candidate.to_string_lossy().contains("/mise/shims/")
+        || canonical
+            .file_name()
+            .is_some_and(|name| name == OsStr::new("mise"));
+    if !looks_like_shim {
+        return Ok(canonical);
+    }
+    let mut cmd = Command::new("mise");
+    cmd.args(["which", "restic"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if env::var_os("MISE_DATA_DIR").is_none()
+        && let Some(shims_dir) = candidate.parent()
+        && shims_dir.file_name() == Some(OsStr::new("shims"))
+        && let Some(mise_data) = shims_dir.parent()
+    {
+        cmd.env("MISE_DATA_DIR", mise_data);
+    }
+    let output = cmd
+        .output()
+        .context("resolve restic through `mise which restic`")?;
+    ensure!(
+        output.status.success(),
+        "`mise which restic` failed; install restic 0.18.0 or newer"
+    );
+    let resolved = String::from_utf8(output.stdout)
+        .context("invalid UTF-8 from `mise which restic`")?
+        .trim()
+        .to_owned();
+    ensure!(
+        !resolved.is_empty(),
+        "`mise which restic` returned an empty path"
+    );
+    Ok(PathBuf::from(resolved))
+}
+
+/// Parses `restic X.Y.Z ...` version output into `(major, minor, patch)`.
+#[must_use]
+pub fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
+    let token = output.split_whitespace().nth(1)?;
+    let core = token.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Runs `<bin> version` and checks that it meets [`MIN_VERSION`].
+pub(crate) fn check_version(bin: &Path, cancel: Option<&CancelHandle>) -> Result<(u32, u32, u32)> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version").stdin(Stdio::null());
+    for var in CONFLICTING_VARS {
+        cmd.env_remove(var);
+    }
+    let output = match cancel {
+        Some(handle) => handle.output(&mut cmd).context("run `restic version`")?,
+        None => cmd.output().context("run `restic version`")?,
+    };
+    ensure!(
+        output.status.success(),
+        "`restic version` failed ({})",
+        output.status
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = parse_version(&stdout)
+        .with_context(|| format!("could not parse restic version from `{}`", stdout.trim()))?;
+    ensure!(
+        version >= MIN_VERSION,
+        "holo requires restic {}.{}.{} or newer (found {}.{}.{})",
+        MIN_VERSION.0,
+        MIN_VERSION.1,
+        MIN_VERSION.2,
+        version.0,
+        version.1,
+        version.2
+    );
+    Ok(version)
+}
+
+/// Verifies that `path` is a statically linked Linux ELF binary (no `PT_INTERP`
+/// program header) using pure zero-unsafe Rust.
+pub(crate) fn ensure_static_elf(path: &Path, label: &str) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if env::var_os("HOLO_TEST_ALLOW_DYNAMIC_HELPER").is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    let mut file = File::open(path).with_context(|| format!("open {label} {}", path.display()))?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)
+        .with_context(|| format!("read ELF header of {label} {}", path.display()))?;
+    ensure!(
+        &header[0..4] == b"\x7fELF",
+        "{label} ({}) is not a Linux ELF binary; install the static release binary",
+        path.display()
+    );
+    let is_64 = match header[4] {
+        1 => false,
+        2 => true,
+        _ => bail!("{label} ({}) has an unsupported ELF class", path.display()),
+    };
+    let little = match header[5] {
+        1 => true,
+        2 => false,
+        _ => bail!(
+            "{label} ({}) has an unsupported ELF endianness",
+            path.display()
+        ),
+    };
+    let has_interp = elf_has_interp(&mut file, &header, is_64, little)
+        .with_context(|| format!("inspect ELF headers of {label} {}", path.display()))?;
+    ensure!(
+        !has_interp,
+        "{label} ({}) is dynamically linked; holo requires the static release binary",
+        path.display()
+    );
+    Ok(())
+}
+
+fn elf_has_interp(file: &mut File, header: &[u8; 64], is_64: bool, little: bool) -> Result<bool> {
+    use std::io::Seek as _;
+    let (phoff, phentsize, phnum) = if is_64 {
+        (
+            read_u64(&header[32..40], little),
+            usize::from(read_u16(&header[54..56], little)),
+            usize::from(read_u16(&header[56..58], little)),
+        )
+    } else {
+        (
+            u64::from(read_u32(&header[28..32], little)),
+            usize::from(read_u16(&header[42..44], little)),
+            usize::from(read_u16(&header[44..46], little)),
+        )
+    };
+    if phnum == 0 || phentsize < 4 {
+        return Ok(false);
+    }
+    file.seek(std::io::SeekFrom::Start(phoff))?;
+    let mut entry = vec![0u8; phentsize];
+    for _ in 0..phnum {
+        file.read_exact(&mut entry)?;
+        if read_u32(&entry[0..4], little) == 3 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_u16(bytes: &[u8], little: bool) -> u16 {
+    let arr = [bytes[0], bytes[1]];
+    if little {
+        u16::from_le_bytes(arr)
+    } else {
+        u16::from_be_bytes(arr)
+    }
+}
+
+fn read_u32(bytes: &[u8], little: bool) -> u32 {
+    let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if little {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    }
+}
+
+fn read_u64(bytes: &[u8], little: bool) -> u64 {
+    let arr = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    if little {
+        u64::from_le_bytes(arr)
+    } else {
+        u64::from_be_bytes(arr)
+    }
+}
+
+/// Resolves `RESTIC_PASSWORD` from `holo env` first, then the process environment.
+pub(crate) fn resolve_password(config: &Config) -> Result<String> {
+    if let Some((value, _)) = config.variable("RESTIC_PASSWORD")
+        && !value.is_empty()
+    {
+        return Ok(value.to_owned());
+    }
+    if let Ok(value) = env::var("RESTIC_PASSWORD")
+        && !value.is_empty()
+    {
+        return Ok(value);
+    }
+    bail!(
+        "RESTIC_PASSWORD is not set. Run `holo env set RESTIC_PASSWORD` and save an offline copy \
+         for disaster recovery"
+    )
+}
+
+/// Masks all active `holo_log` secret scopes (such as archived `env.toml`
+/// values), stored/overridden `holo env` secrets, `password`,
+/// `RESTIC_PASSWORD`, raw `rclone.conf` parse lines, Go `url.Parse` / SAS URL /
+/// multiline `bearer_token_command` diagnostics, and credential-bearing URLs
+/// (userinfo, path, query, fragment) in ONE union-interval pass computed over
+/// the original raw text.
+pub(crate) fn sanitize(
+    config: &Config,
+    extra_mask: Option<&Config>,
+    password: &str,
+    text: &str,
+) -> String {
+    let env_pass = env::var("RESTIC_PASSWORD").unwrap_or_default();
+    holo_log::with_registered_secrets(|registered| {
+        let mut secrets: Vec<&str> = registered.to_vec();
+        secrets.extend(config.secret_values());
+        if let Some(extra) = extra_mask {
+            secrets.extend(extra.secret_values());
+        }
+        if !password.is_empty() {
+            secrets.push(password);
+        }
+        if !env_pass.is_empty() {
+            secrets.push(&env_pass);
+        }
+        let mut spans = Vec::new();
+        collect_secret_spans(text, &secrets, &mut spans);
+        collect_diagnostic_spans(text, &mut spans);
+        collect_url_spans(text, &mut spans);
+        apply_redaction_spans(text, spans)
+    })
+}
+
+struct RedactionSpan {
+    start: usize,
+    end: usize,
+    replacement: &'static str,
+}
+
+fn collect_secret_spans(text: &str, secrets: &[&str], spans: &mut Vec<RedactionSpan>) {
+    for &secret in secrets {
+        push_literal_spans(text, secret, spans);
+        for variant in derived_url_secret_variants(secret) {
+            push_literal_spans(text, &variant, spans);
+        }
+    }
+}
+
+fn push_literal_spans(text: &str, needle: &str, spans: &mut Vec<RedactionSpan>) {
+    if needle.is_empty() {
+        return;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(needle) {
+        let start = offset + rel;
+        spans.push(RedactionSpan {
+            start,
+            end: start + needle.len(),
+            replacement: "********",
+        });
+        let step = text[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+}
+
+/// Derives lowercased scheme/host URL variants when a stored URL secret uses
+/// uppercase characters (since Go/rclone normalize scheme and host casing),
+/// while [`push_url_body_spans`] conservatively redacts all URL userinfo,
+/// paths, queries, and fragments regardless of encoding.
+fn derived_url_secret_variants(secret: &str) -> Vec<String> {
+    let Some(sep) = secret.find("://") else {
+        return Vec::new();
+    };
+    let lower_scheme = secret[..sep + 3].to_ascii_lowercase();
+    let body = &secret[sep + 3..];
+    let tail_pos = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let authority = &body[..tail_pos];
+    let host = authority
+        .rfind('@')
+        .map_or(authority, |at_pos| &authority[at_pos + 1..]);
+    let lower_host = host.to_ascii_lowercase();
+    let mut out = Vec::new();
+    if lower_scheme != secret[..sep + 3] || lower_host != host {
+        out.push(format!("{lower_scheme}{lower_host}{}", &body[tail_pos..]));
+        if tail_pos == body.len() {
+            out.push(format!("{lower_scheme}{lower_host}"));
+        }
+    }
+    out
+}
+
+fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
+    let lower_all = text.to_ascii_lowercase();
+    if !lower_all.contains("could not parse line:")
+        && !lower_all.contains("couldn't parse config item")
+        && !lower_all.contains("failed to load config file")
+        && !lower_all.contains("failed to create file system")
+        && !lower_all.contains("failed to parse sas url:")
+        && !lower_all.contains("failed to get bearer token using")
+        && !lower_all.contains("authorization:")
+        && !lower_all.contains("parse \"")
+        && !lower_all.contains("parse \\\"")
+    {
+        return;
+    }
+    let chunks: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut line_starts = Vec::with_capacity(chunks.len());
+    let mut offset = 0usize;
+    for chunk in &chunks {
+        line_starts.push(offset);
+        offset += chunk.len();
+    }
+    let mut i = 0usize;
+    while i < chunks.len() {
+        let line = chunks[i].strip_suffix('\n').unwrap_or(chunks[i]);
+        let (span, next_i) = earliest_diagnostic_span(text, &chunks, &line_starts, i, line);
+        if let Some(span) = span {
+            spans.push(span);
+        }
+        i = next_i;
+    }
+}
+
+fn earliest_diagnostic_span(
+    full_text: &str,
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+) -> (Option<RedactionSpan>, usize) {
+    let lower = line.to_ascii_lowercase();
+    let mut best: Option<(usize, RedactionSpan, usize)> = None;
+    let mut consider = |candidate: Option<(usize, RedactionSpan, usize)>| {
+        if let Some((trigger_pos, span, next_index)) = candidate
+            && best
+                .as_ref()
+                .is_none_or(|(best_pos, _, _)| trigger_pos < *best_pos)
+        {
+            best = Some((trigger_pos, span, next_index));
+        }
+    };
+    consider(rclone_init_diagnostic_span(
+        full_text,
+        chunks,
+        line_starts,
+        index,
+        line,
+        &lower,
+    ));
+    consider(rclone_multiline_item_span(
+        full_text,
+        chunks,
+        line_starts,
+        index,
+        line,
+        &lower,
+    ));
+    consider(inline_diagnostic_span(
+        full_text,
+        line_starts[index],
+        line,
+        &lower,
+        index + 1,
+    ));
+    match best {
+        Some((_, span, next_i)) => (Some(span), next_i),
+        None => (None, index + 1),
+    }
+}
+
+fn rclone_multiline_item_span(
+    full_text: &str,
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+    lower: &str,
+) -> Option<(usize, RedactionSpan, usize)> {
+    const ITEMS: &[(&str, &str)] = &[
+        (
+            "failed to get bearer token using",
+            "failed to get bearer token using configured command (output redacted)",
+        ),
+        (
+            "couldn't parse config item",
+            "couldn't parse config item (redacted)",
+        ),
+    ];
+    let line_start = line_starts[index];
+    ITEMS
+        .iter()
+        .filter_map(|&(needle, replacement)| {
+            let idx = lower.find(needle)?;
+            let (raw_end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+            let end = trim_trailing_hint_and_wrapper(full_text, line_start + idx, raw_end);
+            (full_text[line_start + idx..end].trim() != replacement).then_some((
+                idx,
+                RedactionSpan {
+                    start: line_start + idx,
+                    end,
+                    replacement,
+                },
+                next_i,
+            ))
+        })
+        .min_by_key(|(pos, _, _)| *pos)
+}
+
+fn inline_diagnostic_span(
+    full_text: &str,
+    line_start: usize,
+    line: &str,
+    lower: &str,
+    next_index: usize,
+) -> Option<(usize, RedactionSpan, usize)> {
+    let line_end = line_start + line.len();
+    let colon_match = [
+        "could not parse line:",
+        "failed to parse sas url:",
+        "authorization:",
+    ]
+    .iter()
+    .filter_map(|&needle| {
+        let idx = lower.find(needle)?;
+        let start = line_start + idx + needle.len();
+        let end = trim_trailing_hint_and_wrapper(full_text, start, line_end);
+        (full_text[start..end].trim() != "<redacted>").then_some((
+            idx,
+            RedactionSpan {
+                start,
+                end,
+                replacement: " <redacted>",
+            },
+            next_index,
+        ))
+    })
+    .min_by_key(|(pos, _, _)| *pos);
+    let parse_match = ["parse \"", "parse \\\""]
+        .iter()
+        .filter_map(|&needle| {
+            let idx = lower.find(needle)?;
+            Some((
+                idx,
+                RedactionSpan {
+                    start: line_start + idx,
+                    end: trim_trailing_hint_and_wrapper(full_text, line_start + idx, line_end),
+                    replacement: "parse <url redacted>",
+                },
+                next_index,
+            ))
+        })
+        .min_by_key(|(pos, _, _)| *pos);
+    [colon_match, parse_match]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(pos, _, _)| *pos)
+}
+
+const VERBOSE_HINT_SUFFIX: &str = "; run with -v to see every restic message";
+
+const RCLONE_FS_CANONICAL: &[&str] = &[
+    "failed to get bearer token using configured command (output redacted)",
+    "remote section not found in rclone.conf",
+    "invalid remote configuration (details redacted; run `rclone config` to check)",
+    "connection refused",
+    "connection reset by peer",
+    "host lookup failed",
+    "connection timed out",
+    "TLS certificate or handshake error",
+    "authentication or permission denied",
+    "remote initialization failed (details redacted; run `rclone lsd` to diagnose)",
+];
+
+const RCLONE_LOAD_CANONICAL: &[&str] = &[
+    "could not parse line: <redacted>",
+    "invalid configuration (content redacted)",
+];
+
+fn rclone_init_diagnostic_span(
+    full_text: &str,
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+    lower: &str,
+) -> Option<(usize, RedactionSpan, usize)> {
+    let line_start = line_starts[index];
+    let fs_needle = "failed to create file system";
+    if let Some(start) = lower.find(fs_needle)
+        && let Some(rel_colon) = lower[start + fs_needle.len()..].find(": ")
+    {
+        let prefix_end = start + fs_needle.len() + rel_colon + 2;
+        let (raw_end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        let end = trim_trailing_hint_and_wrapper(full_text, line_start + prefix_end, raw_end);
+        let raw_detail = &full_text[line_start + prefix_end..end];
+        if is_already_canonical(raw_detail, RCLONE_FS_CANONICAL) {
+            return None;
+        }
+        let replacement = classify_rclone_fs_error(raw_detail);
+        return Some((
+            start,
+            RedactionSpan {
+                start: line_start + prefix_end,
+                end,
+                replacement,
+            },
+            next_i,
+        ));
+    }
+    let load_needle = "failed to load config file";
+    if let Some(start) = lower.find(load_needle)
+        && let Some(rel_colon) = lower[start + load_needle.len()..].find(": ")
+    {
+        let prefix_end = start + load_needle.len() + rel_colon + 2;
+        let (raw_end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        let end = trim_trailing_hint_and_wrapper(full_text, line_start + prefix_end, raw_end);
+        let raw_reason = &full_text[line_start + prefix_end..end];
+        if is_already_canonical(raw_reason, RCLONE_LOAD_CANONICAL) {
+            return None;
+        }
+        let reason = raw_reason.trim().to_ascii_lowercase();
+        if !is_safe_rclone_config_reason(&reason) {
+            let replacement = if reason.starts_with("could not parse line:") {
+                "could not parse line: <redacted>"
+            } else {
+                "invalid configuration (content redacted)"
+            };
+            return Some((
+                start,
+                RedactionSpan {
+                    start: line_start + prefix_end,
+                    end,
+                    replacement,
+                },
+                next_i,
+            ));
+        }
+    }
+    None
+}
+
+fn trim_trailing_hint_and_wrapper(full_text: &str, start: usize, mut end: usize) -> usize {
+    if let Some(slice) = full_text.get(start..end) {
+        if let Some(stripped) = slice.strip_suffix(VERBOSE_HINT_SUFFIX) {
+            end = start + stripped.len();
+        } else if let Some(inner) = slice.strip_suffix(')')
+            && (is_already_canonical(inner, RCLONE_FS_CANONICAL)
+                || is_already_canonical(inner, RCLONE_LOAD_CANONICAL))
+        {
+            end = start + inner.len();
+        }
+    }
+    end
+}
+
+fn is_already_canonical(detail: &str, allowed: &[&str]) -> bool {
+    let trimmed = detail.trim();
+    allowed.contains(&trimmed)
+}
+
+fn strip_quoted_for_classification(lower: &str) -> String {
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(lower.len());
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_quotes && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            i += 1;
+        } else {
+            let ch = lower[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn classify_rclone_fs_error(raw_detail: &str) -> &'static str {
+    const RULES: &[(&[&str], &str)] = &[
+        (
+            &["failed to get bearer token using"],
+            "failed to get bearer token using configured command (output redacted)",
+        ),
+        (
+            &["didn't find section in config file"],
+            "remote section not found in rclone.conf",
+        ),
+        (
+            &[
+                "couldn't parse config item",
+                "could not parse line:",
+                "failed to parse",
+                "unsupported protocol scheme",
+            ],
+            "invalid remote configuration (details redacted; run `rclone config` to check)",
+        ),
+        (&["connection refused"], "connection refused"),
+        (&["connection reset"], "connection reset by peer"),
+        (&["no such host"], "host lookup failed"),
+        (
+            &["i/o timeout", "deadline exceeded"],
+            "connection timed out",
+        ),
+        (
+            &[
+                "x509:",
+                "tls:",
+                "certificate signed by",
+                "certificate has expired",
+                "certificate is ",
+            ],
+            "TLS certificate or handshake error",
+        ),
+        (
+            &[
+                "401 unauthorized",
+                "status 401",
+                "403 forbidden",
+                "status 403",
+                "unauthorized",
+                "forbidden",
+                "access denied",
+                "invalidaccesskeyid",
+                "signaturedoesnotmatch",
+            ],
+            "authentication or permission denied",
+        ),
+    ];
+    let lower_raw = raw_detail.to_ascii_lowercase();
+    if lower_raw.contains("parse \"") || lower_raw.contains("parse \\\"") {
+        return "invalid remote configuration (details redacted; run `rclone config` to check)";
+    }
+    let stripped = strip_quoted_for_classification(&lower_raw);
+    for (needles, canonical) in RULES {
+        if needles.iter().any(|needle| stripped.contains(needle)) {
+            return canonical;
+        }
+    }
+    "remote initialization failed (details redacted; run `rclone lsd` to diagnose)"
+}
+
+fn rclone_continuation_end(
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+) -> (usize, usize) {
+    let rclone_prefixed = line.trim_start().starts_with("rclone:");
+    let mut end = line_starts[index] + line.len();
+    let mut next_i = index + 1;
+    while next_i < chunks.len() {
+        let next_line = chunks[next_i].strip_suffix('\n').unwrap_or(chunks[next_i]);
+        let trimmed = next_line.trim_start();
+        let is_continuation = if rclone_prefixed {
+            trimmed.starts_with("rclone:")
+        } else {
+            !trimmed.starts_with("Fatal:")
+                && !trimmed.starts_with("Warning:")
+                && !trimmed.starts_with('{')
+        };
+        if !is_continuation {
+            break;
+        }
+        end = line_starts[next_i] + next_line.len();
+        next_i += 1;
+    }
+    (end, next_i)
+}
+
+fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
+    collect_http_target_spans(text, spans);
+    if !text.contains("://") {
+        return;
+    }
+    let mut cursor = 0usize;
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let sep = cursor + rel_sep;
+        let after_scheme = sep + 3;
+        let scheme_start = find_scheme_start(text, cursor, sep);
+        let rest = &text[after_scheme..];
+        let body_len = find_url_body_len(text, scheme_start, rest);
+        push_url_body_spans(after_scheme, &rest[..body_len], spans);
+        // Advance past `://` (not `body_len`) so nested URLs inside a quoted
+        // string are also redacted.
+        cursor = after_scheme;
+    }
+}
+
+/// Redacts malformed or scheme-relative quoted HTTP request targets (such as
+/// `Propfind "https:/user:pass@host/tok"` or `Propfind "//host/tok"`) that lack
+/// `://` and therefore would not be visited by the scheme scanner.
+fn collect_http_target_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
+    const VERBS: &[&str] = &[
+        "get \"",
+        "put \"",
+        "post \"",
+        "head \"",
+        "delete \"",
+        "propfind \"",
+        "mkcol \"",
+        "options \"",
+        "patch \"",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for &verb in VERBS {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(verb) {
+            let start = offset + rel;
+            let at_boundary = start == 0
+                || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    && lower.as_bytes()[start - 1] != b'_';
+            let target_start = start + verb.len();
+            if at_boundary {
+                let target_len = find_double_quoted_end(&text.as_bytes()[target_start..]);
+                let target = &text[target_start..target_start + target_len];
+                if !target.contains("://") && !target.is_empty() {
+                    spans.push(RedactionSpan {
+                        start: target_start,
+                        end: target_start + target_len,
+                        replacement: "<url redacted>",
+                    });
+                }
+            }
+            offset = target_start;
+        }
+    }
+}
+
+fn push_url_body_spans(body_start: usize, body: &str, spans: &mut Vec<RedactionSpan>) {
+    let tail_pos = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let authority = &body[..tail_pos];
+    if let Some(at_pos) = authority.rfind('@')
+        && at_pos > 0
+    {
+        spans.push(RedactionSpan {
+            start: body_start,
+            end: body_start + at_pos,
+            replacement: "***",
+        });
+    }
+    if let Some(rest) = body.get(tail_pos..) {
+        let replacement = if rest.starts_with('/') {
+            "/<redacted>"
+        } else if rest.starts_with('?') {
+            "?<redacted>"
+        } else if rest.starts_with('#') {
+            "#<redacted>"
+        } else {
+            return;
+        };
+        spans.push(RedactionSpan {
+            start: body_start + tail_pos,
+            end: body_start + body.len(),
+            replacement,
+        });
+    }
+}
+
+fn apply_redaction_spans(text: &str, mut spans: Vec<RedactionSpan>) -> String {
+    spans.retain(|s| s.start < s.end);
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut merged: Vec<RedactionSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.start < last.end
+        {
+            let extends = span.end > last.end;
+            if extends {
+                last.end = span.end;
+            }
+            if extends || last.replacement == "********" || span.replacement == "********" {
+                last.replacement = "********";
+            }
+        } else {
+            merged.push(span);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for span in merged {
+        out.push_str(&text[cursor..span.start]);
+        out.push_str(span.replacement);
+        cursor = span.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn find_scheme_start(text: &str, min_start: usize, sep: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = sep;
+    while pos > min_start {
+        let b = bytes[pos - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            pos -= 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn find_url_body_len(text: &str, scheme_start: usize, rest: &str) -> usize {
+    let bytes = text.as_bytes();
+    let rest_bytes = rest.as_bytes();
+    if scheme_start >= 2 && &bytes[scheme_start - 2..scheme_start] == b"\\\"" {
+        return find_escaped_quoted_end(rest_bytes);
+    }
+    if scheme_start >= 1 && bytes[scheme_start - 1] == b'"' {
+        return find_double_quoted_end(rest_bytes);
+    }
+    if scheme_start >= 1 && bytes[scheme_start - 1] == b'\'' {
+        return rest_bytes
+            .iter()
+            .position(|&b| matches!(b, b'\'' | b'\n' | b'\r'))
+            .unwrap_or(rest_bytes.len());
+    }
+    rest_bytes
+        .iter()
+        .position(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'<' | b'>'))
+        .unwrap_or(rest_bytes.len())
+}
+
+fn find_escaped_quoted_end(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\n' | b'\r')
+            || (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"'))
+        {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_double_quoted_end(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\n' | b'\r') {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn is_safe_rclone_config_reason(lower_reason: &str) -> bool {
+    matches!(
+        lower_reason,
+        "empty section name not allowed"
+            | "config file is encrypted"
+            | "permission denied"
+            | "no such file or directory"
+            | "is a directory"
+    ) || lower_reason.ends_with(": permission denied")
+        || lower_reason.ends_with(": no such file or directory")
+        || lower_reason.ends_with(": is a directory")
+}
+
+/// Removes conflicting `RESTIC_*` variables and applies sanitized `rclone`
+/// environment defaults to `cmd`.
+pub(crate) fn isolate_env(cmd: &mut Command, cache_dir: &Path, drive_chunk_size: Option<&str>) {
+    for var in CONFLICTING_VARS {
+        cmd.env_remove(var);
+    }
+    rclone::apply_env(cmd, drive_chunk_size);
+    cmd.env("RESTIC_CACHE_DIR", cache_dir);
+    cmd.env("RESTIC_FEATURES", HARDLINK_FEATURE);
+}
+
+impl Restic {
+    /// Prepares a validated `restic` runner (binary, `>= 0.18.0`, password,
+    /// and cache directory). Does not require static linking unless helper
+    /// containers will be used (call [`Self::ensure_static`] before helper runs).
+    pub(crate) fn prepare(
+        config: &Config,
+        cache_dir: PathBuf,
+        drive_chunk_size: Option<&'static str>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Self> {
+        let bin = find_binary()?;
+        check_version(&bin, cancel)?;
+        let password = resolve_password(config)?;
+        Ok(Self {
+            bin,
+            password,
+            cache_dir,
+            drive_chunk_size,
+        })
+    }
+
+    pub(crate) fn bin(&self) -> &Path {
+        &self.bin
+    }
+
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub(crate) fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub(crate) fn drive_chunk_size(&self) -> Option<&'static str> {
+        self.drive_chunk_size
+    }
+
+    pub(crate) fn ensure_static(&self) -> Result<()> {
+        ensure_static_elf(&self.bin, "restic")
+    }
+
+    fn base_command(&self, repo: &str, pass_file: &Path) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["-r", repo, "--password-file"])
+            .arg(pass_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        isolate_env(&mut cmd, &self.cache_dir, self.drive_chunk_size);
+        cmd
+    }
+
+    fn run_captured(
+        cmd: &mut Command,
+        interrupt: Option<&Interrupt>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Output> {
+        if let Some(interrupt) = interrupt {
+            let (child, ticket) = interrupt.spawn_restic(cmd)?;
+            let output = collect_child(child, ticket)?;
+            interrupt.check()?;
+            return Ok(output);
+        }
+        if let Some(cancel) = cancel {
+            return cancel.output(cmd).context("run restic");
+        }
+        cmd.output().context("run restic")
+    }
+
+    fn run_captured_cleanup(cmd: &mut Command, interrupt: &Interrupt) -> Result<Output> {
+        let (child, ticket) = interrupt.spawn_restic_cleanup(cmd)?;
+        let output = collect_child(child, ticket)?;
+        interrupt.check_forced()?;
+        Ok(output)
+    }
+
+    fn check_status(&self, config: &Config, operation: &str, output: &Output) -> Result<()> {
+        self.check_status_with_stdout(config, operation, output, &output.stdout)
+    }
+
+    fn check_status_stderr_only(
+        &self,
+        config: &Config,
+        operation: &str,
+        output: &Output,
+    ) -> Result<()> {
+        self.check_status_with_stdout(config, operation, output, &[])
+    }
+
+    fn check_status_with_stdout(
+        &self,
+        config: &Config,
+        operation: &str,
+        output: &Output,
+        stdout: &[u8],
+    ) -> Result<()> {
+        if output.status.success() {
+            return Ok(());
+        }
+        let code = output.status.code();
+        let detail_text = primary_error(config, &self.password, &output.stderr, stdout);
+        match code {
+            Some(EXIT_WRONG_PASSWORD) => {
+                bail!("RESTIC_PASSWORD does not unlock the repository ({operation})")
+            }
+            Some(EXIT_LOCKED) => bail!(
+                "the repository is locked ({operation}); wait for another command to finish, \
+                 or retry after a stale lock expires (30 minutes): {detail_text}"
+            ),
+            _ => bail!(
+                "restic {operation} failed ({}): {detail_text}",
+                output.status
+            ),
+        }
+    }
+
+    /// Reads the repository format version (`1` or `2`) via
+    /// `restic --quiet cat config --no-lock`. Returns `Ok(None)` when the
+    /// repository does not exist yet (exit code `10`).
+    pub(crate) fn repo_version(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Option<u32>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["--quiet", "cat", "config", "--no-lock"]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        if output.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(None);
+        }
+        self.check_status(config, "cat config", &output)?;
+        let json_slice = output
+            .stdout
+            .iter()
+            .position(|&b| b == b'{')
+            .map_or(&output.stdout[..], |idx| &output.stdout[idx..]);
+        let parsed: RepoConfig =
+            serde_json::from_slice(json_slice).context("parse restic repository config JSON")?;
+        Ok(Some(parsed.version))
+    }
+
+    /// Initializes a Restic v2 repository, optionally copying chunker
+    /// parameters from `from_repo` using an independent `--from-password-file`.
+    pub(crate) fn init(
+        &self,
+        config: &Config,
+        repo: &str,
+        from_repo: Option<&str>,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("dst", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.arg("init");
+        if let Some(source) = from_repo {
+            let from_pass = pass_dir.write_file("src", &self.password)?;
+            cmd.args([
+                "--from-repo",
+                source,
+                "--copy-chunker-params",
+                "--from-password-file",
+            ])
+            .arg(&from_pass);
+        } else {
+            cmd.args(["--repository-version", "2"]);
+        }
+        debug!("run restic init for {repo}");
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "init", &output)
+    }
+
+    /// Lists all snapshots in `repo` with `--no-lock --json`. Returns
+    /// `Ok(None)` when the repository does not exist yet (exit code `10`).
+    pub(crate) fn snapshots(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<Vec<Snapshot>>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["snapshots", "--no-lock", "--json"]);
+        let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        self.parse_snapshots_output(config, &output)
+    }
+
+    /// Like [`Self::snapshots`], but permitted during post-signal cleanup
+    /// after a first caught signal (aborted on a second signal).
+    pub(crate) fn snapshots_cleanup(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: &Interrupt,
+    ) -> Result<Option<Vec<Snapshot>>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["snapshots", "--no-lock", "--json"]);
+        let output = Self::run_captured_cleanup(&mut cmd, interrupt)?;
+        self.parse_snapshots_output(config, &output)
+    }
+
+    fn parse_snapshots_output(
+        &self,
+        config: &Config,
+        output: &Output,
+    ) -> Result<Option<Vec<Snapshot>>> {
+        if output.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(None);
+        }
+        self.check_status(config, "snapshots", output)?;
+        let snaps: Option<Vec<Snapshot>> =
+            serde_json::from_slice(&output.stdout).context("parse restic snapshots JSON")?;
+        Ok(Some(snaps.unwrap_or_default()))
+    }
+
+    /// Reads the raw stored size of `repo` with `--no-lock --mode raw-data --json`.
+    pub(crate) fn raw_size(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<u64>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["stats", "--no-lock", "--mode", "raw-data", "--json"]);
+        let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        if output.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(None);
+        }
+        self.check_status(config, "stats", &output)?;
+        let stats: RawStats =
+            serde_json::from_slice(&output.stdout).context("parse restic stats JSON")?;
+        Ok(Some(stats.total_size))
+    }
+
+    /// Dumps a single file from a snapshot using `--no-lock`.
+    pub(crate) fn dump(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        file_path: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<u8>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["dump", "--no-lock", snap_id, file_path]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status_stderr_only(config, "dump", &output)?;
+        Ok(output.stdout)
+    }
+
+    /// Lists every node in a snapshot via `restic ls --no-lock --json`.
+    pub(crate) fn ls(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<LsNode>> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["ls", "--no-lock", "--json", snap_id]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status_stderr_only(config, "ls", &output)?;
+        parse_ls_json(&output.stdout)
+    }
+
+    /// Lists every node under `app_root` with exact lossless raw path bytes.
+    ///
+    /// Uses `restic ls --no-lock --json` directly when no path contains U+FFFD.
+    /// Whenever any node under `app_root` contains U+FFFD (which can represent
+    /// either a literal UTF-8 replacement character or a lossy invalid byte),
+    /// reads the lossless Go-quoted tree blobs via `restic cat tree` /
+    /// `restic cat blob` for the affected subtrees.
+    pub(crate) fn ls_exact_app_nodes(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        app_root: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<RawLsNode>> {
+        let nodes = self.ls(config, repo, snap_id, interrupt)?;
+        let root = app_root.trim_end_matches('/');
+        let prefix = format!("{root}/");
+        let root_is_dir = nodes
+            .iter()
+            .any(|node| node.path == root && node.kind == "dir");
+        let has_fffd = nodes
+            .iter()
+            .any(|node| node.path.starts_with(&prefix) && node.path.contains('\u{FFFD}'));
+        let mut out = if has_fffd {
+            self.ls_exact_app_nodes_via_cat(config, repo, snap_id, root, &nodes, interrupt)?
+        } else {
+            nodes
+                .into_iter()
+                .filter_map(|node| {
+                    let rel = node.path.strip_prefix(&prefix)?;
+                    (!rel.is_empty()).then(|| RawLsNode {
+                        raw_rel: rel.as_bytes().to_vec(),
+                        kind: node.kind,
+                    })
+                })
+                .collect()
+        };
+        if root_is_dir {
+            out.push(RawLsNode {
+                raw_rel: Vec::new(),
+                kind: "dir".to_owned(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn ls_exact_app_nodes_via_cat(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        root: &str,
+        lossy_nodes: &[LsNode],
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Vec<RawLsNode>> {
+        let prefix = format!("{root}/");
+        let fffd_dirs = collect_fffd_ancestor_dirs(root, &prefix, lossy_nodes);
+        let children_by_parent = index_lossy_children(&prefix, lossy_nodes);
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let root_blob = self.cat_json(
+            config,
+            repo,
+            &pass,
+            "tree",
+            &format!("{snap_id}:{root}"),
+            interrupt,
+        )?;
+        let mut out = Vec::new();
+        let mut ctx = CatTreeCtx {
+            restic: self,
+            config,
+            repo,
+            pass: &pass,
+            fffd_dirs: &fffd_dirs,
+            children_by_parent: &children_by_parent,
+            prefix: &prefix,
+            interrupt,
+        };
+        walk_raw_tree(&mut ctx, root_blob, &[], root, &mut out)?;
+        Ok(out)
+    }
+
+    fn cat_json(
+        &self,
+        config: &Config,
+        repo: &str,
+        pass: &Path,
+        kind: &str,
+        object: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<RawTreeBlob> {
+        let mut cmd = self.base_command(repo, pass);
+        cmd.args(["--quiet", "cat", kind, "--no-lock", object]);
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status_stderr_only(config, "cat tree", &output)?;
+        let json_slice = output
+            .stdout
+            .iter()
+            .position(|&b| b == b'{')
+            .map_or(&output.stdout[..], |idx| &output.stdout[idx..]);
+        serde_json::from_slice(json_slice).context("parse restic tree JSON")
+    }
+
+    /// Runs `restic backup .` from `staging_dir` for the `kind:config` snapshot.
+    pub(crate) fn backup_staging_dir(
+        &self,
+        config: &Config,
+        repo: &str,
+        staging_dir: &Path,
+        host: &str,
+        tags: &[String],
+        interrupt: &Interrupt,
+    ) -> Result<BackupResult> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.current_dir(staging_dir).args([
+            "backup",
+            ".",
+            "--host",
+            host,
+            "--with-atime",
+            "--compression",
+            COMPRESSION,
+            "--pack-size",
+            PACK_SIZE_MIB,
+            "--json",
+        ]);
+        for tag in tags {
+            cmd.args(["--tag", tag]);
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let code = output.status.code().unwrap_or(1);
+        if code != 0 && code != EXIT_INCOMPLETE_BACKUP {
+            self.check_status(config, "backup", &output)?;
+        }
+        let mut parsed = parse_backup_json(&output.stdout, &output.stderr);
+        parsed.exit_code = code;
+        Ok(parsed)
+    }
+
+    /// Atomically promotes a `state:pending` config snapshot via `restic tag`
+    /// and verifies `changed_snapshots == 1`.
+    pub(crate) fn promote_config_tag(
+        &self,
+        config: &Config,
+        repo: &str,
+        pending_id: &str,
+        final_state_tag: &str,
+        interrupt: &Interrupt,
+    ) -> Result<String> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args([
+            "tag",
+            pending_id,
+            "--remove",
+            "state:pending",
+            "--add",
+            final_state_tag,
+            "--retry-lock",
+            RETRY_LOCK,
+            "--json",
+        ]);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "tag", &output)?;
+        parse_tag_promotion(&output.stdout, pending_id)
+    }
+
+    /// Strips raced excluded entries from a mutable-source snapshot using
+    /// `restic rewrite --forget --exclude-file`.
+    pub(crate) fn rewrite_exclude(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        exclude_file: &Path,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["rewrite", "--forget", snap_id, "--exclude-file"])
+            .arg(exclude_file)
+            .args(["--retry-lock", RETRY_LOCK]);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        self.check_status(config, "rewrite", &output)
+    }
+
+    /// Copies explicit `snap_ids` from `src_repo` into `dst_repo` using
+    /// independent password files. Refuses an empty `snap_ids` slice.
+    pub(crate) fn copy(
+        &self,
+        config: &Config,
+        dst_repo: &str,
+        src_repo: &str,
+        snap_ids: &[String],
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        ensure!(
+            !snap_ids.is_empty(),
+            "refuse to run restic copy with no snapshot IDs"
+        );
+        let pass_dir = PasswordDir::create()?;
+        let dst_pass = pass_dir.write_file("dst", &self.password)?;
+        let src_pass = pass_dir.write_file("src", &self.password)?;
+        let mut cmd = self.base_command(dst_repo, &dst_pass);
+        cmd.args(["copy", "--from-repo", src_repo, "--from-password-file"])
+            .arg(&src_pass)
+            .args(["--compression", COMPRESSION, "--pack-size", PACK_SIZE_MIB])
+            .args(snap_ids);
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "copy", &output)
+    }
+
+    /// Forgets explicit `snap_ids`, optionally pruning in the same command.
+    pub(crate) fn forget(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_ids: &[String],
+        prune_max_unused: Option<&str>,
+        interrupt: &Interrupt,
+    ) -> Result<String> {
+        let (pass_dir, mut cmd) = self.build_forget_cmd(repo, snap_ids, prune_max_unused)?;
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        drop(pass_dir);
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "forget", &output)?;
+        Ok(sanitize(
+            config,
+            None,
+            &self.password,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
+    }
+
+    /// Like [`Self::forget`], but permitted during post-signal cleanup after
+    /// a first caught signal (aborted on a second signal). Never prunes.
+    pub(crate) fn forget_cleanup(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_ids: &[String],
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let (pass_dir, mut cmd) = self.build_forget_cmd(repo, snap_ids, None)?;
+        let output = Self::run_captured_cleanup(&mut cmd, interrupt)?;
+        drop(pass_dir);
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "forget", &output)
+    }
+
+    fn build_forget_cmd(
+        &self,
+        repo: &str,
+        snap_ids: &[String],
+        prune_max_unused: Option<&str>,
+    ) -> Result<(PasswordDir, Command)> {
+        ensure!(
+            !snap_ids.is_empty(),
+            "refuse to run restic forget with no snapshot IDs"
+        );
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["forget", "--retry-lock", RETRY_LOCK]);
+        if let Some(max_unused) = prune_max_unused {
+            cmd.args([
+                "--prune",
+                "--max-unused",
+                max_unused,
+                "--compression",
+                COMPRESSION,
+                "--pack-size",
+                PACK_SIZE_MIB,
+            ]);
+        }
+        cmd.args(snap_ids);
+        Ok((pass_dir, cmd))
+    }
+
+    /// Runs `restic prune` against `repo`.
+    pub(crate) fn prune(
+        &self,
+        config: &Config,
+        repo: &str,
+        max_unused: &str,
+        dry_run: bool,
+        interrupt: &Interrupt,
+    ) -> Result<String> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args([
+            "prune",
+            "--max-unused",
+            max_unused,
+            "--compression",
+            COMPRESSION,
+            "--pack-size",
+            PACK_SIZE_MIB,
+            "--retry-lock",
+            RETRY_LOCK,
+        ]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "prune", &output)?;
+        Ok(sanitize(
+            config,
+            None,
+            &self.password,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
+    }
+
+    /// Runs `restic check` against `repo`.
+    pub(crate) fn check(
+        &self,
+        config: &Config,
+        repo: &str,
+        read_data: bool,
+        read_data_subset: Option<&str>,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.arg("check");
+        if read_data {
+            cmd.arg("--read-data");
+        } else if let Some(subset) = read_data_subset {
+            cmd.args(["--read-data-subset", subset]);
+        }
+        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        log_verbose_lines(config, &self.password, &output.stdout);
+        self.check_status(config, "check", &output)
+    }
+
+    /// Removes stale locks (without `--remove-all`), then checks remaining
+    /// locks via `list locks --no-lock` so an active lock fails early before
+    /// stopping containers or writing snapshots.
+    pub(crate) fn preflight_locks(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: &Interrupt,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut unlock = self.base_command(repo, &pass);
+        unlock.arg("unlock");
+        let out = Self::run_captured(&mut unlock, Some(interrupt), None)?;
+        if out.status.code() == Some(EXIT_REPO_MISSING) {
+            return Ok(());
+        }
+        self.check_status(config, "unlock", &out)?;
+
+        let mut list = self.base_command(repo, &pass);
+        list.args(["list", "locks", "--no-lock"]);
+        let locks_out = Self::run_captured(&mut list, Some(interrupt), None)?;
+        self.check_status(config, "list locks", &locks_out)?;
+        let remaining: Vec<&str> = std::str::from_utf8(&locks_out.stdout)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        ensure!(
+            remaining.is_empty(),
+            "the repository still holds {} active lock(s); wait for the other operation to \
+             finish or retry after a stale container lock expires (30 minutes)",
+            remaining.len()
+        );
+        Ok(())
+    }
+
+    /// Restores a snapshot directly on the host (used for `kind:config`).
+    pub(crate) fn restore_host(
+        &self,
+        config: &Config,
+        repo: &str,
+        snap_id: &str,
+        target: &Path,
+        no_lock: bool,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<()> {
+        let pass_dir = PasswordDir::create()?;
+        let pass = pass_dir.write_file("pass", &self.password)?;
+        let mut cmd = self.base_command(repo, &pass);
+        cmd.args(["restore", snap_id, "--target"])
+            .arg(target)
+            .arg("--no-cache");
+        if no_lock {
+            cmd.arg("--no-lock");
+        }
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        self.check_status(config, "restore", &output)
+    }
+}
+
+/// Streams Restic `--json` stdout lines into `progress` while collecting the
+/// final backup summary and any error records.
+pub(crate) fn stream_backup_json(
+    reader: impl std::io::Read,
+    progress: Option<&Progress>,
+) -> BackupResult {
+    let mut state = BackupResult {
+        exit_code: 0,
+        snapshot_id: None,
+        summary: SnapshotSummary::default(),
+        errors: Vec::new(),
+    };
+    for line in BufReader::new(reader)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        consume_backup_line(&line, progress, &mut state);
+    }
+    state
+}
+
+/// Streams Restic `restore --json` stdout lines into `progress`.
+pub(crate) fn stream_restore_json(reader: impl std::io::Read, progress: Option<&Progress>) {
+    for line in BufReader::new(reader)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        consume_restore_line(&line, progress);
+    }
+}
+
+pub(crate) fn parse_backup_json(stdout: &[u8], stderr: &[u8]) -> BackupResult {
+    let mut state = stream_backup_json(stdout, None);
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if let Some(JsonStderrLine::Error(rec)) = parse_json_stderr_line(line) {
+            state.errors.push(rec);
+        }
+    }
+    state
+}
+
+/// Parses one JSON line from Restic's `--json` stderr (`error` or `exit_error`),
+/// returning `None` for plain text lines.
+pub(crate) fn parse_json_stderr_line(line: &str) -> Option<JsonStderrLine> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let kind = val["message_type"].as_str()?;
+    match kind {
+        "error" => Some(JsonStderrLine::Error(extract_error_record(&val))),
+        "exit_error" => Some(JsonStderrLine::ExitError {
+            message: val["message"].as_str().unwrap_or_default().to_owned(),
+        }),
+        _ => Some(JsonStderrLine::Other),
+    }
+}
+
+fn extract_error_record(val: &serde_json::Value) -> BackupErrorRecord {
+    let item = val["item"].as_str().unwrap_or_default().to_owned();
+    let message = val["error"]["message"]
+        .as_str()
+        .or_else(|| val["error"].as_str())
+        .unwrap_or("read error")
+        .to_owned();
+    BackupErrorRecord { item, message }
+}
+
+fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut BackupResult) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    match val["message_type"].as_str() {
+        Some("status") => {
+            if let Some(progress) = progress {
+                update_progress(&val, "bytes_done", "total_bytes", progress);
+            }
+        }
+        Some("error") => {
+            state.errors.push(extract_error_record(&val));
+        }
+        Some("summary") => {
+            state.snapshot_id = val["snapshot_id"].as_str().map(str::to_owned);
+            state.summary = SnapshotSummary {
+                data_added_packed: val["data_added_packed"].as_u64().unwrap_or(0),
+                total_files_processed: val["total_files_processed"].as_u64().unwrap_or(0),
+                total_bytes_processed: val["total_bytes_processed"].as_u64().unwrap_or(0),
+            };
+        }
+        _ => {}
+    }
+}
+
+fn consume_restore_line(line: &str, progress: Option<&Progress>) {
+    let Some(progress) = progress else { return };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    if val["message_type"].as_str() == Some("status") {
+        update_progress(&val, "bytes_restored", "total_bytes", progress);
+    }
+}
+
+fn update_progress(val: &serde_json::Value, done_key: &str, total_key: &str, progress: &Progress) {
+    let total = val[total_key]
+        .as_u64()
+        .filter(|&bytes| bytes > 0)
+        .map_or(Total::Unknown, Total::Exact);
+    progress.set_total(total);
+    if let Some(done) = val[done_key].as_u64() {
+        progress.set(done);
+    }
+}
+
+fn parse_ls_json(stdout: &[u8]) -> Result<Vec<LsNode>> {
+    let mut nodes = Vec::new();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.context("read restic ls JSON")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(&line).context("parse restic ls JSON")?;
+        if val["message_type"].as_str() == Some("node")
+            && let (Some(path), Some(kind)) = (val["path"].as_str(), val["type"].as_str())
+        {
+            nodes.push(LsNode {
+                path: path.to_owned(),
+                kind: kind.to_owned(),
+            });
+        }
+    }
+    Ok(nodes)
+}
+
+fn parse_tag_promotion(stdout: &[u8], pending_id: &str) -> Result<String> {
+    let mut new_id = None;
+    let mut changed = 0u64;
+    for line in BufReader::new(stdout)
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match val["message_type"].as_str() {
+            Some("changed") => {
+                if let Some(id) = val["new_snapshot_id"].as_str() {
+                    new_id = Some(id.to_owned());
+                }
+            }
+            Some("summary") => {
+                changed = val["changed_snapshots"].as_u64().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        changed == 1,
+        "restic tag did not promote pending snapshot {pending_id} (changed_snapshots = {changed})"
+    );
+    new_id.context("restic tag reported changed_snapshots = 1 without a new snapshot ID")
+}
+
+/// Checks whether a single exit-3 error record is a vanished file/dir strictly
+/// beneath `root`, matching the trailing OS error cause independently of the
+/// filename so a file literally named "no such file or directory" with EACCES
+/// never counts as vanished.
+pub(crate) fn is_vanished_below_root(rec: &BackupErrorRecord, root: &str) -> bool {
+    let norm_root = root.trim_matches('/');
+    let prefix = format!("{norm_root}/");
+    let norm_item = rec.item.trim_start_matches('/');
+    if !norm_item.starts_with(&prefix) {
+        return false;
+    }
+    let lower = rec.message.trim().to_ascii_lowercase();
+    lower
+        .rsplit_once(": ")
+        .map_or(lower.as_str(), |(_, cause)| cause)
+        == "no such file or directory"
+}
+
+/// Checks whether every error from exit code 3 is a vanished file/dir strictly
+/// beneath `root` (matching holo's live-read tolerance).
+pub(crate) fn only_vanished_below_root(errors: &[BackupErrorRecord], root: &str) -> bool {
+    !errors.is_empty() && errors.iter().all(|rec| is_vanished_below_root(rec, root))
+}
+
+fn collect_child(mut child: Child, ticket: Ticket<'_>) -> Result<Output> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(move || read_all_pipe(stdout_pipe));
+        let err_res = read_all_pipe(stderr_pipe);
+        let out_res = out_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("restic stdout reader failed"))?;
+        Ok::<_, anyhow::Error>((out_res?, err_res?))
+    })?;
+    let status: ExitStatus = ticket.wait(child)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_all_pipe(pipe: Option<impl std::io::Read>) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buf)?;
+    }
+    Ok(buf)
+}
+
+fn log_verbose_lines(config: &Config, password: &str, bytes: &[u8]) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let sanitized = sanitize(config, None, password, &String::from_utf8_lossy(bytes));
+    for line in sanitized.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        detail!("{line}");
+    }
+}
+
+fn primary_error(config: &Config, password: &str, stderr: &[u8], stdout: &[u8]) -> String {
+    format_primary_error(
+        config,
+        password,
+        stderr,
+        stdout,
+        tracing::enabled!(tracing::Level::DEBUG),
+    )
+}
+
+fn format_primary_error(
+    config: &Config,
+    password: &str,
+    stderr: &[u8],
+    stdout: &[u8],
+    verbose: bool,
+) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    let mut lines: Vec<String> = Vec::new();
+    let mut plain_block = String::new();
+    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        match parse_json_stderr_line(line) {
+            Some(JsonStderrLine::ExitError { message }) => {
+                flush_plain_block(config, password, &mut plain_block, &mut lines);
+                let scrubbed = sanitize(config, None, password, &message);
+                for part in scrubbed.lines().map(str::trim).filter(|p| !p.is_empty()) {
+                    lines.push(part.to_owned());
+                }
+            }
+            Some(JsonStderrLine::Error(rec)) => {
+                flush_plain_block(config, password, &mut plain_block, &mut lines);
+                lines.push(sanitize(config, None, password, &rec.message));
+            }
+            Some(JsonStderrLine::Other) => {
+                flush_plain_block(config, password, &mut plain_block, &mut lines);
+            }
+            None => {
+                if !plain_block.is_empty() {
+                    plain_block.push('\n');
+                }
+                plain_block.push_str(line);
+            }
+        }
+    }
+    flush_plain_block(config, password, &mut plain_block, &mut lines);
+    if !lines.is_empty() {
+        if lines.len() > 1 {
+            if verbose {
+                return lines.join("\n");
+            }
+            let primary = select_primary_line(&lines);
+            return format!("{primary}{VERBOSE_HINT_SUFFIX}");
+        }
+        return lines.swap_remove(0);
+    }
+    let out = String::from_utf8_lossy(stdout);
+    out.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map_or_else(
+            || "no diagnostic output".to_owned(),
+            |line| sanitize(config, None, password, line),
+        )
+}
+
+fn flush_plain_block(
+    config: &Config,
+    password: &str,
+    plain_block: &mut String,
+    lines: &mut Vec<String>,
+) {
+    if plain_block.is_empty() {
+        return;
+    }
+    let scrubbed = sanitize(config, None, password, plain_block);
+    plain_block.clear();
+    for line in scrubbed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        lines.push(line.to_owned());
+    }
+}
+
+fn select_primary_line(lines: &[String]) -> &str {
+    let is_error = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error")
+            || lower.contains("critical")
+            || lower.contains("failed")
+            || lower.contains("fatal")
+    };
+    let is_benign = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains(" notice:")
+            || lower.contains(" notice ")
+            || lower.contains(" info:")
+            || lower.contains(" info ")
+            || lower.contains(" debug:")
+            || lower.contains(" debug ")
+    };
+    lines
+        .iter()
+        .find(|line| !is_benign(line) && is_error(line))
+        .or_else(|| lines.iter().find(|line| !is_benign(line)))
+        .map_or(lines[0].as_str(), String::as_str)
+}
+
+/// Ensures `dir` exists as a user-owned real directory with mode `0700`
+/// (creating parent directories if needed and tightening loose permissions on
+/// existing user-owned directories).
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create parent of {}", dir.display()))?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta =
+                fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+            ensure!(
+                meta.file_type().is_dir(),
+                "{} must be a real directory",
+                dir.display()
+            );
+            let euid = rustix::process::geteuid().as_raw();
+            ensure!(
+                meta.uid() == euid,
+                "{} is owned by UID {}, expected current user UID {euid}",
+                dir.display(),
+                meta.uid()
+            );
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("set mode 0700 on {}", dir.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("create {}", dir.display())),
+    }
+}
+
+struct CatTreeCtx<'a> {
+    restic: &'a Restic,
+    config: &'a Config,
+    repo: &'a str,
+    pass: &'a Path,
+    fffd_dirs: &'a std::collections::BTreeSet<String>,
+    children_by_parent: &'a std::collections::BTreeMap<&'a str, Vec<&'a LsNode>>,
+    prefix: &'a str,
+    interrupt: Option<&'a Interrupt>,
+}
+
+fn index_lossy_children<'a>(
+    prefix: &str,
+    nodes: &'a [LsNode],
+) -> std::collections::BTreeMap<&'a str, Vec<&'a LsNode>> {
+    let mut map: std::collections::BTreeMap<&'a str, Vec<&'a LsNode>> =
+        std::collections::BTreeMap::new();
+    for node in nodes {
+        if !node.path.starts_with(prefix) {
+            continue;
+        }
+        if let Some((parent, _)) = node.path.rsplit_once('/') {
+            map.entry(parent).or_default().push(node);
+        }
+    }
+    map
+}
+
+fn append_clean_subtree(ctx: &CatTreeCtx<'_>, dir_lossy: &str, out: &mut Vec<RawLsNode>) {
+    let mut stack = vec![dir_lossy];
+    while let Some(dir) = stack.pop() {
+        let Some(children) = ctx.children_by_parent.get(dir) else {
+            continue;
+        };
+        for node in children {
+            if let Some(rel) = node.path.strip_prefix(ctx.prefix) {
+                out.push(RawLsNode {
+                    raw_rel: rel.as_bytes().to_vec(),
+                    kind: node.kind.clone(),
+                });
+                if node.kind == "dir" {
+                    stack.push(&node.path);
+                }
+            }
+        }
+    }
+}
+
+fn collect_fffd_ancestor_dirs(
+    root: &str,
+    prefix: &str,
+    nodes: &[LsNode],
+) -> std::collections::BTreeSet<String> {
+    let mut dirs = std::collections::BTreeSet::new();
+    dirs.insert(root.to_owned());
+    for node in nodes {
+        if !node.path.starts_with(prefix) || !node.path.contains('\u{FFFD}') {
+            continue;
+        }
+        if node.kind == "dir" {
+            dirs.insert(node.path.clone());
+        }
+        let mut cur = node.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.len() < root.len() {
+                break;
+            }
+            dirs.insert(parent.to_owned());
+            if parent == root {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    dirs
+}
+
+fn walk_raw_tree(
+    ctx: &mut CatTreeCtx<'_>,
+    tree: RawTreeBlob,
+    parent_raw: &[u8],
+    parent_lossy: &str,
+    out: &mut Vec<RawLsNode>,
+) -> Result<()> {
+    for entry in tree.nodes.unwrap_or_default() {
+        let raw_name = unquote_restic_name(&entry.name)?;
+        let raw_rel = if parent_raw.is_empty() {
+            raw_name.clone()
+        } else {
+            let mut joined = Vec::with_capacity(parent_raw.len() + 1 + raw_name.len());
+            joined.extend_from_slice(parent_raw);
+            joined.push(b'/');
+            joined.extend_from_slice(&raw_name);
+            joined
+        };
+        out.push(RawLsNode {
+            raw_rel: raw_rel.clone(),
+            kind: entry.kind.clone(),
+        });
+        if entry.kind != "dir" {
+            continue;
+        }
+        let child_lossy = format!(
+            "{parent_lossy}/{}",
+            crate::exclude_walk::go_runes_string(&raw_name)
+        );
+        if ctx.fffd_dirs.contains(&child_lossy) {
+            let subtree = entry
+                .subtree
+                .as_deref()
+                .context("restic tree directory is missing a subtree ID")?;
+            let child_blob = ctx.restic.cat_json(
+                ctx.config,
+                ctx.repo,
+                ctx.pass,
+                "blob",
+                subtree,
+                ctx.interrupt,
+            )?;
+            walk_raw_tree(ctx, child_blob, &raw_rel, &child_lossy, out)?;
+        } else {
+            // Subtree has zero U+FFFD anywhere underneath, so `restic ls --json`
+            // already holds exact lossless UTF-8 paths for all descendants.
+            append_clean_subtree(ctx, &child_lossy, out);
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a Restic tree node name encoded with Go's `strconv.Quote` (without
+/// outer quotes) back into exact raw OS filename bytes.
+pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
+    let bytes = quoted.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        ensure!(i < bytes.len(), "truncated escape in restic tree node name");
+        let esc = bytes[i];
+        i += 1;
+        match esc {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(0x0B),
+            b'\\' => out.push(b'\\'),
+            b'"' => out.push(b'"'),
+            b'\'' => out.push(b'\''),
+            b'x' => {
+                let hex = take_hex(quoted, &mut i, 2)?;
+                out.push(u8::from_str_radix(hex, 16)?);
+            }
+            b'u' => push_unicode_escape(quoted, &mut i, 4, &mut out)?,
+            b'U' => push_unicode_escape(quoted, &mut i, 8, &mut out)?,
+            other => bail!(
+                "unsupported escape `\\{}` in restic tree node name",
+                char::from(other)
+            ),
+        }
+    }
+    Ok(out)
+}
+
+fn take_hex<'a>(quoted: &'a str, idx: &mut usize, len: usize) -> Result<&'a str> {
+    let end = idx
+        .checked_add(len)
+        .filter(|&end| end <= quoted.len())
+        .context("truncated hex escape in restic tree node name")?;
+    let slice = quoted
+        .get(*idx..end)
+        .context("invalid UTF-8 boundary in restic hex escape")?;
+    *idx = end;
+    Ok(slice)
+}
+
+fn push_unicode_escape(
+    quoted: &str,
+    idx: &mut usize,
+    digits: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let hex = take_hex(quoted, idx, digits)?;
+    let code = u32::from_str_radix(hex, 16)?;
+    let ch = char::from_u32(code).context("invalid Unicode scalar in restic tree node name")?;
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_restic_version_strings() {
+        assert_eq!(
+            parse_version("restic 0.18.0 compiled with go1.24.0 on linux/amd64"),
+            Some((0, 18, 0))
+        );
+        assert_eq!(
+            parse_version("restic 0.20.0-dev compiled with go1.25"),
+            Some((0, 20, 0))
+        );
+        assert_eq!(parse_version("not-restic"), None);
+    }
+
+    #[test]
+    fn elf_checker_rejects_dynamic_elf_and_accepts_static_elf() {
+        let dir = tempfile::tempdir().unwrap();
+        // Minimal 64-bit little-endian ELF with one PT_LOAD (static) vs PT_INTERP (dynamic).
+        let make_elf = |p_type: u32| {
+            let mut buf = vec![0u8; 64 + 56];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELF64
+            buf[5] = 1; // little-endian
+            buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            buf[64..68].copy_from_slice(&p_type.to_le_bytes());
+            buf
+        };
+        let static_path = dir.path().join("static-bin");
+        fs::write(&static_path, make_elf(1)).unwrap();
+        assert!(ensure_static_elf(&static_path, "restic").is_ok());
+
+        let dynamic_path = dir.path().join("dynamic-bin");
+        fs::write(&dynamic_path, make_elf(3)).unwrap();
+        let err = ensure_static_elf(&dynamic_path, "restic")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("dynamically linked"), "{err}");
+    }
+
+    #[test]
+    fn unquote_restic_name_recovers_exact_bytes_and_distinguishes_fffd_from_invalid_utf8() {
+        assert_eq!(unquote_restic_name("plain.txt").unwrap(), b"plain.txt");
+        assert_eq!(
+            unquote_restic_name("omit\u{FFFD}.tmp").unwrap(),
+            b"omit\xef\xbf\xbd.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name(r"omit\xff.tmp").unwrap(),
+            b"omit\xff.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name("omit\u{FFFD}\\xff.tmp").unwrap(),
+            b"omit\xef\xbf\xbd\xff.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name(r"lit\\xff.tmp").unwrap(),
+            b"lit\\xff.tmp"
+        );
+        assert_eq!(
+            unquote_restic_name(r#"a\\b\"c\nd\te\rf\a\b\v\f\u0080\U0001f680"#).unwrap(),
+            b"a\\b\"c\nd\te\rf\x07\x08\x0b\x0c\xc2\x80\xf0\x9f\x9a\x80"
+        );
+        assert!(unquote_restic_name(r"bad\q").is_err());
+        assert!(unquote_restic_name(r"bad\x1").is_err());
+    }
+
+    #[test]
+    fn isolates_conflicting_restic_and_rclone_vars_while_setting_cache() {
+        let mut cmd = Command::new("restic");
+        isolate_env(&mut cmd, Path::new("/cache/holo/restic"), Some("128M"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for forbidden in [
+            "RESTIC_PASSWORD_COMMAND",
+            "RESTIC_REPOSITORY_FILE",
+            "RCLONE_MAX_SIZE",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new(forbidden) && v.is_none()),
+                "missing removal of {forbidden}"
+            );
+        }
+        assert!(envs.iter().any(|(k, v)| {
+            *k == OsStr::new("RESTIC_CACHE_DIR") && *v == Some(OsStr::new("/cache/holo/restic"))
+        }));
+        assert!(envs.iter().any(|(k, v)| {
+            *k == OsStr::new("RESTIC_FEATURES") && *v == Some(OsStr::new(HARDLINK_FEATURE))
+        }));
+    }
+
+    #[test]
+    fn exit_3_classifier_accepts_only_vanished_entries_strictly_below_root() {
+        let ok = vec![BackupErrorRecord {
+            item: "/apps/plex/tmp/a.tmp".to_owned(),
+            message: "lstat /apps/plex/tmp/a.tmp: no such file or directory".to_owned(),
+        }];
+        assert!(only_vanished_below_root(&ok, "/apps/plex"));
+
+        let rel_ok = vec![BackupErrorRecord {
+            item: "apps/plex/tmp/a.tmp".to_owned(),
+            message: "lstat apps/plex/tmp/a.tmp: no such file or directory".to_owned(),
+        }];
+        assert!(only_vanished_below_root(&rel_ok, "/apps/plex"));
+
+        let root_missing = vec![BackupErrorRecord {
+            item: "/apps/plex".to_owned(),
+            message: "lstat /apps/plex: no such file or directory".to_owned(),
+        }];
+        assert!(!only_vanished_below_root(&root_missing, "/apps/plex"));
+
+        let io_err = vec![BackupErrorRecord {
+            item: "/apps/plex/db.sqlite".to_owned(),
+            message: "read /apps/plex/db.sqlite: input/output error".to_owned(),
+        }];
+        assert!(!only_vanished_below_root(&io_err, "/apps/plex"));
+        // A file whose name contains "no such file or directory" with EACCES
+        // must NOT match as vanished.
+        let spoofed_name = vec![BackupErrorRecord {
+            item: "/apps/plex/no such file or directory".to_owned(),
+            message: "open /apps/plex/no such file or directory: permission denied".to_owned(),
+        }];
+        assert!(!only_vanished_below_root(&spoofed_name, "/apps/plex"));
+        assert!(!only_vanished_below_root(&[], "/apps/plex"));
+    }
+
+    #[test]
+    fn parses_json_error_records_from_stderr_and_verbose_primary_errors() {
+        let stdout = br#"{"message_type":"summary","snapshot_id":"abc123","data_added_packed":10,"total_files_processed":1,"total_bytes_processed":5}
+"#;
+        let stderr = br#"{"message_type":"error","error":{"message":"open /apps/plex/gone: no such file or directory"},"during":"archival","item":"/apps/plex/gone"}
+{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}
+"#;
+        let parsed = parse_backup_json(stdout, stderr);
+        assert_eq!(parsed.snapshot_id.as_deref(), Some("abc123"));
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].item, "/apps/plex/gone");
+        assert!(only_vanished_below_root(&parsed.errors, "/apps/plex"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let two_line = b"first line secretpw\nsecond line detail\n";
+        let quiet = format_primary_error(&config, "secretpw", two_line, b"", false);
+        assert!(quiet.contains("first line ********"), "{quiet}");
+        assert!(quiet.contains("run with -v"), "{quiet}");
+        assert!(!quiet.contains("second line detail"), "{quiet}");
+
+        let verbose = format_primary_error(&config, "secretpw", two_line, b"", true);
+        assert_eq!(verbose, "first line ********\nsecond line detail");
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_loose_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&repo).unwrap();
+        assert_eq!(
+            fs::metadata(&repo).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let link = dir.path().join("repo-link");
+        symlink(&repo, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+    }
+
+    #[test]
+    fn tag_promotion_requires_changed_snapshots_equal_to_one() {
+        let ok = br#"{"message_type":"changed","old_snapshot_id":"aaa","new_snapshot_id":"bbb"}
+{"message_type":"summary","changed_snapshots":1}
+"#;
+        assert_eq!(parse_tag_promotion(ok, "aaa").unwrap(), "bbb");
+
+        let zero = br#"{"message_type":"summary","changed_snapshots":0}"#;
+        let err = parse_tag_promotion(zero, "aaa").unwrap_err().to_string();
+        assert!(err.contains("changed_snapshots = 0"), "{err}");
+    }
+
+    #[test]
+    fn password_dir_creates_private_files_and_cleans_up_on_drop() {
+        let dir_path;
+        {
+            let pass_dir = PasswordDir::create().unwrap();
+            let p1 = pass_dir.write_file("dst", "secret-pass").unwrap();
+            let p2 = pass_dir.write_file("src", "secret-pass").unwrap();
+            assert_ne!(p1, p2);
+            assert_eq!(
+                fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read_to_string(&p1).unwrap(), "secret-pass\n");
+            dir_path = pass_dir.dir.path().to_path_buf();
+            assert_eq!(
+                fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn sanitize_redacts_rclone_config_parse_lines_and_keeps_safe_os_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let bad_line = "rclone: 2026/12/24 05:45:11 CRITICAL: Failed to load config file \"/tmp/rclone.conf\": could not parse line: raw-rclone-cred-999";
+        let scrubbed = sanitize(&config, None, "", bad_line);
+        assert!(!scrubbed.contains("raw-rclone-cred-999"), "{scrubbed}");
+        assert!(
+            scrubbed.ends_with("could not parse line: <redacted>"),
+            "{scrubbed}"
+        );
+
+        let unknown_parse = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": unexpected token raw-rclone-cred-888";
+        let scrubbed_unknown = sanitize(&config, None, "", unknown_parse);
+        assert!(
+            !scrubbed_unknown.contains("raw-rclone-cred-888"),
+            "{scrubbed_unknown}"
+        );
+        assert!(
+            scrubbed_unknown.contains("invalid configuration (content redacted)"),
+            "{scrubbed_unknown}"
+        );
+
+        let safe_os = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": open /tmp/rclone.conf: permission denied";
+        assert_eq!(sanitize(&config, None, "", safe_os), safe_os);
+
+        // Payload commands passing empty stdout must never echo stdout secrets.
+        let empty_err = format_primary_error(&config, "", b"", b"", false);
+        assert_eq!(empty_err, "no diagnostic output");
+    }
+
+    #[test]
+    fn sanitize_redacts_sas_and_credential_bearing_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let sas_err = "CRITICAL: Failed to create file system for \"copy:foo\": failed to parse SAS URL: parse \"\\\"https://acct.blob.core.windows.net/c?sv=2022&sig=MYSECRET_SAS\\\"\": bad";
+        let scrubbed_sas = sanitize(&config, None, "", sas_err);
+        assert!(!scrubbed_sas.contains("MYSECRET_SAS"), "{scrubbed_sas}");
+        assert!(
+            scrubbed_sas.contains("invalid remote configuration"),
+            "{scrubbed_sas}"
+        );
+
+        let webdav_err = "Propfind \"https://user:p@ss@127.0.0.1:1/dav?token=MYSECRET_Q/foo\": dial tcp 127.0.0.1:1: connect: connection refused";
+        let scrubbed_wd = sanitize(&config, None, "", webdav_err);
+        assert_eq!(
+            scrubbed_wd,
+            "Propfind \"https://***@127.0.0.1:1/<redacted>\": dial tcp 127.0.0.1:1: connect: connection refused"
+        );
+
+        let ipv6_and_delims =
+            "Propfind \"https://[::1]:1/dav?foo[]=1&token=SECa)SECb'c\": dial tcp [::1]:1";
+        assert_eq!(
+            sanitize(&config, None, "", ipv6_and_delims),
+            "Propfind \"https://[::1]:1/<redacted>\": dial tcp [::1]:1"
+        );
+    }
+
+    #[test]
+    fn sanitize_redacts_malformed_http_targets_and_rclone_fs_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let malformed_propfind = "Propfind \"https:/user:FAKEPASS@127.0.0.1:1/dav/TOKEN123\": unsupported protocol scheme";
+        assert_eq!(
+            sanitize(&config, None, "", malformed_propfind),
+            "Propfind \"<url redacted>\": unsupported protocol scheme"
+        );
+
+        let scheme_rel = "Propfind \"//127.0.0.1:1/dav/SCHEMEREL456\": dial tcp";
+        assert_eq!(
+            sanitize(&config, None, "", scheme_rel),
+            "Propfind \"<url redacted>\": dial tcp"
+        );
+
+        let parse_err = "Failed to create file system: parse \"https://user:SECa/SECb@127.0.0.1:1/dav/\": invalid port \":SECa\"";
+        assert_eq!(
+            sanitize(&config, None, "", parse_err),
+            "Failed to create file system: invalid remote configuration (details redacted; run `rclone config` to check)"
+        );
+
+        let config_item_err = "CRITICAL: Failed to create file system for \"copy:foo\": couldn't parse config item \"headers\" = \"Authorization: Bearer HDRSECRET\"";
+        let scrubbed_ci = sanitize(&config, None, "", config_item_err);
+        assert!(!scrubbed_ci.contains("HDRSECRET"), "{scrubbed_ci}");
+        assert!(
+            scrubbed_ci.contains("invalid remote configuration"),
+            "{scrubbed_ci}"
+        );
+    }
+
+    #[test]
+    fn sanitize_masks_stored_url_secrets_before_url_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let webhook = "https://discord.example.com:bad/api/webhooks/42/PATHTOKEN?wait=true";
+        let base_url = "https://127.0.0.1:1";
+        let userinfo_url = "https://user:pass@127.0.0.1:1/dav/PATHTOKEN987?wait=true";
+        fs::write(
+            dir.path().join("env.toml"),
+            format!(
+                "BASE_URL = \"{base_url}\"\n\
+                 USERINFO_URL = \"{userinfo_url}\"\n\
+                 WEBHOOK = \"{webhook}\"\n"
+            ),
+        )
+        .unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let line = format!("Propfind \"{webhook}\": dial tcp");
+        assert_eq!(
+            sanitize(&config, None, "", &line),
+            "Propfind \"********\": dial tcp"
+        );
+
+        // Stored base URL prefix must NOT disable path/query redaction on a longer URL.
+        let with_query = "Propfind \"https://127.0.0.1:1/dav?token=FAKEQUERY-1234/servers\": dial";
+        let scrubbed_q = sanitize(&config, None, "", with_query);
+        assert!(!scrubbed_q.contains("FAKEQUERY-1234"), "{scrubbed_q}");
+        assert_eq!(scrubbed_q, "Propfind \"********/<redacted>\": dial");
+
+        // Normalized path/encoding/username must never expose path tokens.
+        let transformed = "Propfind \"https://me@x.example:***@127.0.0.1:1/My%20Folder/PATHTOKEN987?wait=true\": dial";
+        let scrubbed_t = sanitize(&config, None, "", transformed);
+        assert!(!scrubbed_t.contains("PATHTOKEN987"), "{scrubbed_t}");
+        assert!(!scrubbed_t.contains("me@x.example"), "{scrubbed_t}");
+
+        // Embedded `authorization:` inside a Go `parse "..."` URL must pick the earlier boundary.
+        let embedded =
+            "Failed: parse \"https://user:FAKE-Aauthorization:FAKE-B@127.0.0.1:bad/dav\": invalid";
+        let scrubbed_e = sanitize(&config, None, "", embedded);
+        assert!(
+            !scrubbed_e.contains("FAKE-A") && !scrubbed_e.contains("FAKE-B"),
+            "{scrubbed_e}"
+        );
+        assert_eq!(scrubbed_e, "Failed: parse <url redacted>");
+
+        // Short stored secret (`a`) overlapping diagnostic phrases must not disable config redaction.
+        let short_dir = tempfile::tempdir().unwrap();
+        fs::write(short_dir.path().join("env.toml"), "SHORT = \"a\"\n").unwrap();
+        let short_cfg = Config::load_from(short_dir.path().join("config.toml"), |_| None).unwrap();
+        let cfg_err = "CRITICAL: Failed to load config file \"/tmp/rclone.conf\": could not parse line: RAWCRED99";
+        let scrubbed_short = sanitize(&short_cfg, None, "", cfg_err);
+        assert!(!scrubbed_short.contains("RAWCRED99"), "{scrubbed_short}");
+    }
+
+    #[test]
+    fn sanitize_includes_registered_secret_scopes_and_multiline_bearer_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("env.toml"), "TOKEN = \"rotated\"\n").unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let _archived = holo_log::mask_secrets([
+            "rotated-private-777".to_owned(),
+            "https://hook.example.com/x/ARCHTOK?wait=true".to_owned(),
+        ]);
+        let helper_err = "restore file /apps/svc-rotated-private-777: permission denied";
+        assert_eq!(
+            sanitize(&config, None, "", helper_err),
+            "restore file /apps/svc-********: permission denied"
+        );
+        let archived_url = "Propfind \"https://hook.example.com/x/ARCHTOK?wait=true\": dial";
+        assert_eq!(
+            sanitize(&config, None, "", archived_url),
+            "Propfind \"********\": dial"
+        );
+
+        let multiline_bearer = b"rclone: 2026/12/24 CRITICAL: Failed to create file system for \"copy:foo\": failed to get bearer token using \"/tmp/tok.sh\": LINE1-TOK\nrclone: LINE2-TOK: exit status 1\nFatal: unable to open repository\n";
+        let bearer_verbose = format_primary_error(&config, "", multiline_bearer, b"", true);
+        assert!(
+            !bearer_verbose.contains("LINE1-TOK")
+                && !bearer_verbose.contains("LINE2-TOK")
+                && !bearer_verbose.contains("/tmp/tok.sh"),
+            "{bearer_verbose}"
+        );
+        assert!(
+            bearer_verbose
+                .contains("failed to get bearer token using configured command (output redacted)"),
+            "{bearer_verbose}"
+        );
+        assert!(
+            bearer_verbose.contains("Fatal: unable to open repository"),
+            "{bearer_verbose}"
+        );
+    }
+
+    #[test]
+    fn sanitize_is_idempotent_across_canonical_rclone_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        for canonical in RCLONE_FS_CANONICAL {
+            let line =
+                format!("CRITICAL: Failed to create file system for \"copy:foo\": {canonical}");
+            let with_hint = format!("{line}{VERBOSE_HINT_SUFFIX}");
+            let wrapped = format!("err (rclone: {line})");
+            assert_eq!(sanitize(&config, None, "", &line), line);
+            assert_eq!(sanitize(&config, None, "", &with_hint), with_hint);
+            assert_eq!(sanitize(&config, None, "", &wrapped), wrapped);
+        }
+        for canonical in RCLONE_LOAD_CANONICAL {
+            let line =
+                format!("CRITICAL: Failed to load config file \"/tmp/rclone.conf\": {canonical}");
+            assert_eq!(sanitize(&config, None, "", &line), line);
+        }
+    }
+
+    #[test]
+    fn sanitize_ignores_url_ports_and_skips_leading_rclone_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let scheme_4010 = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"//127.0.0.1:4010/dav\": unsupported protocol scheme \"\"";
+        assert!(
+            sanitize(&config, None, "", scheme_4010).contains("invalid remote configuration"),
+            "{}",
+            sanitize(&config, None, "", scheme_4010)
+        );
+        let reset_403 = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"http://127.0.0.1:18403/dav/x\": read tcp 127.0.0.1:54012->127.0.0.1:18403: read: connection reset by peer";
+        assert!(
+            sanitize(&config, None, "", reset_403).ends_with("connection reset by peer"),
+            "{}",
+            sanitize(&config, None, "", reset_403)
+        );
+        let reset_cert = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"http://127.0.0.1:18500/certificates/x\": read tcp 127.0.0.1:50000->127.0.0.1:18500: read: connection reset by peer";
+        assert!(
+            sanitize(&config, None, "", reset_cert).ends_with("connection reset by peer"),
+            "{}",
+            sanitize(&config, None, "", reset_cert)
+        );
+
+        let with_notice = b"rclone: 2026/12/24 NOTICE: copy: This remote uses shared client_id\nrclone: 2026/12/24 CRITICAL: Failed to create file system for \"copy:foo\": denied: 403 Forbidden\nFatal: unable to open repository\n";
+        let primary = format_primary_error(&config, "", with_notice, b"", false);
+        assert!(
+            primary.contains("authentication or permission denied"),
+            "{primary}"
+        );
+        assert!(primary.ends_with(VERBOSE_HINT_SUFFIX), "{primary}");
+        assert!(!primary.contains("NOTICE:"), "{primary}");
+        assert_eq!(sanitize(&config, None, "", &primary), primary);
+    }
+}
