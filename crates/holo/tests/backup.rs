@@ -6426,14 +6426,19 @@ fn restore_dry_run_prints_plan_with_sizes_before_space_error_and_real_restore_wr
     assert!(
         big_err.contains("big (12.0 KiB) exceeds free space")
             && big_err.contains("restore other apps separately")
-            && big_err.contains("move or remove the live folder first"),
+            && big_err.contains("move the live folder to another filesystem"),
         "{big_err}"
     );
 
-    // Real restore fails before applying config changes when space is short.
+    // Real restore fails before writing config, stacks, or live app data.
     let cfg = fs::read_to_string(fx.path("config/config.toml")).unwrap();
     let modified_cfg = format!("backup_keep_local = 5\n{cfg}");
     fx.write("config/config.toml", &modified_cfg);
+    fx.write(
+        "stack/alpha/compose.yml",
+        "# live stack sentinel\nservices: {}\n",
+    );
+    fx.write("apps/alpha/data.txt", "live app sentinel\n");
     let real_err = run_failing_restore(&fx, "10", &["restore", "latest", "--overwrite-config"]);
     assert!(
         real_err.contains("not enough free space in data_dir"),
@@ -6444,6 +6449,16 @@ fn restore_dry_run_prints_plan_with_sizes_before_space_error_and_real_restore_wr
         modified_cfg,
         "real restore must fail on free space before writing config.toml"
     );
+    assert_eq!(
+        fs::read_to_string(fx.path("stack/alpha/compose.yml")).unwrap(),
+        "# live stack sentinel\nservices: {}\n",
+        "real restore must not touch stack files when space check fails"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("apps/alpha/data.txt")).unwrap(),
+        "live app sentinel\n",
+        "real restore must not touch live app data when space check fails"
+    );
     let has_replaced = fs::read_dir(fx.path("config"))
         .unwrap()
         .filter_map(Result::ok)
@@ -6451,6 +6466,36 @@ fn restore_dry_run_prints_plan_with_sizes_before_space_error_and_real_restore_wr
     assert!(
         !has_replaced,
         "real restore must not create config.toml.replaced-* when space check fails"
+    );
+
+    // Without live folders, hints omit `--discard-old` and live-folder advice.
+    assert_absent_live_space_hints(&fx);
+}
+
+fn assert_absent_live_space_hints(fx: &Fixture) {
+    for app in ["alpha", "beta", "big"] {
+        fs::remove_dir_all(fx.path(&format!("apps/{app}"))).unwrap();
+    }
+    let no_live_combined = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "alpha", "beta", "--apps", "--dry-run"],
+    );
+    assert!(
+        no_live_combined.contains("free space in data_dir first")
+            && !no_live_combined.contains("--discard-old"),
+        "{no_live_combined}"
+    );
+    let no_live_big = run_failing_restore(
+        fx,
+        "6000",
+        &["restore", "latest", "big", "--apps", "--dry-run"],
+    );
+    assert!(
+        no_live_big.contains("big (12.0 KiB) exceeds free space")
+            && no_live_big.contains("free space in data_dir first")
+            && !no_live_big.contains("live folder"),
+        "{no_live_big}"
     );
 }
 

@@ -152,7 +152,8 @@ mise use -g gh btop topgrade restic rclone zoxide fzf
 ```
 
 If a dotfile tool (such as chezmoi) manages `~/.config/mise/config.toml`, put
-host-specific tools in a drop-in file under `~/.config/mise/conf.d/` instead.
+host-specific tools in a `.toml` drop-in file under `~/.config/mise/conf.d/`
+and run `mise install`.
 
 - `gh` is the GitHub CLI.
 - `btop` shows the use of CPU, memory, disks and network.

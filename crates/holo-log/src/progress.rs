@@ -55,7 +55,7 @@ impl Active {
 }
 
 /// The total size of a long step, in bytes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Total {
     /// The step knows its full size.
     Exact(u64),

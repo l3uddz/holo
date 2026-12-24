@@ -93,6 +93,8 @@ struct SpaceShortfall {
     needed: u64,
     free: u64,
     total_apps: usize,
+    any_live: bool,
+    needs_config_first: bool,
     oversized: Vec<OversizedApp>,
 }
 
@@ -105,9 +107,17 @@ impl SpaceShortfall {
             size(self.free),
         );
         if self.oversized.is_empty() {
-            return anyhow::anyhow!(
-                "{base}; restore one app at a time with --discard-old, or free space first"
-            );
+            let hint = match (self.any_live, self.needs_config_first) {
+                (true, true) => {
+                    "restore config first with --config, then restore one app at a time with \
+                     --discard-old, or free space in data_dir first"
+                }
+                (true, false) => {
+                    "restore one app at a time with --discard-old, or free space in data_dir first"
+                }
+                (false, _) => "free space in data_dir first",
+            };
+            return anyhow::anyhow!("{base}; {hint}");
         }
         let names = self
             .oversized
@@ -117,16 +127,21 @@ impl SpaceShortfall {
             .join(", ");
         let has_live = self.oversized.iter().any(|app| app.has_live);
         let has_smaller = self.total_apps > self.oversized.len();
+        let separate = if self.needs_config_first {
+            "restore config first with --config and restore other apps separately"
+        } else {
+            "restore other apps separately"
+        };
         let hint = match (has_live, has_smaller) {
-            (true, true) => {
-                "restore other apps separately, or verify the backup, stop containers, \
-                 and move or remove the live folder first"
-            }
-            (true, false) => {
-                "verify the backup, stop containers, and move or remove the live folder first"
-            }
-            (false, true) => "restore other apps separately, or free space first",
-            (false, false) => "free space in data_dir first",
+            (true, true) => format!(
+                "{separate}, or verify the backup, stop containers, and move the live folder \
+                 to another filesystem (or free space) first"
+            ),
+            (true, false) => "verify the backup, stop containers, and move the live folder \
+                 to another filesystem (or free space) first"
+                .to_owned(),
+            (false, true) => format!("{separate}, or free space in data_dir first"),
+            (false, false) => "free space in data_dir first".to_owned(),
         };
         let verb = if self.oversized.len() == 1 {
             "exceeds"
@@ -905,18 +920,28 @@ fn plan_apps(
         .fold(0_u64, u64::saturating_add);
     let free = manifest::free_space(data)?;
     let shortfall = if free < needed {
+        let current_names = registered(current).unwrap_or_default();
+        let mut any_live = false;
+        let mut needs_config_first = false;
         let mut oversized = Vec::new();
-        for app in apps.iter().filter(|app| app.bytes > free) {
-            oversized.push(OversizedApp {
-                name: app.name.clone(),
-                bytes: app.bytes,
-                has_live: extract::directory(&app.paths.live)?,
-            });
+        for app in &apps {
+            let has_live = extract::directory(&app.paths.live)?;
+            any_live |= has_live;
+            needs_config_first |= !current_names.contains(&app.name);
+            if app.bytes > free {
+                oversized.push(OversizedApp {
+                    name: app.name.clone(),
+                    bytes: app.bytes,
+                    has_live,
+                });
+            }
         }
         Some(SpaceShortfall {
             needed,
             free,
             total_apps: apps.len(),
+            any_live,
+            needs_config_first,
             oversized,
         })
     } else {
@@ -1277,60 +1302,62 @@ mod tests {
             bytes: 293 * GIB,
             has_live,
         };
-        let cases: [(SpaceShortfall, &[&str], &[&str]); 4] = [
+        let shortfall =
+            |needed, free, total_apps, any_live, needs_config_first, oversized| SpaceShortfall {
+                needed,
+                free,
+                total_apps,
+                any_live,
+                needs_config_first,
+                oversized,
+            };
+        let cases: [(SpaceShortfall, &[&str], &[&str]); 6] = [
             (
-                SpaceShortfall {
-                    needed: 120 * GIB,
-                    free: 80 * GIB,
-                    total_apps: 2,
-                    oversized: Vec::new(),
-                },
+                shortfall(120 * GIB, 80 * GIB, 2, true, false, Vec::new()),
                 &[
                     "need 120.0 GiB, 80.0 GiB free",
                     "restore one app at a time with --discard-old",
                 ],
-                &["live folder"],
+                &["--config", "live folder"],
             ),
             (
-                SpaceShortfall {
-                    needed: 302 * GIB,
-                    free: 158 * GIB,
-                    total_apps: 10,
-                    oversized: vec![plex(true)],
-                },
+                shortfall(120 * GIB, 80 * GIB, 2, true, true, Vec::new()),
                 &[
-                    "plex (293.0 GiB) exceeds free space",
-                    "restore other apps separately",
-                    "move or remove the live folder first",
+                    "restore config first with --config",
+                    "restore one app at a time with --discard-old",
                 ],
                 &[],
             ),
             (
-                SpaceShortfall {
-                    needed: 293 * GIB,
-                    free: 158 * GIB,
-                    total_apps: 1,
-                    oversized: vec![plex(true)],
-                },
+                shortfall(120 * GIB, 80 * GIB, 2, false, true, Vec::new()),
+                &["free space in data_dir first"],
+                &["--discard-old", "--config"],
+            ),
+            (
+                shortfall(302 * GIB, 158 * GIB, 10, true, false, vec![plex(true)]),
                 &[
                     "plex (293.0 GiB) exceeds free space",
-                    "move or remove the live folder first",
+                    "restore other apps separately",
+                    "move the live folder to another filesystem",
+                ],
+                &["--config"],
+            ),
+            (
+                shortfall(293 * GIB, 158 * GIB, 1, true, false, vec![plex(true)]),
+                &[
+                    "plex (293.0 GiB) exceeds free space",
+                    "move the live folder to another filesystem",
                 ],
                 &["restore other apps separately"],
             ),
             (
-                SpaceShortfall {
-                    needed: 293 * GIB,
-                    free: 158 * GIB,
-                    total_apps: 1,
-                    oversized: vec![plex(false)],
-                },
+                shortfall(293 * GIB, 158 * GIB, 1, false, false, vec![plex(false)]),
                 &["free space in data_dir first"],
                 &["live folder"],
             ),
         ];
-        for (shortfall, must_have, must_lack) in cases {
-            let msg = shortfall.format_error(data).to_string();
+        for (item, must_have, must_lack) in cases {
+            let msg = item.format_error(data).to_string();
             for needle in must_have {
                 assert!(msg.contains(needle), "missing `{needle}` in `{msg}`");
             }
