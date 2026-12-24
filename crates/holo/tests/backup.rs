@@ -1536,7 +1536,69 @@ mod notifications {
         let msgs = server.received(2);
         assert_eq!(msgs[0].form["title"], "Backup started on server1");
         assert_eq!(msgs[1].form["title"], "Backup finished on server1");
-        assert!(msgs[1].form["message"].contains("Free in backup_dir"));
+        let body = &msgs[1].form["message"];
+        assert!(body.contains("<b>Apps</b> 1, added "), "{body}");
+        assert!(body.contains("• alpha (added "), "{body}");
+        assert!(
+            body.contains("<b>Free in backup_dir</b> 12.0 GiB"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn scheduled_direct_remote_summary_reports_direct_and_omits_local_free_space() {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.write(
+            "config/env.toml",
+            &format!(
+                "PUSHOVER_APP_TOKEN = \"{APP}\"\n\
+                 PUSHOVER_USER_KEY = \"{USER}\"\n\
+                 RESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"
+            ),
+        );
+        let server = Server::accepting();
+        fx.remote_create_at(FIRST_RUN)
+            .arg("--scheduled")
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .assert()
+            .success();
+        let msgs = server.received(2);
+        let body = &msgs[1].form["message"];
+        assert!(body.contains("<b>Remote</b> direct"), "{body}");
+        assert!(!body.contains("Free in backup_dir"), "{body}");
+    }
+
+    #[test]
+    fn scheduled_restart_failure_names_app_and_keeps_journal() {
+        let fx = stop_fixture();
+        fx.write(
+            "config/env.toml",
+            &format!(
+                "PUSHOVER_APP_TOKEN = \"{APP}\"\n\
+                 PUSHOVER_USER_KEY = \"{USER}\"\n\
+                 RESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"
+            ),
+        );
+        let server = Server::accepting();
+        fx.create_at(FIRST_RUN)
+            .arg("--scheduled")
+            .env("FAKE_START_FAIL", "aa")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .assert()
+            .code(1);
+        let msgs = server.received(2);
+        assert_eq!(msgs[1].form["title"], "Backup failed on server1");
+        let body = &msgs[1].form["message"];
+        assert!(body.contains("<b>Failed</b> alpha (restart)"), "{body}");
+        assert!(!body.contains("• alpha"), "{body}");
+        assert!(fx.path("config/backup-stopped").is_file());
     }
 }
 

@@ -90,7 +90,15 @@ impl BackupRun<'_> {
         manifest.archives.push(staged.archive.clone());
 
         let (run_apps_failed, had_failed_or_rewritten) =
-            self.run_apps(&resolved.apps, &mut manifest)?;
+            match self.run_apps(&resolved.apps, &mut manifest) {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Some(notification) = notification {
+                        notification.summary.record_archives(&manifest.archives);
+                    }
+                    return Err(err);
+                }
+            };
         let app_failed = run_apps_failed || !manifest.healthy();
         self.interrupt.check()?;
 
@@ -169,6 +177,9 @@ impl BackupRun<'_> {
                     manifest.archives.push(archive);
                 }
                 Err(err) => {
+                    if archive.status == Status::Failed {
+                        manifest.archives.push(archive);
+                    }
                     drop(snap);
                     return Err(err);
                 }
@@ -254,9 +265,13 @@ impl BackupRun<'_> {
         let helper_out = match (outcome, restart_res) {
             (Ok(out), Ok(())) => out,
             (Err(err), Ok(())) => return handle_helper_error(self.target, archive, &err),
-            (Ok(_), Err(start_err)) => return Err(start_err),
+            (Ok(_), Err(start_err)) => {
+                record_app_failure(archive, "restart", &start_err);
+                return Err(start_err);
+            }
             (Err(err), Err(start_err)) => {
                 warn!("app {} failed: {err:#}", app.name);
+                record_app_failure(archive, "restart", &start_err);
                 return Err(start_err);
             }
         };
