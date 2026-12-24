@@ -3,13 +3,13 @@
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, ensure};
 use rustix::fs::{Gid, Uid};
@@ -21,22 +21,24 @@ use rustix::thread::{
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::flag;
-use signal_hook::iterator::Signals;
+use signal_hook::iterator::{Handle, Signals};
 
 use crate::exclude_walk::{self, write_exclude_file};
 use crate::extract::{self, Owner, Remap};
-use crate::restic::{COMPRESSION, HARDLINK_FEATURE, PACK_SIZE_MIB};
-use crate::{bridge, manifest, restore_post, rules};
+use crate::restic::{self, COMPRESSION, HARDLINK_FEATURE, PACK_SIZE_MIB, RestoreSummary};
+use crate::{bridge, manifest, restore_post, restore_seed, rules};
 
 pub(crate) const CONTAINER_HOLO: &str = "/usr/local/bin/holo";
 pub(crate) const CONTAINER_RESTIC: &str = "/usr/local/bin/restic";
 pub(crate) const CONTAINER_PASS: &str = "/tmp/pass";
 pub(crate) const CONTAINER_TMP: &str = "/var/tmp/holo";
 pub(crate) const CONTAINER_EXCLUDES: &str = "/var/tmp/holo/excludes";
+pub(crate) const CONTAINER_SEED_DIR: &str = "/var/tmp/holo-seed";
 pub(crate) const CONTAINER_CACHE: &str = "/cache";
 pub(crate) const CONTAINER_REPO: &str = "/repo";
 pub(crate) const CONTAINER_BRIDGE_DIR: &str = "/run/holo";
 pub(crate) const WALK_WARNINGS_PREFIX: &str = "holo-helper-walk-warnings ";
+pub(crate) const EXIT_SPACE_SHORTFALL: u8 = 42;
 
 /// JSON payload sent over stdin to `__helper restic-backup`.
 #[derive(Serialize, Deserialize)]
@@ -52,6 +54,13 @@ pub(crate) struct BackupPayload {
     pub host: String,
     pub tags: Vec<String>,
     pub parent: Option<String>,
+}
+
+/// Reflink-seeding options embedded in [`RestorePayload`].
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SeedConfig {
+    pub live_dir: PathBuf,
+    pub check_delta_space: bool,
 }
 
 /// JSON payload sent over stdin to `__helper restic-restore`.
@@ -70,6 +79,7 @@ pub(crate) struct RestorePayload {
     pub to_gid: u32,
     pub nocow_dirs: Vec<PathBuf>,
     pub exclude_btrfs_xattrs: bool,
+    pub seed: Option<SeedConfig>,
 }
 
 /// Runtime paths inside `holo-helper` (always the fixed container paths in
@@ -80,6 +90,7 @@ struct HelperPaths {
     pass: PathBuf,
     tmp: PathBuf,
     excludes: PathBuf,
+    seed_list: PathBuf,
     cache: PathBuf,
     repo: PathBuf,
     bridge_sock: PathBuf,
@@ -97,6 +108,7 @@ impl HelperPaths {
             pass: PathBuf::from(CONTAINER_PASS),
             tmp: PathBuf::from(CONTAINER_TMP),
             excludes: PathBuf::from(CONTAINER_EXCLUDES),
+            seed_list: PathBuf::from(CONTAINER_SEED_DIR).join(restore_seed::SEED_LIST_FILE),
             cache: PathBuf::from(CONTAINER_CACHE),
             repo: PathBuf::from(CONTAINER_REPO),
             bridge_sock: bridge::container_socket_path(),
@@ -119,27 +131,32 @@ impl HelperPaths {
     #[cfg(debug_assertions)]
     fn from_test_env(mut paths: Self) -> Self {
         let env_path = |key: &str| std::env::var_os(key).map(PathBuf::from);
-        if let Some(p) = env_path("HOLO_TEST_MOUNT_HOLO") {
-            paths.holo = p;
+        for (slot, key) in [
+            (&mut paths.holo, "HOLO_TEST_MOUNT_HOLO"),
+            (&mut paths.restic, "HOLO_TEST_MOUNT_RESTIC"),
+            (&mut paths.cache, "HOLO_TEST_MOUNT_CACHE"),
+            (&mut paths.repo, "HOLO_TEST_MOUNT_REPO"),
+        ] {
+            if let Some(p) = env_path(key) {
+                *slot = p;
+            }
         }
-        if let Some(p) = env_path("HOLO_TEST_MOUNT_RESTIC") {
-            paths.restic = p;
-        }
-        if let Some(p) = env_path("HOLO_TEST_MOUNT_PASS_DIR") {
-            paths.pass = p.join("pass");
+        for (slot, key, child) in [
+            (&mut paths.pass, "HOLO_TEST_MOUNT_PASS_DIR", "pass"),
+            (
+                &mut paths.seed_list,
+                "HOLO_TEST_MOUNT_SEED_DIR",
+                restore_seed::SEED_LIST_FILE,
+            ),
+            (&mut paths.bridge_sock, "HOLO_TEST_MOUNT_BRIDGE", "rclone.sock"),
+        ] {
+            if let Some(p) = env_path(key) {
+                *slot = p.join(child);
+            }
         }
         if let Some(p) = env_path("HOLO_TEST_MOUNT_TMP") {
             paths.excludes = p.join("excludes");
             paths.tmp = p;
-        }
-        if let Some(p) = env_path("HOLO_TEST_MOUNT_CACHE") {
-            paths.cache = p;
-        }
-        if let Some(p) = env_path("HOLO_TEST_MOUNT_REPO") {
-            paths.repo = p;
-        }
-        if let Some(p) = env_path("HOLO_TEST_MOUNT_BRIDGE") {
-            paths.bridge_sock = p.join("rclone.sock");
         }
         if let (Some(cwd), Ok(rel)) = (
             env_path("HOLO_TEST_MOUNT_APP_CWD"),
@@ -247,23 +264,142 @@ const fn inject_test_race_entry(_walk_root: &Path) -> Result<()> {
 }
 
 /// Runs inside `holo-helper` for app restore:
-/// stays PID 1, forwards `SIGINT`/`SIGTERM` to the spawned `restic` child,
-/// pre-creates verified btrfs `+C` directories, restores the full snapshot
-/// into `<wrap_dir>`, and remaps owners preserving `security.capability`.
+/// installs PID-1 `SIGINT`/`SIGTERM` handling immediately, prepares verified
+/// `+C` directories, optionally seeds unchanged regular files via btrfs
+/// reflinks, optionally runs a deferred low-space dry run with a safety
+/// reserve, restores the snapshot, and remaps owners preserving capabilities.
 pub(crate) fn run_restore() -> Result<ExitCode> {
+    let signals = RestoreSignals::install()?;
+    if signals.is_interrupted() {
+        return Ok(ExitCode::from(130));
+    }
     let payload: RestorePayload = read_stdin_json()?;
+    if signals.is_interrupted() {
+        return Ok(ExitCode::from(130));
+    }
     let paths = HelperPaths::resolve("");
     write_private_file(&paths.pass, &payload.password)?;
     manifest::private_dir(&payload.wrap_dir)?;
     extract::clear_inherited_acl(&payload.wrap_dir)?;
     restore_post::prepare_nocow_dirs(&payload.wrap_dir, &payload.app_name, &payload.nocow_dirs)?;
 
-    let status =
-        spawn_restic_with_signal_forwarding(&mut build_restore_command_with(&payload, &paths))?;
+    if let Some(code) = maybe_seed_stage(&payload, &paths, &signals)? {
+        return Ok(code);
+    }
+    if let Some(code) = maybe_check_delta_space(&payload, &paths, &signals)? {
+        return Ok(code);
+    }
+    run_restore_extract_and_remap(&payload, &paths, &signals)
+}
+
+fn maybe_seed_stage(
+    payload: &RestorePayload,
+    paths: &HelperPaths,
+    signals: &RestoreSignals,
+) -> Result<Option<ExitCode>> {
+    let Some(seed) = &payload.seed else {
+        return Ok(None);
+    };
+    emit_stdout_json(r#"{"holo_event":"phase","phase":"seed"}"#)?;
+    test_pause_if_requested("seed", signals.flag())?;
+    let outcome = restore_seed::seed_from_live(
+        &seed.live_dir,
+        &payload.wrap_dir,
+        &payload.app_name,
+        &paths.seed_list,
+        &payload.nocow_dirs,
+        signals.flag(),
+        |bytes, files| {
+            let _ = emit_stdout_json(&format!(
+                r#"{{"holo_event":"seed_progress","seeded_bytes":{bytes},"seeded_files":{files}}}"#
+            ));
+        },
+    )?;
+    if outcome.interrupted || signals.is_interrupted() {
+        return Ok(Some(ExitCode::from(130)));
+    }
+    test_chmod_seeded_file(&payload.wrap_dir, &payload.app_name)?;
+    Ok(None)
+}
+
+fn maybe_check_delta_space(
+    payload: &RestorePayload,
+    paths: &HelperPaths,
+    signals: &RestoreSignals,
+) -> Result<Option<ExitCode>> {
+    if !payload.seed.as_ref().is_some_and(|s| s.check_delta_space) {
+        return Ok(None);
+    }
+    emit_stdout_json(r#"{"holo_event":"phase","phase":"check"}"#)?;
+    test_pause_if_requested("check", signals.flag())?;
+    if signals.is_interrupted() {
+        return Ok(Some(ExitCode::from(130)));
+    }
+    let mut cmd = build_restore_command_with(payload, paths, true);
+    let (status, summary) = signals.spawn_dry_run_restic(&mut cmd)?;
+    if signals.is_interrupted() {
+        return Ok(Some(ExitCode::from(130)));
+    }
+    if !status.success() {
+        return Ok(Some(holo_sys::process::exit_code(status)));
+    }
+    let summary = summary.context("restic restore dry run did not emit a JSON summary")?;
+    let space = manifest::filesystem_space(&payload.wrap_dir)?;
+    let check = check_delta_space_budget(summary.total_bytes, space);
+    if !check.fits {
+        emit_stdout_json(&format!(
+            r#"{{"holo_event":"space_shortfall","estimated_bytes":{},"reserve_bytes":{},"free_bytes":{}}}"#,
+            check.estimated_bytes, check.reserve_bytes, check.free_bytes
+        ))?;
+        return Ok(Some(ExitCode::from(EXIT_SPACE_SHORTFALL)));
+    }
+    emit_stdout_json(&format!(
+        r#"{{"holo_event":"space_ok","estimated_bytes":{},"reserve_bytes":{},"free_bytes":{}}}"#,
+        check.estimated_bytes, check.reserve_bytes, check.free_bytes
+    ))?;
+    Ok(None)
+}
+
+struct DeltaSpaceDecision {
+    estimated_bytes: u64,
+    reserve_bytes: u64,
+    free_bytes: u64,
+    fits: bool,
+}
+
+fn check_delta_space_budget(
+    estimated_bytes: u64,
+    space: manifest::FilesystemSpace,
+) -> DeltaSpaceDecision {
+    let reserve_bytes = manifest::delta_space_reserve(space.capacity);
+    let fits = estimated_bytes.saturating_add(reserve_bytes) <= space.free;
+    DeltaSpaceDecision {
+        estimated_bytes,
+        reserve_bytes,
+        free_bytes: space.free,
+        fits,
+    }
+}
+
+fn run_restore_extract_and_remap(
+    payload: &RestorePayload,
+    paths: &HelperPaths,
+    signals: &RestoreSignals,
+) -> Result<ExitCode> {
+    if payload.seed.is_some() {
+        emit_stdout_json(r#"{"holo_event":"phase","phase":"restore"}"#)?;
+    }
+    test_pause_if_requested("restore", signals.flag())?;
+    if signals.is_interrupted() {
+        return Ok(ExitCode::from(130));
+    }
+    let status = signals.spawn_restic(&mut build_restore_command_with(payload, paths, false))?;
+    if signals.is_interrupted() {
+        return Ok(ExitCode::from(130));
+    }
     if !status.success() {
         return Ok(holo_sys::process::exit_code(status));
     }
-
     let app_root = payload.wrap_dir.join("apps").join(&payload.app_name);
     ensure!(
         extract::directory(&app_root)?,
@@ -271,6 +407,7 @@ pub(crate) fn run_restore() -> Result<ExitCode> {
         app_root.display()
     );
     restore_post::note_restored_nocow_children(&app_root, &payload.nocow_dirs)?;
+    test_pause_if_requested("remap", signals.flag())?;
     let remap = Remap {
         from: Owner {
             uid: payload.from_uid,
@@ -281,8 +418,60 @@ pub(crate) fn run_restore() -> Result<ExitCode> {
             gid: payload.to_gid,
         },
     };
-    restore_post::remap_owners(&app_root, remap)?;
+    if restore_post::remap_owners(&app_root, remap, signals.flag())? || signals.is_interrupted() {
+        return Ok(ExitCode::from(130));
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+fn emit_stdout_json(line: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}").context("write restore helper event")?;
+    out.flush().context("flush restore helper event")
+}
+
+#[cfg(debug_assertions)]
+fn test_chmod_seeded_file(wrap_dir: &Path, app_name: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(rel) = std::env::var_os("HOLO_TEST_CHMOD_SEEDED_FILE") else {
+        return Ok(());
+    };
+    let target = wrap_dir.join("apps").join(app_name).join(rel);
+    ensure!(
+        target.is_file(),
+        "expected seeded file {} to exist before chmod test hook",
+        target.display()
+    );
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200))
+        .with_context(|| format!("chmod 0200 on seeded test file {}", target.display()))?;
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+const fn test_chmod_seeded_file(_wrap_dir: &Path, _app_name: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn test_pause_if_requested(phase: &str, interrupted: &AtomicBool) -> Result<()> {
+    let Some(target) = std::env::var_os("HOLO_TEST_RESTORE_PAUSE") else {
+        return Ok(());
+    };
+    if target != phase {
+        return Ok(());
+    }
+    if let Some(ready) = std::env::var_os("HOLO_TEST_RESTORE_PAUSE_READY") {
+        std::fs::write(ready, phase)?;
+    }
+    while !interrupted.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+const fn test_pause_if_requested(_phase: &str, _interrupted: &AtomicBool) -> Result<()> {
+    Ok(())
 }
 
 fn read_stdin_json<T: for<'de> Deserialize<'de>>() -> Result<T> {
@@ -375,7 +564,11 @@ fn build_backup_command_with(payload: &BackupPayload, paths: &HelperPaths) -> Co
     cmd
 }
 
-fn build_restore_command_with(payload: &RestorePayload, paths: &HelperPaths) -> Command {
+fn build_restore_command_with(
+    payload: &RestorePayload,
+    paths: &HelperPaths,
+    dry_run: bool,
+) -> Command {
     let repo_arg = if payload.use_bridge {
         payload.repo_arg.clone()
     } else {
@@ -392,15 +585,22 @@ fn build_restore_command_with(payload: &RestorePayload, paths: &HelperPaths) -> 
         add_bridge_options(&mut cmd, paths);
     }
     cmd.args(["restore", &payload.snap_id, "--target"])
-        .arg(&payload.wrap_dir)
-        .args([
-            "--sparse",
-            "--json",
-            "--exclude-xattr",
-            "security.*",
-            "--exclude-xattr",
-            "!security.capability",
-        ]);
+        .arg(&payload.wrap_dir);
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    if payload.seed.is_some() {
+        cmd.args(["--overwrite", "always"]);
+    } else {
+        cmd.arg("--sparse");
+    }
+    cmd.args([
+        "--json",
+        "--exclude-xattr",
+        "security.*",
+        "--exclude-xattr",
+        "!security.capability",
+    ]);
     if payload.exclude_btrfs_xattrs {
         cmd.args(["--exclude-xattr", "btrfs.*"]);
     }
@@ -420,20 +620,112 @@ fn add_bridge_options(cmd: &mut Command, paths: &HelperPaths) {
     ]);
 }
 
-fn spawn_restic_with_signal_forwarding(cmd: &mut Command) -> Result<std::process::ExitStatus> {
-    let mut signals = Signals::new([SIGINT, SIGTERM]).context("register restore signal handler")?;
-    let sig_handle = signals.handle();
-    let mut child = cmd.spawn().context("spawn restic inside restore helper")?;
-    let child_pid = Pid::from_child(&child);
-    let forwarder = std::thread::spawn(move || {
-        for _ in signals.forever() {
-            let _ = kill_process(child_pid, Signal::INT);
+struct RestoreSignals {
+    interrupted: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<Pid>>>,
+    handle: Handle,
+    forwarder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RestoreSignals {
+    fn install() -> Result<Self> {
+        let mut signals =
+            Signals::new([SIGINT, SIGTERM]).context("register restore signal handler")?;
+        let handle = signals.handle();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let active_child: Arc<Mutex<Option<Pid>>> = Arc::new(Mutex::new(None));
+        let flag = Arc::clone(&interrupted);
+        let slot = Arc::clone(&active_child);
+        let forwarder = std::thread::spawn(move || {
+            for _ in signals.forever() {
+                flag.store(true, Ordering::Release);
+                if let Ok(guard) = slot.lock()
+                    && let Some(pid) = *guard
+                {
+                    let _ = kill_process(pid, Signal::INT);
+                }
+            }
+        });
+        Ok(Self {
+            interrupted,
+            active_child,
+            handle,
+            forwarder: Some(forwarder),
+        })
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        &self.interrupted
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
+
+    fn register_child(&self, pid: Pid) {
+        if let Ok(mut guard) = self.active_child.lock() {
+            *guard = Some(pid);
         }
-    });
-    let status = child.wait().context("wait for restic restore")?;
-    sig_handle.close();
-    let _ = forwarder.join();
-    Ok(status)
+        if self.is_interrupted() {
+            let _ = kill_process(pid, Signal::INT);
+        }
+    }
+
+    fn clear_child(&self) {
+        if let Ok(mut guard) = self.active_child.lock() {
+            *guard = None;
+        }
+    }
+
+    fn spawn_restic(&self, cmd: &mut Command) -> Result<ExitStatus> {
+        let mut child = cmd.spawn().context("spawn restic inside restore helper")?;
+        self.register_child(Pid::from_child(&child));
+        let status = child.wait().context("wait for restic restore");
+        self.clear_child();
+        status
+    }
+
+    fn spawn_dry_run_restic(&self, cmd: &mut Command) -> Result<(ExitStatus, Option<RestoreSummary>)> {
+        cmd.stdout(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .context("spawn restic restore dry run inside helper")?;
+        self.register_child(Pid::from_child(&child));
+        let stdout = child
+            .stdout
+            .take()
+            .context("restic dry run stdout missing")?;
+        let summary = read_dry_run_stdout(stdout)?;
+        let status = child.wait().context("wait for restic restore dry run");
+        self.clear_child();
+        Ok((status?, summary))
+    }
+}
+
+impl Drop for RestoreSignals {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(forwarder) = self.forwarder.take() {
+            let _ = forwarder.join();
+        }
+    }
+}
+
+fn read_dry_run_stdout(stdout: impl io::Read) -> Result<Option<RestoreSummary>> {
+    let mut summary = None;
+    for line in BufReader::new(stdout).lines() {
+        let line = line.context("read restic restore dry run JSON")?;
+        if let Some(parsed) = restic::parse_restore_summary(&line) {
+            summary = Some(parsed);
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+            && val["message_type"].as_str() == Some("status")
+        {
+            emit_stdout_json(&line)?;
+        }
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -479,9 +771,15 @@ mod tests {
         assert!(joined.contains("--parent abc123"), "{joined}");
     }
 
-    #[test]
-    fn restore_command_uses_ordered_xattr_negation_and_optional_btrfs_exclusion() {
-        let payload = RestorePayload {
+    fn restore_cmd_args(payload: &RestorePayload, dry_run: bool) -> Vec<String> {
+        build_restore_command_with(payload, &HelperPaths::container(""), dry_run)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn sample_restore_payload(seed: Option<SeedConfig>) -> RestorePayload {
+        RestorePayload {
             password: "pw".to_owned(),
             repo_arg: "/repo".to_owned(),
             use_bridge: false,
@@ -495,19 +793,53 @@ mod tests {
             to_gid: 1001,
             nocow_dirs: vec![PathBuf::from("db")],
             exclude_btrfs_xattrs: true,
-        };
-        let cmd = build_restore_command_with(&payload, &HelperPaths::container(""));
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.contains(&"--no-lock".to_owned()));
-        assert!(args.contains(&"--no-cache".to_owned()));
-        assert!(args.contains(&"--sparse".to_owned()));
-        let joined = args.join(" ");
+            seed,
+        }
+    }
+
+    #[test]
+    fn restore_command_uses_ordered_xattr_negation_when_unseeded() {
+        let payload = sample_restore_payload(None);
+        let unseeded = restore_cmd_args(&payload, false);
+        assert!(unseeded.contains(&"--no-lock".to_owned()));
+        assert!(unseeded.contains(&"--no-cache".to_owned()));
+        assert!(unseeded.contains(&"--sparse".to_owned()));
+        assert!(!unseeded.contains(&"--overwrite".to_owned()));
+        let joined = unseeded.join(" ");
         assert!(
             joined.contains("--exclude-xattr security.* --exclude-xattr !security.capability --exclude-xattr btrfs.*"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn restore_command_omits_sparse_and_uses_overwrite_always_when_seeded() {
+        let payload = sample_restore_payload(Some(SeedConfig {
+            live_dir: PathBuf::from("/opt/plex"),
+            check_delta_space: true,
+        }));
+        for (dry_run, expect_dry) in [(true, true), (false, false)] {
+            let args = restore_cmd_args(&payload, dry_run);
+            assert!(!args.contains(&"--sparse".to_owned()), "{args:?}");
+            assert_eq!(args.contains(&"--dry-run".to_owned()), expect_dry);
+            assert!(args.join(" ").contains("--overwrite always"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn delta_space_budget_enforces_scaled_reserve() {
+        const MIB: u64 = 1024 * 1024;
+        // 512 MiB disk -> reserve is 512 MiB / 100 = 5_368_709 bytes.
+        let space = manifest::FilesystemSpace {
+            free: 20 * MIB,
+            capacity: 512 * MIB,
+        };
+        let reserve = manifest::delta_space_reserve(space.capacity);
+        let ok = check_delta_space_budget(20 * MIB - reserve, space);
+        assert!(ok.fits);
+        assert_eq!(ok.reserve_bytes, reserve);
+
+        let tight = check_delta_space_budget(20 * MIB - reserve + 1, space);
+        assert!(!tight.fits);
     }
 }

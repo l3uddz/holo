@@ -1859,14 +1859,249 @@ fn stream_backup_json_with(
     state
 }
 
-/// Streams Restic `restore --json` stdout lines into `progress`.
-pub(crate) fn stream_restore_json(reader: impl std::io::Read, progress: Option<&Progress>) {
+/// Summary metrics reported by `restic restore --json`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestoreSummary {
+    pub total_bytes: u64,
+    pub bytes_restored: u64,
+    pub bytes_skipped: u64,
+    pub files_restored: u64,
+    pub files_skipped: u64,
+}
+
+/// Space figures (in bytes) emitted by the restore helper after running a
+/// deferred low-space dry run on a seeded btrfs staging folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestoreSpaceCheck {
+    pub estimated: u64,
+    pub reserve: u64,
+    pub free: u64,
+}
+
+/// Result collected while streaming `__helper restic-restore` stdout.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestoreStreamResult {
+    pub summary: Option<RestoreSummary>,
+    pub space_shortfall: Option<RestoreSpaceCheck>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreMeterPhase {
+    Seed,
+    Check,
+    Verify,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreStreamEvent {
+    StartPhase(RestoreMeterPhase),
+    Update {
+        phase: RestoreMeterPhase,
+        total: Total,
+        done: u64,
+    },
+    SpaceOk(RestoreSpaceCheck),
+}
+
+/// Parses one `restic restore --json` `"message_type": "summary"` line,
+/// treating omitted numeric fields (such as `total_bytes` on an all-unchanged
+/// restore) as `0`.
+pub(crate) fn parse_restore_summary(line: &str) -> Option<RestoreSummary> {
+    let val: serde_json::Value = serde_json::from_str(line).ok()?;
+    if val["message_type"].as_str() != Some("summary") {
+        return None;
+    }
+    Some(RestoreSummary {
+        total_bytes: val["total_bytes"].as_u64().unwrap_or(0),
+        bytes_restored: val["bytes_restored"].as_u64().unwrap_or(0),
+        bytes_skipped: val["bytes_skipped"].as_u64().unwrap_or(0),
+        files_restored: val["files_restored"].as_u64().unwrap_or(0),
+        files_skipped: val["files_skipped"].as_u64().unwrap_or(0),
+    })
+}
+
+/// Streams `__helper restic-restore` stdout (both `holo_event` control
+/// records and `restic restore --json` lines), managing independent
+/// [`Progress`] meters per phase and returning the final restore summary or
+/// deferred space shortfall.
+pub(crate) fn stream_restore_json(
+    reader: impl std::io::Read,
+    label: &str,
+    seeded: bool,
+) -> RestoreStreamResult {
+    let mut progress: Option<Progress> = if seeded {
+        None
+    } else {
+        Some(Progress::start(label, Total::Unknown))
+    };
+    let result = stream_restore_json_with(reader, seeded, |event| match event {
+        RestoreStreamEvent::StartPhase(phase) => {
+            progress = None;
+            announce_restore_phase(phase);
+            progress = Some(Progress::start(label, Total::Unknown));
+        }
+        RestoreStreamEvent::Update { total, done, .. } => {
+            let meter = progress.get_or_insert_with(|| Progress::start(label, Total::Unknown));
+            meter.set_total(total);
+            meter.set(done);
+        }
+        RestoreStreamEvent::SpaceOk(check) => {
+            progress = None;
+            detail!(
+                "space check passed: {} to restore ({} reserve), {} free",
+                holo_log::size(check.estimated),
+                holo_log::size(check.reserve),
+                holo_log::size(check.free),
+            );
+        }
+    });
+    drop(progress);
+    result
+}
+
+fn announce_restore_phase(phase: RestoreMeterPhase) {
+    match phase {
+        RestoreMeterPhase::Seed => detail!("seeding unchanged files from live folder…"),
+        RestoreMeterPhase::Check => detail!("checking space needed after reusing live files…"),
+        RestoreMeterPhase::Verify | RestoreMeterPhase::Restore => {}
+    }
+}
+
+fn stream_restore_json_with(
+    reader: impl std::io::Read,
+    seeded: bool,
+    mut on_event: impl FnMut(RestoreStreamEvent),
+) -> RestoreStreamResult {
+    let mut state = RestoreStreamState {
+        seeded,
+        phase: if seeded {
+            RestoreMeterPhase::Verify
+        } else {
+            RestoreMeterPhase::Restore
+        },
+        result: RestoreStreamResult::default(),
+    };
     for line in BufReader::new(reader)
         .lines()
         .map_while(std::result::Result::ok)
     {
-        consume_restore_line(&line, progress);
+        state.consume_line(&line, &mut on_event);
     }
+    state.result
+}
+
+struct RestoreStreamState {
+    seeded: bool,
+    phase: RestoreMeterPhase,
+    result: RestoreStreamResult,
+}
+
+impl RestoreStreamState {
+    fn consume_line(&mut self, line: &str, on_event: &mut impl FnMut(RestoreStreamEvent)) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        if let Some(kind) = val["holo_event"].as_str() {
+            self.consume_holo_event(kind, &val, on_event);
+            return;
+        }
+        match val["message_type"].as_str() {
+            Some("status") => self.consume_status(&val, on_event),
+            Some("summary") if self.phase != RestoreMeterPhase::Check => {
+                self.result.summary = parse_restore_summary(line);
+            }
+            _ => {}
+        }
+    }
+
+    fn consume_holo_event(
+        &mut self,
+        kind: &str,
+        val: &serde_json::Value,
+        on_event: &mut impl FnMut(RestoreStreamEvent),
+    ) {
+        match kind {
+            "phase" => self.enter_phase(val["phase"].as_str(), on_event),
+            "seed_progress" if self.phase == RestoreMeterPhase::Seed => {
+                let done = val["seeded_bytes"].as_u64().unwrap_or(0);
+                on_event(RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Seed,
+                    total: Total::Unknown,
+                    done,
+                });
+            }
+            "space_ok" => {
+                if let Some(check) = parse_space_check(val) {
+                    on_event(RestoreStreamEvent::SpaceOk(check));
+                }
+            }
+            "space_shortfall" => {
+                self.result.space_shortfall = parse_space_check(val);
+            }
+            _ => {}
+        }
+    }
+
+    fn enter_phase(&mut self, phase: Option<&str>, on_event: &mut impl FnMut(RestoreStreamEvent)) {
+        let next = match phase {
+            Some("seed") => RestoreMeterPhase::Seed,
+            Some("check") => RestoreMeterPhase::Check,
+            Some("restore") if self.seeded => RestoreMeterPhase::Verify,
+            Some("restore") => RestoreMeterPhase::Restore,
+            _ => return,
+        };
+        self.phase = next;
+        on_event(RestoreStreamEvent::StartPhase(next));
+    }
+
+    fn consume_status(
+        &mut self,
+        val: &serde_json::Value,
+        on_event: &mut impl FnMut(RestoreStreamEvent),
+    ) {
+        let restored = val["bytes_restored"].as_u64().unwrap_or(0);
+        let skipped = val["bytes_skipped"].as_u64().unwrap_or(0);
+        let total = val["total_bytes"]
+            .as_u64()
+            .filter(|&bytes| bytes > 0)
+            .map_or(Total::Unknown, Total::Exact);
+        match self.phase {
+            RestoreMeterPhase::Check => on_event(RestoreStreamEvent::Update {
+                phase: RestoreMeterPhase::Check,
+                total: Total::Unknown,
+                done: skipped.saturating_add(restored),
+            }),
+            RestoreMeterPhase::Verify if restored > 0 => {
+                self.phase = RestoreMeterPhase::Restore;
+                on_event(RestoreStreamEvent::StartPhase(RestoreMeterPhase::Restore));
+                on_event(RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Restore,
+                    total,
+                    done: restored,
+                });
+            }
+            RestoreMeterPhase::Verify => on_event(RestoreStreamEvent::Update {
+                phase: RestoreMeterPhase::Verify,
+                total: Total::Unknown,
+                done: skipped,
+            }),
+            RestoreMeterPhase::Restore => on_event(RestoreStreamEvent::Update {
+                phase: RestoreMeterPhase::Restore,
+                total,
+                done: restored,
+            }),
+            RestoreMeterPhase::Seed => {}
+        }
+    }
+}
+
+fn parse_space_check(val: &serde_json::Value) -> Option<RestoreSpaceCheck> {
+    Some(RestoreSpaceCheck {
+        estimated: val["estimated_bytes"].as_u64()?,
+        reserve: val["reserve_bytes"].as_u64()?,
+        free: val["free_bytes"].as_u64()?,
+    })
 }
 
 pub(crate) fn parse_backup_json(stdout: &[u8], stderr: &[u8]) -> BackupResult {
@@ -1949,27 +2184,6 @@ fn backup_progress_total(val: &serde_json::Value, scan_finished: &mut bool) -> T
         .as_u64()
         .filter(|&bytes| bytes > 0)
         .map_or(Total::Unknown, Total::Exact)
-}
-
-fn consume_restore_line(line: &str, progress: Option<&Progress>) {
-    let Some(progress) = progress else { return };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-        return;
-    };
-    if val["message_type"].as_str() == Some("status") {
-        update_progress(&val, "bytes_restored", "total_bytes", progress);
-    }
-}
-
-fn update_progress(val: &serde_json::Value, done_key: &str, total_key: &str, progress: &Progress) {
-    let total = val[total_key]
-        .as_u64()
-        .filter(|&bytes| bytes > 0)
-        .map_or(Total::Unknown, Total::Exact);
-    progress.set_total(total);
-    if let Some(done) = val[done_key].as_u64() {
-        progress.set(done);
-    }
 }
 
 fn parse_ls_json(stdout: &[u8]) -> Result<Vec<LsNode>> {
@@ -2898,5 +3112,132 @@ mod tests {
                 (Total::Exact(314_928_000_000), Some(8192)),
             ]
         );
+    }
+
+    #[test]
+    fn restore_summary_treats_omitted_total_bytes_as_zero() {
+        let unchanged = r#"{"message_type":"summary","files_skipped":4,"bytes_skipped":68}"#;
+        assert_eq!(
+            parse_restore_summary(unchanged),
+            Some(RestoreSummary {
+                total_bytes: 0,
+                bytes_restored: 0,
+                bytes_skipped: 68,
+                files_restored: 0,
+                files_skipped: 4,
+            })
+        );
+        assert_eq!(
+            parse_restore_summary(r#"{"message_type":"status","bytes_skipped":10}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_stream_keeps_verifying_meter_until_bytes_restored_advances() {
+        let stream = concat!(
+            r#"{"holo_event":"phase","phase":"seed"}"#,
+            "\n",
+            r#"{"holo_event":"seed_progress","seeded_bytes":500,"seeded_files":2}"#,
+            "\n",
+            r#"{"holo_event":"phase","phase":"check"}"#,
+            "\n",
+            r#"{"message_type":"status","bytes_skipped":400,"total_bytes":10}"#,
+            "\n",
+            r#"{"message_type":"summary","total_bytes":10,"bytes_skipped":500}"#,
+            "\n",
+            r#"{"holo_event":"space_ok","estimated_bytes":10,"reserve_bytes":5,"free_bytes":100}"#,
+            "\n",
+            r#"{"holo_event":"phase","phase":"restore"}"#,
+            "\n",
+            // Mixed tree: first small changed file sets total_bytes=10 while bytes_restored stays 0.
+            r#"{"message_type":"status","total_files":3,"total_bytes":10}"#,
+            "\n",
+            r#"{"message_type":"status","files_skipped":3,"total_bytes":10,"bytes_skipped":629145600}"#,
+            "\n",
+            r#"{"message_type":"status","files_skipped":7,"total_bytes":10,"bytes_skipped":1468006400}"#,
+            "\n",
+            r#"{"message_type":"status","total_bytes":10,"bytes_restored":6,"bytes_skipped":1468006400}"#,
+            "\n",
+            r#"{"message_type":"summary","total_bytes":10,"bytes_restored":10,"bytes_skipped":1468006400}"#,
+            "\n",
+        );
+        let mut events = Vec::new();
+        let result = stream_restore_json_with(stream.as_bytes(), true, |ev| events.push(ev));
+        assert_eq!(
+            events,
+            vec![
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Seed),
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Seed,
+                    total: Total::Unknown,
+                    done: 500,
+                },
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Check),
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Check,
+                    total: Total::Unknown,
+                    done: 400,
+                },
+                RestoreStreamEvent::SpaceOk(RestoreSpaceCheck {
+                    estimated: 10,
+                    reserve: 5,
+                    free: 100,
+                }),
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Verify),
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Verify,
+                    total: Total::Unknown,
+                    done: 0,
+                },
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Verify,
+                    total: Total::Unknown,
+                    done: 629_145_600,
+                },
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Verify,
+                    total: Total::Unknown,
+                    done: 1_468_006_400,
+                },
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Restore),
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Restore,
+                    total: Total::Exact(10),
+                    done: 6,
+                },
+            ]
+        );
+        assert_eq!(
+            result.summary,
+            Some(RestoreSummary {
+                total_bytes: 10,
+                bytes_restored: 10,
+                bytes_skipped: 1_468_006_400,
+                files_restored: 0,
+                files_skipped: 0,
+            })
+        );
+        assert!(result.space_shortfall.is_none());
+    }
+
+    #[test]
+    fn restore_stream_captures_space_shortfall_event() {
+        let stream = concat!(
+            r#"{"holo_event":"phase","phase":"check"}"#,
+            "\n",
+            r#"{"holo_event":"space_shortfall","estimated_bytes":200,"reserve_bytes":50,"free_bytes":180}"#,
+            "\n",
+        );
+        let result = stream_restore_json_with(stream.as_bytes(), true, |_| {});
+        assert_eq!(
+            result.space_shortfall,
+            Some(RestoreSpaceCheck {
+                estimated: 200,
+                reserve: 50,
+                free: 180,
+            })
+        );
+        assert!(result.summary.is_none());
     }
 }

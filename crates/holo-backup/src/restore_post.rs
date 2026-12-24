@@ -9,6 +9,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
@@ -136,29 +137,51 @@ struct SavedDirTimes {
 /// Remaps recorded `from.uid -> to.uid` and `from.gid -> to.gid` across
 /// `app_root` (keeping root `0` and all other owners unchanged), preserving
 /// `security.capability`, setuid/setgid mode bits, and exact `atime`/`mtime`.
-pub(crate) fn remap_owners(app_root: &Path, remap: Remap) -> Result<()> {
+///
+/// Returns `Ok(true)` if stopped early because `interrupted` was raised.
+pub(crate) fn remap_owners(
+    app_root: &Path,
+    remap: Remap,
+    interrupted: &AtomicBool,
+) -> Result<bool> {
     if remap.from == remap.to {
-        return Ok(());
+        return Ok(interrupted.load(Ordering::Acquire));
+    }
+    if interrupted.load(Ordering::Acquire) {
+        return Ok(true);
     }
     let mut dirs = Vec::new();
     remap_entry(app_root, remap, &mut dirs)?;
-    walk_remap_dir(app_root, remap, &mut dirs)?;
+    if walk_remap_dir(app_root, remap, &mut dirs, interrupted)? {
+        return Ok(true);
+    }
     for dir in dirs.into_iter().rev() {
+        if interrupted.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         apply_times(&dir.path, dir.atime, dir.mtime)?;
     }
-    Ok(())
+    Ok(false)
 }
 
-fn walk_remap_dir(dir: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Result<()> {
+fn walk_remap_dir(
+    dir: &Path,
+    remap: Remap,
+    dirs: &mut Vec<SavedDirTimes>,
+    interrupted: &AtomicBool,
+) -> Result<bool> {
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        if interrupted.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
         let path = entry.path();
         let is_dir = remap_entry(&path, remap, dirs)?;
-        if is_dir {
-            walk_remap_dir(&path, remap, dirs)?;
+        if is_dir && walk_remap_dir(&path, remap, dirs, interrupted)? {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Result<bool> {

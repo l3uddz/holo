@@ -1072,18 +1072,22 @@ impl RestoreContext<'_> {
         exclude_btrfs_xattrs: bool,
     ) -> Result<()> {
         let run_with = |local_repo: Option<&Path>, bridge_dir: Option<&Path>| {
-            helper.restic_restore(&ResticRestoreRequest {
+            let _ = helper.restic_restore(&ResticRestoreRequest {
                 data_dir: self.data,
                 app_name,
                 snap_id,
                 wrap_dir,
+                live_dir: None,
                 remap: self.remap,
                 nocow_dirs,
                 exclude_btrfs_xattrs,
+                seed_list_dir: None,
+                check_delta_space: false,
                 local_repo,
                 bridge_dir,
                 restic: self.restic,
-            })
+            })?;
+            Ok(())
         };
         match self.target {
             RepoTarget::Local(repo_path) => run_with(Some(repo_path), None),
