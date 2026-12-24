@@ -185,6 +185,13 @@ pub fn set_nocow(fd: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Runs `f` with the thread-local simulated btrfs state file set to `path`.
+/// Available only in debug builds with `test-hooks`.
+#[cfg(all(debug_assertions, any(test, feature = "test-hooks")))]
+pub fn with_test_state<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    fake::with_state(path, f)
+}
+
 /// Reflink-clones the full contents of `src` into `dst` using Linux `FICLONE`.
 ///
 /// Both descriptors must refer to regular files on the same reflink-capable

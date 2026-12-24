@@ -37,13 +37,13 @@ struct State {
     fail_reflink: BTreeMap<(u64, u64), i32>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 std::thread_local! {
     static TEST_STATE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 fn state_path() -> Option<PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(path) = TEST_STATE.with(|slot| slot.borrow().clone()) {
         return Some(path);
     }
@@ -52,7 +52,7 @@ fn state_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn with_state<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<PathBuf>);
     impl Drop for Reset {

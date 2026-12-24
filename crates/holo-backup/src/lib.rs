@@ -19,6 +19,7 @@ mod restic;
 mod restic_helper;
 mod restore;
 mod restore_post;
+mod restore_seed;
 mod retention;
 mod rules;
 mod run;

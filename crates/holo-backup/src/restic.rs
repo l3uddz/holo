@@ -139,6 +139,8 @@ pub(crate) struct LsNode {
     pub path: String,
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 /// One lossless node entry under an app root with exact raw OS bytes for its
@@ -147,6 +149,7 @@ pub(crate) struct LsNode {
 pub(crate) struct RawLsNode {
     pub raw_rel: Vec<u8>,
     pub kind: String,
+    pub size: u64,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +163,8 @@ struct RawTreeEntry {
     name: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    size: u64,
     #[serde(default)]
     subtree: Option<String>,
 }
@@ -1442,6 +1447,7 @@ impl Restic {
                     (!rel.is_empty()).then(|| RawLsNode {
                         raw_rel: rel.as_bytes().to_vec(),
                         kind: node.kind,
+                        size: node.size,
                     })
                 })
                 .collect()
@@ -1450,6 +1456,7 @@ impl Restic {
             out.push(RawLsNode {
                 raw_rel: Vec::new(),
                 kind: "dir".to_owned(),
+                size: 0,
             });
         }
         Ok(out)
@@ -1979,6 +1986,7 @@ fn parse_ls_json(stdout: &[u8]) -> Result<Vec<LsNode>> {
             nodes.push(LsNode {
                 path: path.to_owned(),
                 kind: kind.to_owned(),
+                size: val["size"].as_u64().unwrap_or(0),
             });
         }
     }
@@ -2256,6 +2264,7 @@ fn append_clean_subtree(ctx: &CatTreeCtx<'_>, dir_lossy: &str, out: &mut Vec<Raw
                 out.push(RawLsNode {
                     raw_rel: rel.as_bytes().to_vec(),
                     kind: node.kind.clone(),
+                    size: node.size,
                 });
                 if node.kind == "dir" {
                     stack.push(&node.path);
@@ -2315,6 +2324,7 @@ fn walk_raw_tree(
         out.push(RawLsNode {
             raw_rel: raw_rel.clone(),
             kind: entry.kind.clone(),
+            size: entry.size,
         });
         if entry.kind != "dir" {
             continue;

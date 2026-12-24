@@ -267,26 +267,32 @@ mod tests {
             RawLsNode {
                 raw_rel: Vec::new(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"db".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"bad\xff".to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: "literal\u{FFFD}".as_bytes().to_vec(),
                 kind: "dir".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"link".to_vec(),
                 kind: "symlink".into(),
+                size: 0,
             },
             RawLsNode {
                 raw_rel: b"file".to_vec(),
                 kind: "file".into(),
+                size: 1,
             },
         ];
         let declared = vec![
