@@ -570,81 +570,152 @@ fn earliest_diagnostic_span(
     line: &str,
 ) -> (Option<RedactionSpan>, usize) {
     let lower = line.to_ascii_lowercase();
-    let line_start = line_starts[index];
-    let line_end = line_start + line.len();
     let mut best: Option<(usize, RedactionSpan, usize)> = None;
-    let mut consider = |trigger_pos: usize, span: RedactionSpan, next_index: usize| {
-        if best
-            .as_ref()
-            .is_none_or(|(best_pos, _, _)| trigger_pos < *best_pos)
+    let mut consider = |candidate: Option<(usize, RedactionSpan, usize)>| {
+        if let Some((trigger_pos, span, next_index)) = candidate
+            && best
+                .as_ref()
+                .is_none_or(|(best_pos, _, _)| trigger_pos < *best_pos)
         {
             best = Some((trigger_pos, span, next_index));
         }
     };
-    if let Some((start, span, next_i)) =
-        rclone_init_diagnostic_span(full_text, chunks, line_starts, index, line, &lower)
-    {
-        consider(start, span, next_i);
-    }
-    if let Some(idx) = lower.find("failed to get bearer token using") {
-        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
-        consider(
-            idx,
-            RedactionSpan {
-                start: line_start + idx,
-                end,
-                replacement: "failed to get bearer token using configured command (output redacted)",
-            },
-            next_i,
-        );
-    }
-    if let Some(idx) = lower.find("couldn't parse config item") {
-        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
-        consider(
-            idx,
-            RedactionSpan {
-                start: line_start + idx,
-                end,
-                replacement: "couldn't parse config item (redacted)",
-            },
-            next_i,
-        );
-    }
-    for needle in [
-        "could not parse line:",
-        "failed to parse sas url:",
-        "authorization:",
-    ] {
-        if let Some(idx) = lower.find(needle) {
-            consider(
-                idx,
-                RedactionSpan {
-                    start: line_start + idx + needle.len(),
-                    end: line_end,
-                    replacement: " <redacted>",
-                },
-                index + 1,
-            );
-        }
-    }
-    for parse_needle in ["parse \"", "parse \\\""] {
-        if let Some(idx) = lower.find(parse_needle) {
-            consider(
-                idx,
-                RedactionSpan {
-                    start: line_start + idx,
-                    end: line_end,
-                    replacement: "parse <url redacted>",
-                },
-                index + 1,
-            );
-        }
-    }
+    consider(rclone_init_diagnostic_span(
+        full_text,
+        chunks,
+        line_starts,
+        index,
+        line,
+        &lower,
+    ));
+    consider(rclone_multiline_item_span(
+        full_text,
+        chunks,
+        line_starts,
+        index,
+        line,
+        &lower,
+    ));
+    consider(inline_diagnostic_span(
+        full_text,
+        line_starts[index],
+        line,
+        &lower,
+        index + 1,
+    ));
     match best {
         Some((_, span, next_i)) => (Some(span), next_i),
         None => (None, index + 1),
     }
 }
+
+fn rclone_multiline_item_span(
+    full_text: &str,
+    chunks: &[&str],
+    line_starts: &[usize],
+    index: usize,
+    line: &str,
+    lower: &str,
+) -> Option<(usize, RedactionSpan, usize)> {
+    const ITEMS: &[(&str, &str)] = &[
+        (
+            "failed to get bearer token using",
+            "failed to get bearer token using configured command (output redacted)",
+        ),
+        (
+            "couldn't parse config item",
+            "couldn't parse config item (redacted)",
+        ),
+    ];
+    let line_start = line_starts[index];
+    ITEMS
+        .iter()
+        .filter_map(|&(needle, replacement)| {
+            let idx = lower.find(needle)?;
+            let (raw_end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+            let end = trim_trailing_hint_and_wrapper(full_text, line_start + idx, raw_end);
+            (full_text[line_start + idx..end].trim() != replacement).then_some((
+                idx,
+                RedactionSpan {
+                    start: line_start + idx,
+                    end,
+                    replacement,
+                },
+                next_i,
+            ))
+        })
+        .min_by_key(|(pos, _, _)| *pos)
+}
+
+fn inline_diagnostic_span(
+    full_text: &str,
+    line_start: usize,
+    line: &str,
+    lower: &str,
+    next_index: usize,
+) -> Option<(usize, RedactionSpan, usize)> {
+    let line_end = line_start + line.len();
+    let colon_match = [
+        "could not parse line:",
+        "failed to parse sas url:",
+        "authorization:",
+    ]
+    .iter()
+    .filter_map(|&needle| {
+        let idx = lower.find(needle)?;
+        let start = line_start + idx + needle.len();
+        let end = trim_trailing_hint_and_wrapper(full_text, start, line_end);
+        (full_text[start..end].trim() != "<redacted>").then_some((
+            idx,
+            RedactionSpan {
+                start,
+                end,
+                replacement: " <redacted>",
+            },
+            next_index,
+        ))
+    })
+    .min_by_key(|(pos, _, _)| *pos);
+    let parse_match = ["parse \"", "parse \\\""]
+        .iter()
+        .filter_map(|&needle| {
+            let idx = lower.find(needle)?;
+            Some((
+                idx,
+                RedactionSpan {
+                    start: line_start + idx,
+                    end: trim_trailing_hint_and_wrapper(full_text, line_start + idx, line_end),
+                    replacement: "parse <url redacted>",
+                },
+                next_index,
+            ))
+        })
+        .min_by_key(|(pos, _, _)| *pos);
+    [colon_match, parse_match]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(pos, _, _)| *pos)
+}
+
+const VERBOSE_HINT_SUFFIX: &str = "; run with -v to see every restic message";
+
+const RCLONE_FS_CANONICAL: &[&str] = &[
+    "failed to get bearer token using configured command (output redacted)",
+    "remote section not found in rclone.conf",
+    "invalid remote configuration (details redacted; run `rclone config` to check)",
+    "connection refused",
+    "connection reset by peer",
+    "host lookup failed",
+    "connection timed out",
+    "TLS certificate or handshake error",
+    "authentication or permission denied",
+    "remote initialization failed (details redacted; run `rclone lsd` to diagnose)",
+];
+
+const RCLONE_LOAD_CANONICAL: &[&str] = &[
+    "could not parse line: <redacted>",
+    "invalid configuration (content redacted)",
+];
 
 fn rclone_init_diagnostic_span(
     full_text: &str,
@@ -660,9 +731,13 @@ fn rclone_init_diagnostic_span(
         && let Some(rel_colon) = lower[start + fs_needle.len()..].find(": ")
     {
         let prefix_end = start + fs_needle.len() + rel_colon + 2;
-        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
-        let detail_lower = full_text[line_start + prefix_end..end].to_ascii_lowercase();
-        let replacement = classify_rclone_fs_error(&detail_lower);
+        let (raw_end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        let end = trim_trailing_hint_and_wrapper(full_text, line_start + prefix_end, raw_end);
+        let raw_detail = &full_text[line_start + prefix_end..end];
+        if is_already_canonical(raw_detail, RCLONE_FS_CANONICAL) {
+            return None;
+        }
+        let replacement = classify_rclone_fs_error(raw_detail);
         return Some((
             start,
             RedactionSpan {
@@ -678,10 +753,13 @@ fn rclone_init_diagnostic_span(
         && let Some(rel_colon) = lower[start + load_needle.len()..].find(": ")
     {
         let prefix_end = start + load_needle.len() + rel_colon + 2;
-        let (end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
-        let reason = full_text[line_start + prefix_end..end]
-            .trim()
-            .to_ascii_lowercase();
+        let (raw_end, next_i) = rclone_continuation_end(chunks, line_starts, index, line);
+        let end = trim_trailing_hint_and_wrapper(full_text, line_start + prefix_end, raw_end);
+        let raw_reason = &full_text[line_start + prefix_end..end];
+        if is_already_canonical(raw_reason, RCLONE_LOAD_CANONICAL) {
+            return None;
+        }
+        let reason = raw_reason.trim().to_ascii_lowercase();
         if !is_safe_rclone_config_reason(&reason) {
             let replacement = if reason.starts_with("could not parse line:") {
                 "could not parse line: <redacted>"
@@ -702,41 +780,113 @@ fn rclone_init_diagnostic_span(
     None
 }
 
-fn classify_rclone_fs_error(lower_detail: &str) -> &'static str {
-    if lower_detail.contains("failed to get bearer token using") {
-        "failed to get bearer token using configured command (output redacted)"
-    } else if lower_detail.contains("didn't find section in config file") {
-        "remote section not found in rclone.conf"
-    } else if lower_detail.contains("couldn't parse config item")
-        || lower_detail.contains("could not parse line:")
-        || lower_detail.contains("failed to parse")
-        || lower_detail.contains("parse \"")
-        || lower_detail.contains("parse \\\"")
-    {
-        "invalid remote configuration (details redacted; run `rclone config` to check)"
-    } else if lower_detail.contains("connection refused") {
-        "connection refused"
-    } else if lower_detail.contains("no such host") {
-        "host lookup failed"
-    } else if lower_detail.contains("i/o timeout") || lower_detail.contains("deadline exceeded") {
-        "connection timed out"
-    } else if lower_detail.contains("certificate")
-        || lower_detail.contains("x509:")
-        || lower_detail.contains("tls:")
-    {
-        "TLS certificate or handshake error"
-    } else if lower_detail.contains("401")
-        || lower_detail.contains("unauthorized")
-        || lower_detail.contains("403")
-        || lower_detail.contains("forbidden")
-        || lower_detail.contains("access denied")
-        || lower_detail.contains("invalidaccesskeyid")
-        || lower_detail.contains("signaturedoesnotmatch")
-    {
-        "authentication or permission denied"
-    } else {
-        "remote initialization failed (details redacted; run `rclone lsd` to diagnose)"
+fn trim_trailing_hint_and_wrapper(full_text: &str, start: usize, mut end: usize) -> usize {
+    if let Some(slice) = full_text.get(start..end) {
+        if let Some(stripped) = slice.strip_suffix(VERBOSE_HINT_SUFFIX) {
+            end = start + stripped.len();
+        } else if let Some(inner) = slice.strip_suffix(')')
+            && (is_already_canonical(inner, RCLONE_FS_CANONICAL)
+                || is_already_canonical(inner, RCLONE_LOAD_CANONICAL))
+        {
+            end = start + inner.len();
+        }
     }
+    end
+}
+
+fn is_already_canonical(detail: &str, allowed: &[&str]) -> bool {
+    let trimmed = detail.trim();
+    allowed.contains(&trimmed)
+}
+
+fn strip_quoted_for_classification(lower: &str) -> String {
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(lower.len());
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_quotes && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            i += 1;
+        } else {
+            let ch = lower[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn classify_rclone_fs_error(raw_detail: &str) -> &'static str {
+    const RULES: &[(&[&str], &str)] = &[
+        (
+            &["failed to get bearer token using"],
+            "failed to get bearer token using configured command (output redacted)",
+        ),
+        (
+            &["didn't find section in config file"],
+            "remote section not found in rclone.conf",
+        ),
+        (
+            &[
+                "couldn't parse config item",
+                "could not parse line:",
+                "failed to parse",
+                "unsupported protocol scheme",
+            ],
+            "invalid remote configuration (details redacted; run `rclone config` to check)",
+        ),
+        (&["connection refused"], "connection refused"),
+        (&["connection reset"], "connection reset by peer"),
+        (&["no such host"], "host lookup failed"),
+        (
+            &["i/o timeout", "deadline exceeded"],
+            "connection timed out",
+        ),
+        (
+            &[
+                "x509:",
+                "tls:",
+                "certificate signed by",
+                "certificate has expired",
+                "certificate is ",
+            ],
+            "TLS certificate or handshake error",
+        ),
+        (
+            &[
+                "401 unauthorized",
+                "status 401",
+                "403 forbidden",
+                "status 403",
+                "unauthorized",
+                "forbidden",
+                "access denied",
+                "invalidaccesskeyid",
+                "signaturedoesnotmatch",
+            ],
+            "authentication or permission denied",
+        ),
+    ];
+    let lower_raw = raw_detail.to_ascii_lowercase();
+    if lower_raw.contains("parse \"") || lower_raw.contains("parse \\\"") {
+        return "invalid remote configuration (details redacted; run `rclone config` to check)";
+    }
+    let stripped = strip_quoted_for_classification(&lower_raw);
+    for (needles, canonical) in RULES {
+        if needles.iter().any(|needle| stripped.contains(needle)) {
+            return canonical;
+        }
+    }
+    "remote initialization failed (details redacted; run `rclone lsd` to diagnose)"
 }
 
 fn rclone_continuation_end(
@@ -1869,7 +2019,8 @@ fn format_primary_error(
             if verbose {
                 return lines.join("\n");
             }
-            return format!("{}; run with -v to see every restic message", lines[0]);
+            let primary = select_primary_line(&lines);
+            return format!("{primary}{VERBOSE_HINT_SUFFIX}");
         }
         return lines.swap_remove(0);
     }
@@ -1898,6 +2049,30 @@ fn flush_plain_block(
     for line in scrubbed.lines().map(str::trim).filter(|l| !l.is_empty()) {
         lines.push(line.to_owned());
     }
+}
+
+fn select_primary_line(lines: &[String]) -> &str {
+    let is_error = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error")
+            || lower.contains("critical")
+            || lower.contains("failed")
+            || lower.contains("fatal")
+    };
+    let is_benign = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains(" notice:")
+            || lower.contains(" notice ")
+            || lower.contains(" info:")
+            || lower.contains(" info ")
+            || lower.contains(" debug:")
+            || lower.contains(" debug ")
+    };
+    lines
+        .iter()
+        .find(|line| !is_benign(line) && is_error(line))
+        .or_else(|| lines.iter().find(|line| !is_benign(line)))
+        .map_or(lines[0].as_str(), String::as_str)
 }
 
 /// Ensures `dir` exists as a user-owned real directory with mode `0700`
@@ -2524,5 +2699,61 @@ mod tests {
             bearer_verbose.contains("Fatal: unable to open repository"),
             "{bearer_verbose}"
         );
+    }
+
+    #[test]
+    fn sanitize_is_idempotent_across_canonical_rclone_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        for canonical in RCLONE_FS_CANONICAL {
+            let line =
+                format!("CRITICAL: Failed to create file system for \"copy:foo\": {canonical}");
+            let with_hint = format!("{line}{VERBOSE_HINT_SUFFIX}");
+            let wrapped = format!("err (rclone: {line})");
+            assert_eq!(sanitize(&config, None, "", &line), line);
+            assert_eq!(sanitize(&config, None, "", &with_hint), with_hint);
+            assert_eq!(sanitize(&config, None, "", &wrapped), wrapped);
+        }
+        for canonical in RCLONE_LOAD_CANONICAL {
+            let line =
+                format!("CRITICAL: Failed to load config file \"/tmp/rclone.conf\": {canonical}");
+            assert_eq!(sanitize(&config, None, "", &line), line);
+        }
+    }
+
+    #[test]
+    fn sanitize_ignores_url_ports_and_skips_leading_rclone_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let scheme_4010 = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"//127.0.0.1:4010/dav\": unsupported protocol scheme \"\"";
+        assert!(
+            sanitize(&config, None, "", scheme_4010).contains("invalid remote configuration"),
+            "{}",
+            sanitize(&config, None, "", scheme_4010)
+        );
+        let reset_403 = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"http://127.0.0.1:18403/dav/x\": read tcp 127.0.0.1:54012->127.0.0.1:18403: read: connection reset by peer";
+        assert!(
+            sanitize(&config, None, "", reset_403).ends_with("connection reset by peer"),
+            "{}",
+            sanitize(&config, None, "", reset_403)
+        );
+        let reset_cert = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"http://127.0.0.1:18500/certificates/x\": read tcp 127.0.0.1:50000->127.0.0.1:18500: read: connection reset by peer";
+        assert!(
+            sanitize(&config, None, "", reset_cert).ends_with("connection reset by peer"),
+            "{}",
+            sanitize(&config, None, "", reset_cert)
+        );
+
+        let with_notice = b"rclone: 2026/12/24 NOTICE: copy: This remote uses shared client_id\nrclone: 2026/12/24 CRITICAL: Failed to create file system for \"copy:foo\": denied: 403 Forbidden\nFatal: unable to open repository\n";
+        let primary = format_primary_error(&config, "", with_notice, b"", false);
+        assert!(
+            primary.contains("authentication or permission denied"),
+            "{primary}"
+        );
+        assert!(primary.ends_with(VERBOSE_HINT_SUFFIX), "{primary}");
+        assert!(!primary.contains("NOTICE:"), "{primary}");
+        assert_eq!(sanitize(&config, None, "", &primary), primary);
     }
 }

@@ -5271,6 +5271,93 @@ fn bearer_token_command_failure_redacts_command_and_multiline_output() {
     }
 }
 
+#[test]
+fn rclone_dump_env_vars_are_stripped_and_http_403_preserves_cause_and_hint() {
+    let fx = Fixture::new();
+    fx.write(
+        "rclone.conf",
+        "[copy]\ntype = webdav\nurl = https://127.0.0.1:1/dav/URL_SECRET_77\nheaders = X-Api-Key,KEYSECRET99\n",
+    );
+    for (var, val) in [
+        ("RCLONE_DUMP", "headers"),
+        ("RCLONE_DUMP", "requests"),
+        ("RCLONE_DUMP", "auth"),
+        ("RCLONE_DUMP_HEADERS", "true"),
+        ("RCLONE_DUMP_BODIES", "true"),
+        ("RCLONE_VERBOSE", "2"),
+        ("RCLONE_LOG_LEVEL", "DEBUG"),
+    ] {
+        let out = fx
+            .remote()
+            .env(var, val)
+            .args(["-v", "backup", "ls", "--remote"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{var}={val}: {err}");
+        assert!(
+            !err.contains("URL_SECRET_77") && !err.contains("KEYSECRET99"),
+            "{var}={val} leaked backend credentials: {err}"
+        );
+    }
+
+    // Scheme-relative URL with port 4010 must NOT misclassify as auth error.
+    fx.write(
+        "rclone.conf",
+        "[copy]\ntype = webdav\nurl = //127.0.0.1:4010/dav\n",
+    );
+    let bad_scheme = fx
+        .remote()
+        .args(["backup", "ls", "--remote"])
+        .output()
+        .unwrap();
+    let bad_scheme_err = String::from_utf8_lossy(&bad_scheme.stderr);
+    assert_eq!(bad_scheme.status.code(), Some(1), "{bad_scheme_err}");
+    assert!(
+        bad_scheme_err.contains("invalid remote configuration")
+            && !bad_scheme_err.contains("authentication or permission denied"),
+        "misclassified //127.0.0.1:4010/dav: {bad_scheme_err}"
+    );
+
+    assert_upload_http_403_preserves_auth_cause_and_verbose_hint();
+}
+
+fn assert_upload_http_403_preserves_auth_cause_and_verbose_hint() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut sock in listener.incoming().take(8).flatten() {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let fx_up = Fixture::new();
+    fx_up.app("alpha");
+    fx_up.create_at(FIRST_RUN).assert().success();
+    fx_up.write(
+        "rclone.conf",
+        &format!("[copy]\ntype = webdav\nurl = http://127.0.0.1:{port}/dav\n"),
+    );
+    let up = fx_up.remote().args(["backup", "upload"]).output().unwrap();
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    drop(server);
+    let up_err = String::from_utf8_lossy(&up.stderr);
+    assert_eq!(up.status.code(), Some(1), "{up_err}");
+    assert!(
+        up_err.contains("authentication or permission denied"),
+        "missing auth cause after double sanitize: {up_err}"
+    );
+    assert!(
+        up_err.contains("run with -v to see every restic message"),
+        "missing `-v` hint after double sanitize: {up_err}"
+    );
+}
+
 fn assert_webdav_url_redacted(fx: &Fixture, url: &str, forbidden: &[&str]) {
     fx.write(
         "rclone.conf",
