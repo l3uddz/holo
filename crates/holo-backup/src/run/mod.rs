@@ -550,15 +550,20 @@ fn preview(
     if target.is_remote() {
         note!(
             "would stream snapshots directly to {} (no local repository)",
-            target.rclone_path().unwrap_or_default()
+            crate::restic::sanitize(
+                config,
+                None,
+                password,
+                target.rclone_path().unwrap_or_default()
+            )
         );
     } else if let Some(base) = base
-        && preview_local_space(config, base)?
+        && preview_local_space(config, password, base)?
     {
         return Ok(preview_status(&manifest));
     }
     preview_apps(config, password, &resolved.apps, host, live)?;
-    preview_retention(config, target, local_groups, &manifest)?;
+    preview_retention(config, password, target, local_groups, &manifest)?;
     Ok(preview_status(&manifest))
 }
 
@@ -588,7 +593,12 @@ fn preview_apps(
         .transpose()?;
     let mut warned = BTreeSet::new();
     for (app, mode) in jobs {
-        note!("{} ({}): {}", app.name, mode.as_str(), app.source.display());
+        note!(
+            "{} ({}): {}",
+            app.name,
+            mode.as_str(),
+            crate::restic::sanitize(config, None, password, &app.source.display().to_string())
+        );
         for rule in &app.rules.exclude {
             detail!(
                 "exclude {} from {}",
@@ -609,6 +619,7 @@ fn preview_apps(
 
 fn preview_retention(
     config: &Config,
+    password: &str,
     target: &RepoTarget,
     local_groups: &[GroupedRun],
     manifest: &Manifest,
@@ -622,7 +633,10 @@ fn preview_retention(
             rclone::host_path(remote, &manifest.host)?,
             repo::LOCAL_REPO_SUBDIR
         );
-        note!("would copy snapshots to remote repository {path}");
+        note!(
+            "would copy snapshots to remote repository {}",
+            crate::restic::sanitize(config, None, password, &path)
+        );
     }
     if !manifest.healthy() {
         return Ok(());
@@ -688,7 +702,7 @@ fn check_local_free_space(config: &Config, base: &Path) -> Result<()> {
     Ok(())
 }
 
-fn preview_local_space(config: &Config, base: &Path) -> Result<bool> {
+fn preview_local_space(config: &Config, password: &str, base: &Path) -> Result<bool> {
     let free = manifest::free_space(base)?;
     let minimum = config.backup_min_free();
     let created = if base.exists() {
@@ -696,7 +710,11 @@ fn preview_local_space(config: &Config, base: &Path) -> Result<bool> {
     } else {
         " (the run creates it)"
     };
-    note!("{} free at {}{created}", size(free), base.display());
+    note!(
+        "{} free at {}{created}",
+        size(free),
+        crate::restic::sanitize(config, None, password, &base.display().to_string())
+    );
     if minimum > 0 && free < minimum {
         warn!(
             "the run would be skipped: backup_dir has {} free, less than backup_min_free {}",

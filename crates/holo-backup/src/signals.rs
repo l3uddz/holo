@@ -24,6 +24,7 @@ use crate::{proc, stops};
 const WATCHED: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
 const UNLOCK_GRACE: Duration = Duration::from_secs(15);
 const GRACEFUL_RETRY_STEP: Duration = Duration::from_millis(200);
+const GRACEFUL_RESIGNAL_AFTER: Duration = Duration::from_secs(1);
 const DOCKER_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_STEP: Duration = Duration::from_millis(50);
 
@@ -459,17 +460,85 @@ fn wait_for_restic_exit(
     grace: Duration,
     signaled: &mut BTreeSet<String>,
 ) {
-    let deadline = Instant::now() + grace;
-    let mut last_retry = Instant::now();
+    wait_for_restic_exit_with(
+        state,
+        grace,
+        GRACEFUL_RETRY_STEP,
+        GRACEFUL_RESIGNAL_AFTER,
+        signaled,
+        |name| {
+            run_docker_kill(
+                env,
+                &["--signal", "SIGINT", name],
+                Some(state),
+                DOCKER_KILL_TIMEOUT,
+            )
+        },
+    );
+}
+
+fn wait_for_restic_exit_with(
+    state: &State,
+    grace: Duration,
+    retry_step: Duration,
+    resignal_after: Duration,
+    signaled: &mut BTreeSet<String>,
+    mut send_sigint: impl FnMut(&str) -> bool,
+) {
+    let start = Instant::now();
+    let deadline = start + grace;
+    let mut last_retry = start;
+    // Track per-container (first_signaled_at, resignaled) so even a slow-starting
+    // container gets its single follow-up SIGINT after `resignal_after`.
+    let mut tracked: BTreeMap<String, (Instant, bool)> = signaled
+        .iter()
+        .map(|name| (name.clone(), (start, false)))
+        .collect();
     while has_active_graceful_restic(state) && Instant::now() < deadline {
-        if last_retry.elapsed() >= GRACEFUL_RETRY_STEP && has_unsignaled_graceful(state, signaled) {
-            // Retry SIGINT only for containers where dockerd had not created
-            // them yet; never double-signal a container already unlocking.
-            cancel_helpers(env, state, HelperCancel::GracefulInt, Some(signaled));
+        if last_retry.elapsed() >= retry_step && has_unsignaled_graceful(state, signaled) {
+            let before = signaled.len();
+            cancel_helpers_with(
+                state,
+                HelperCancel::GracefulInt,
+                Some(signaled),
+                &mut send_sigint,
+            );
+            if signaled.len() > before {
+                let now = Instant::now();
+                for name in signaled.iter() {
+                    tracked.entry(name.clone()).or_insert((now, false));
+                }
+            }
             last_retry = Instant::now();
+        }
+        let due: Vec<String> = active_graceful_names(state)
+            .into_iter()
+            .filter(|name| {
+                tracked
+                    .get(name)
+                    .is_some_and(|&(at, done)| !done && at.elapsed() >= resignal_after)
+            })
+            .collect();
+        for name in due {
+            // Re-deliver SIGINT once in case the first SIGINT landed in the
+            // brief PID-1 exec window before Go's runtime installed its handler.
+            let _ = send_sigint(&name);
+            if let Some(entry) = tracked.get_mut(&name) {
+                entry.1 = true;
+            }
         }
         std::thread::sleep(POLL_STEP);
     }
+}
+
+fn active_graceful_names(state: &State) -> Vec<String> {
+    state.children.lock().map_or_default(|children| {
+        children
+            .iter()
+            .filter(|(_, helper)| helper.graceful)
+            .map(|(name, _)| name.clone())
+            .collect()
+    })
 }
 
 fn has_unsignaled_graceful(state: &State, signaled: &BTreeSet<String>) -> bool {
@@ -1009,5 +1078,49 @@ mod tests {
             "stalled docker kill waited {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn wait_for_restic_exit_resends_sigint_once_when_first_signal_was_ignored() {
+        let state = Arc::new(State::default());
+        state.children.lock().unwrap().insert(
+            "holo-helper-exec-race".to_owned(),
+            TrackedHelper {
+                pid: 424_242,
+                graceful: true,
+            },
+        );
+        let mut signaled = BTreeSet::new();
+        let mut calls = 0usize;
+        // First SIGINT succeeds during the PID-1 exec window, but helper keeps running.
+        cancel_helpers_with(
+            &state,
+            HelperCancel::GracefulInt,
+            Some(&mut signaled),
+            |_| {
+                calls += 1;
+                true
+            },
+        );
+        assert!(signaled.contains("holo-helper-exec-race"));
+        assert_eq!(calls, 1);
+
+        let clear_state = Arc::clone(&state);
+        wait_for_restic_exit_with(
+            &state,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+            &mut signaled,
+            |name| {
+                assert_eq!(name, "holo-helper-exec-race");
+                calls += 1;
+                // Second SIGINT reaches Restic and causes clean exit before grace expires.
+                clear_state.children.lock().unwrap().remove(name);
+                true
+            },
+        );
+        assert_eq!(calls, 2);
+        assert!(!has_active_graceful_restic(&state));
     }
 }

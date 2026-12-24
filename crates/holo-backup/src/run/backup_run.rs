@@ -267,7 +267,11 @@ impl BackupRun<'_> {
         let restart_res = stopped.map_or(Ok(()), |mut s| s.start());
         let helper_out = match (outcome, restart_res) {
             (Ok(out), Ok(())) => out,
-            (Err(err), Ok(())) => return handle_helper_error(self.target, archive, &err),
+            (Err(err), Ok(())) => {
+                let res = handle_helper_error(self.target, archive, &err)?;
+                self.forget_stray_app_snapshots(host_name, run_time, app)?;
+                return Ok(res);
+            }
             (Ok(_), Err(start_err)) => {
                 record_app_failure(archive, "restart", &start_err);
                 return Err(start_err);
@@ -345,14 +349,6 @@ impl BackupRun<'_> {
         let app_root = format!("/apps/{}", app.name);
         if out.result.exit_code == EXIT_INCOMPLETE_BACKUP {
             if !restic::only_vanished_below_root(&out.result.errors, &app_root) {
-                if let Err(forget_err) = self.forget_partial_app(out.result.snapshot_id.as_deref())
-                {
-                    return Err(anyhow::anyhow!(
-                        "app {} had read errors (exit 3) and partial snapshot could not be \
-                         removed ({forget_err:#}); aborting run without publishing",
-                        app.name
-                    ));
-                }
                 let detail_err = describe_exit3_error(
                     self.config,
                     self.restic,
@@ -360,6 +356,14 @@ impl BackupRun<'_> {
                     &app.source,
                     &out.result.errors,
                 );
+                if let Err(forget_err) = self.forget_partial_app(out.result.snapshot_id.as_deref())
+                {
+                    return Err(anyhow::anyhow!(
+                        "app {} failed ({detail_err}) and partial snapshot could not be \
+                         removed ({forget_err:#}); aborting run without publishing",
+                        app.name
+                    ));
+                }
                 record_app_failure(archive, "backup", &anyhow::anyhow!("{detail_err}"));
                 return Ok(false);
             }
@@ -397,28 +401,8 @@ impl BackupRun<'_> {
                 .enforce_mutable_exclusions(app, host_name, run_time, &app_root, &snap_id, archive)
             {
                 Ok(rewrote) => rewrote,
-                Err(RewriteFailure::BeforeRewrite(err)) => {
-                    self.interrupt.check()?;
-                    if let Err(forget_err) = self.forget_partial_app(Some(&snap_id)) {
-                        return Err(anyhow::anyhow!(
-                            "app {} exclusion cleanup failed ({err:#}) and tainted snapshot \
-                             {snap_id} could not be removed ({forget_err:#}); aborting run \
-                             without publishing",
-                            app.name
-                        ));
-                    }
-                    archive.snapshot_id = None;
-                    archive.canonical_id = None;
-                    record_app_failure(archive, "exclude rewrite", &err);
-                    return Ok(true);
-                }
-                Err(RewriteFailure::AfterRewrite(err)) => {
-                    self.interrupt.check()?;
-                    return Err(anyhow::anyhow!(
-                        "app {} exclusion rewrite could not confirm the updated snapshot \
-                         ({err:#}); aborting run without publishing",
-                        app.name
-                    ));
+                Err(failure) => {
+                    return self.handle_rewrite_failure(app, &snap_id, archive, failure);
                 }
             }
         };
@@ -429,6 +413,51 @@ impl BackupRun<'_> {
             size(archive.bytes_read)
         );
         Ok(rewrote)
+    }
+
+    fn handle_rewrite_failure(
+        &self,
+        app: &App,
+        orig_snap_id: &str,
+        archive: &mut Archive,
+        failure: RewriteFailure,
+    ) -> Result<bool> {
+        self.interrupt.check()?;
+        let mask = |err: &anyhow::Error| {
+            restic::sanitize(
+                self.config,
+                None,
+                self.restic.password(),
+                &format!("{err:#}"),
+            )
+        };
+        let (bad_id, masked_err, label) = match failure {
+            RewriteFailure::BeforeRewrite(err) => (orig_snap_id.to_owned(), mask(&err), "cleanup"),
+            RewriteFailure::RemainingExcludes { snap_id, err } => {
+                (snap_id, mask(&err), "verification")
+            }
+            RewriteFailure::AfterRewrite(err) => {
+                return Err(anyhow::anyhow!(
+                    "app {} exclusion rewrite could not confirm the updated snapshot \
+                     ({}); aborting run without publishing",
+                    app.name,
+                    mask(&err)
+                ));
+            }
+        };
+        if let Err(forget_err) = self.forget_partial_app(Some(&bad_id)) {
+            return Err(anyhow::anyhow!(
+                "app {} exclusion {label} failed ({masked_err}) and tainted snapshot \
+                 {bad_id} could not be removed ({}); aborting run \
+                 without publishing",
+                app.name,
+                mask(&forget_err)
+            ));
+        }
+        archive.snapshot_id = None;
+        archive.canonical_id = None;
+        record_app_failure(archive, "exclude rewrite", &anyhow::anyhow!("{masked_err}"));
+        Ok(true)
     }
 
     fn enforce_mutable_exclusions(
@@ -453,6 +482,11 @@ impl BackupRun<'_> {
             .map_err(RewriteFailure::BeforeRewrite)?;
         let raced = exclude_walk::find_raced_excludes(app_root, &nodes, &matcher)
             .map_err(RewriteFailure::BeforeRewrite)?;
+        for special_path in &raced.special_warnings {
+            let rewritten = rewrite_app_path(special_path, app_root, &app.source);
+            let masked = restic::sanitize(self.config, None, self.restic.password(), &rewritten);
+            warn!("skip special file {masked}");
+        }
         archive.warnings += raced.warnings;
         if raced.patterns.is_empty() {
             return Ok(false);
@@ -470,6 +504,24 @@ impl BackupRun<'_> {
                 self.interrupt,
             )
             .map_err(RewriteFailure::BeforeRewrite)?;
+        let updated = self.find_rewritten_app(app, host_name, run_time)?;
+        self.verify_rewritten_tree(app, app_root, snap_id, &updated.snapshot.id, &matcher)?;
+        archive.snapshot_id = Some(updated.snapshot.id.clone());
+        archive.canonical_id = Some(updated.snapshot.canonical_id().to_owned());
+        if let Some(summary) = &updated.snapshot.summary {
+            archive.size = summary.data_added_packed;
+            archive.bytes_read = summary.total_bytes_processed;
+            archive.files = summary.total_files_processed;
+        }
+        Ok(true)
+    }
+
+    fn find_rewritten_app(
+        &self,
+        app: &App,
+        host_name: &str,
+        run_time: &str,
+    ) -> std::result::Result<repo::AppSnapshot, RewriteFailure> {
         let snaps = self
             .restic
             .snapshots(
@@ -480,13 +532,12 @@ impl BackupRun<'_> {
             )
             .map_err(RewriteFailure::AfterRewrite)?
             .unwrap_or_default();
-        let grouped = repo::group_snapshots(snaps);
-        let updated = grouped
-            .iter()
+        repo::group_snapshots(snaps)
+            .into_iter()
             .find(|g| g.host == host_name && g.time == run_time)
             .and_then(|g| {
                 g.apps
-                    .iter()
+                    .into_iter()
                     .find(|a| a.app == app.name && a.stack == app.stack)
             })
             .ok_or_else(|| {
@@ -494,15 +545,74 @@ impl BackupRun<'_> {
                     "rewritten snapshot for {} was not found in repository",
                     app.name
                 ))
+            })
+    }
+
+    /// Re-checks the rewritten snapshot's tree before publication: non-UTF-8
+    /// paths replaced with U+FFFD in `restic ls --json` can make `restic rewrite`
+    /// exit 0 without removing the excluded entry.
+    fn verify_rewritten_tree(
+        &self,
+        app: &App,
+        app_root: &str,
+        orig_snap_id: &str,
+        new_snap_id: &str,
+        matcher: &ignore::gitignore::Gitignore,
+    ) -> std::result::Result<(), RewriteFailure> {
+        let verified_nodes = self
+            .restic
+            .ls(
+                self.config,
+                &self.target.restic_arg(),
+                new_snap_id,
+                Some(self.interrupt),
+            )
+            .map_err(RewriteFailure::AfterRewrite)?;
+        let remaining = exclude_walk::find_raced_excludes(app_root, &verified_nodes, matcher)
+            .map_err(|err| RewriteFailure::RemainingExcludes {
+                snap_id: new_snap_id.to_owned(),
+                err,
             })?;
-        archive.snapshot_id = Some(updated.snapshot.id.clone());
-        archive.canonical_id = Some(updated.snapshot.canonical_id().to_owned());
-        if let Some(summary) = &updated.snapshot.summary {
-            archive.size = summary.data_added_packed;
-            archive.bytes_read = summary.total_bytes_processed;
-            archive.files = summary.total_files_processed;
+        if new_snap_id == orig_snap_id || !remaining.patterns.is_empty() {
+            return Err(RewriteFailure::RemainingExcludes {
+                snap_id: new_snap_id.to_owned(),
+                err: anyhow::anyhow!(
+                    "excluded or special entries still remain after restic rewrite for {} \
+                     (for example, a raced non-UTF-8 filename that cannot be matched)",
+                    app.name
+                ),
+            });
         }
-        Ok(true)
+        Ok(())
+    }
+
+    fn forget_stray_app_snapshots(&self, host_name: &str, run_time: &str, app: &App) -> Result<()> {
+        let Some(snaps) = self.restic.snapshots(
+            self.config,
+            &self.target.restic_arg(),
+            Some(self.interrupt),
+            None,
+        )?
+        else {
+            return Ok(());
+        };
+        let stray_ids: Vec<String> = repo::group_snapshots(snaps)
+            .into_iter()
+            .filter(|g| g.host == host_name && g.time == run_time)
+            .flat_map(|g| g.apps)
+            .filter(|a| a.app == app.name && a.stack == app.stack)
+            .map(|a| a.snapshot.id)
+            .collect();
+        if !stray_ids.is_empty() {
+            self.restic.forget(
+                self.config,
+                &self.target.restic_arg(),
+                &stray_ids,
+                None,
+                self.interrupt,
+            )?;
+        }
+        Ok(())
     }
 
     fn forget_partial_app(&self, snap_id: Option<&str>) -> Result<()> {
@@ -521,6 +631,7 @@ impl BackupRun<'_> {
 
 enum RewriteFailure {
     BeforeRewrite(anyhow::Error),
+    RemainingExcludes { snap_id: String, err: anyhow::Error },
     AfterRewrite(anyhow::Error),
 }
 

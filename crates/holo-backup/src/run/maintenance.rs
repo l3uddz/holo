@@ -218,7 +218,14 @@ pub(crate) fn sync_local_to_remote(
     };
 
     let local_runs: Vec<RepoRun> = local_groups.iter().map(GroupedRun::to_repo_run).collect();
-    let confirmed_remote = confirmed_remote_runs(&local_groups, &remote_groups);
+    let confirmed_remote = confirmed_remote_runs(
+        restic,
+        config,
+        &local_arg,
+        &local_groups,
+        &remote_groups,
+        Some(interrupt),
+    )?;
     let sync_plan =
         retention::plan_remote_uploads(&local_runs, &confirmed_remote, host, policy, &tz)?;
     let was_remote_pending = if sync_plan.uploads.is_empty() {
@@ -329,7 +336,15 @@ fn copy_pending_runs(
         let remote_run = remote_groups
             .iter()
             .find(|g| g.host == host && g.time == *run_time);
-        if repo::classify_upload(local_run, remote_run) == UploadPlace::Synced {
+        if classify_upload_accurate(
+            restic,
+            config,
+            local_arg,
+            local_run,
+            remote_run,
+            Some(interrupt),
+        )? == UploadPlace::Synced
+        {
             protected_local.remove(run_time);
             continue;
         }
@@ -388,8 +403,14 @@ fn copy_one_run(
             local_run.time
         )
     })?;
-    let authorized_apps =
-        authorized_app_snapshots(restic, config, local_arg, local_run, &cfg.id, interrupt)?;
+    let authorized_apps = authorized_app_snapshots(
+        restic,
+        config,
+        local_arg,
+        local_run,
+        &cfg.id,
+        Some(interrupt),
+    )?;
     let missing_apps: Vec<String> = authorized_apps
         .iter()
         .filter(|app| remote_run.is_none_or(|rem| !repo::app_present_in(app, rem)))
@@ -445,22 +466,47 @@ fn copy_one_run(
     Ok(final_groups)
 }
 
+/// Classifies upload status for `local_run` against `remote_run` using the
+/// fast tag path when `local_run.apps.len()` matches `complete_apps`, and
+/// falling back to `/manifest.toml` when extra orphan app snapshots exist locally
+/// so planning, copying, confirmation, and `ls --all` always agree.
+pub(crate) fn classify_upload_accurate(
+    restic: &Restic,
+    config: &Config,
+    local_arg: &str,
+    local_run: &GroupedRun,
+    remote_run: Option<&GroupedRun>,
+    interrupt: Option<&Interrupt>,
+) -> Result<UploadPlace> {
+    let needs_manifest = local_run.config.is_some()
+        && local_run.config_tags.as_ref().is_some_and(|tags| {
+            tags.complete_apps > 0 && local_run.apps.len() != tags.complete_apps
+        });
+    if !needs_manifest {
+        return Ok(repo::classify_upload(local_run, remote_run));
+    }
+    let Some(cfg) = local_run.config.as_ref() else {
+        return Ok(repo::classify_upload(local_run, remote_run));
+    };
+    let authorized =
+        authorized_app_snapshots(restic, config, local_arg, local_run, &cfg.id, interrupt)?;
+    Ok(repo::classify_upload_apps(
+        local_run,
+        remote_run,
+        &authorized,
+    ))
+}
+
 fn authorized_app_snapshots<'a>(
     restic: &Restic,
     config: &Config,
     local_arg: &str,
     local_run: &'a GroupedRun,
     cfg_snap_id: &str,
-    interrupt: &Interrupt,
+    interrupt: Option<&Interrupt>,
 ) -> Result<Vec<&'a AppSnapshot>> {
     let raw = restic
-        .dump(
-            config,
-            local_arg,
-            cfg_snap_id,
-            "/manifest.toml",
-            Some(interrupt),
-        )
+        .dump(config, local_arg, cfg_snap_id, "/manifest.toml", interrupt)
         .with_context(|| format!("read manifest.toml for local run {}", local_run.time))?;
     let text = std::str::from_utf8(&raw).context("local manifest.toml is not UTF-8")?;
     let manifest = Manifest::parse(text)?;
@@ -538,30 +584,42 @@ pub(crate) fn apply_expiry_and_prune(
 
 /// Filters `remote_groups` down to remote runs that are genuinely confirmed:
 /// published (`is_published()`) and, whenever a local run exists with the same
-/// `(host, time)`, verified by `classify_upload == UploadPlace::Synced`
-/// (canonical IDs + tags for config and every completed app).
+/// `(host, time)`, verified via [`classify_upload_accurate`] to equal
+/// `UploadPlace::Synced`.
 fn confirmed_remote_runs(
+    restic: &Restic,
+    config: &Config,
+    local_arg: &str,
     local_groups: &[GroupedRun],
     remote_groups: &[GroupedRun],
-) -> Vec<RepoRun> {
-    remote_groups
-        .iter()
-        .filter(|remote_run| {
-            if !remote_run.is_published() {
-                return false;
+    interrupt: Option<&Interrupt>,
+) -> Result<Vec<RepoRun>> {
+    let mut confirmed = Vec::new();
+    for remote_run in remote_groups {
+        if !remote_run.is_published() {
+            continue;
+        }
+        let synced = match local_groups
+            .iter()
+            .find(|local| local.host == remote_run.host && local.time == remote_run.time)
+        {
+            Some(local_run) => {
+                classify_upload_accurate(
+                    restic,
+                    config,
+                    local_arg,
+                    local_run,
+                    Some(remote_run),
+                    interrupt,
+                )? == UploadPlace::Synced
             }
-            match local_groups
-                .iter()
-                .find(|local| local.host == remote_run.host && local.time == remote_run.time)
-            {
-                Some(local_run) => {
-                    repo::classify_upload(local_run, Some(remote_run)) == UploadPlace::Synced
-                }
-                None => true,
-            }
-        })
-        .map(GroupedRun::to_repo_run)
-        .collect()
+            None => true,
+        };
+        if synced {
+            confirmed.push(remote_run.to_repo_run());
+        }
+    }
+    Ok(confirmed)
 }
 
 fn collect_expiry_ids(

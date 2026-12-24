@@ -19,6 +19,7 @@ use crate::restic::LsNode;
 pub(crate) struct ExcludeWalk {
     pub patterns: Vec<String>,
     pub warnings: u64,
+    pub special_warnings: Vec<String>,
     pub interrupted: bool,
 }
 
@@ -75,6 +76,7 @@ fn walk_dir(
         Err(err) => return Err(err),
     };
     let mut preserved_names: Vec<String> = Vec::new();
+    let mut non_utf8_preserved: Vec<Vec<u8>> = Vec::new();
     let mut excluded_entries: Vec<ExcludedEntry> = Vec::new();
     let mut subdirs: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
     classify_entries(
@@ -84,13 +86,27 @@ fn walk_dir(
         exclude,
         mounts,
         &mut preserved_names,
+        &mut non_utf8_preserved,
         &mut excluded_entries,
         &mut subdirs,
         walk,
     )?;
-    emit_excluded(root, escaped_dir, &excluded_entries, &preserved_names, walk)?;
+    emit_excluded(
+        root,
+        escaped_dir,
+        &excluded_entries,
+        &preserved_names,
+        &non_utf8_preserved,
+        walk,
+    )?;
     for (subdir, name) in subdirs {
-        let child_escaped = extend_escaped_dir(escaped_dir, &name, &preserved_names, &subdir);
+        let child_escaped = extend_escaped_dir(
+            escaped_dir,
+            &name,
+            &preserved_names,
+            &non_utf8_preserved,
+            &subdir,
+        );
         walk_dir(
             root,
             &subdir,
@@ -148,6 +164,7 @@ fn classify_entries(
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     preserved_names: &mut Vec<String>,
+    non_utf8_preserved: &mut Vec<Vec<u8>>,
     excluded_entries: &mut Vec<ExcludedEntry>,
     subdirs: &mut Vec<(PathBuf, std::ffi::OsString)>,
     walk: &mut ExcludeWalk,
@@ -162,6 +179,7 @@ fn classify_entries(
             mounted,
             ignored,
             preserved_names,
+            non_utf8_preserved,
             excluded_entries,
             walk,
         ) {
@@ -170,9 +188,7 @@ fn classify_entries(
         if snapshot {
             check_snapshot_inode(&child.path, is_dir, entry_inode(&child.path, &child.meta))?;
         }
-        if let Some(name) = child.name.to_str() {
-            preserved_names.push(name.to_owned());
-        }
+        record_preserved_name(&child.name, preserved_names, non_utf8_preserved);
         if is_dir {
             subdirs.push((child.path, child.name));
         }
@@ -180,11 +196,24 @@ fn classify_entries(
     Ok(())
 }
 
+fn record_preserved_name(
+    name: &std::ffi::OsStr,
+    preserved_names: &mut Vec<String>,
+    non_utf8_preserved: &mut Vec<Vec<u8>>,
+) {
+    use std::os::unix::ffi::OsStrExt as _;
+    match name.to_str() {
+        Some(text) => preserved_names.push(text.to_owned()),
+        None => non_utf8_preserved.push(name.as_bytes().to_vec()),
+    }
+}
+
 fn handle_special_or_excluded(
     child: &DirChild,
     mounted: bool,
     ignored: bool,
     preserved_names: &mut Vec<String>,
+    non_utf8_preserved: &mut Vec<Vec<u8>>,
     excluded_entries: &mut Vec<ExcludedEntry>,
     walk: &mut ExcludeWalk,
 ) -> bool {
@@ -192,10 +221,8 @@ fn handle_special_or_excluded(
     if mounted {
         warn!("skip mount point {}", child.path.display());
         walk.warnings += 1;
-        if ty.is_dir()
-            && let Some(name) = child.name.to_str()
-        {
-            preserved_names.push(name.to_owned());
+        if ty.is_dir() {
+            record_preserved_name(&child.name, preserved_names, non_utf8_preserved);
         }
         excluded_entries.push(ExcludedEntry {
             path: child.path.clone(),
@@ -205,10 +232,8 @@ fn handle_special_or_excluded(
         return true;
     }
     if ignored {
-        if ty.is_dir()
-            && let Some(name) = child.name.to_str()
-        {
-            preserved_names.push(name.to_owned());
+        if ty.is_dir() {
+            record_preserved_name(&child.name, preserved_names, non_utf8_preserved);
         }
         excluded_entries.push(ExcludedEntry {
             path: child.path.clone(),
@@ -237,6 +262,7 @@ fn emit_excluded(
     escaped_parent: &std::result::Result<String, String>,
     excluded: &[ExcludedEntry],
     preserved_siblings: &[String],
+    non_utf8_preserved: &[Vec<u8>],
     walk: &mut ExcludeWalk,
 ) -> Result<()> {
     if excluded.is_empty() {
@@ -258,7 +284,7 @@ fn emit_excluded(
                 entry.path.display()
             )
         })?;
-        let comp = escape_component(name, preserved_siblings, &entry.path)?;
+        let comp = escape_component(name, preserved_siblings, non_utf8_preserved, &entry.path)?;
         let pattern = if entry.keep_dir_empty {
             format!("{parent_escaped}/{comp}/*")
         } else {
@@ -395,7 +421,7 @@ fn classify_raced_node<'a>(
         false
     } else if is_special {
         if node.kind != "socket" {
-            warn!("skip special file {}", node.path);
+            walk.special_warnings.push(node.path.clone());
             walk.warnings += 1;
         }
         raced.push((node, name, false));
@@ -420,7 +446,7 @@ fn emit_raced_patterns(
         Err(reason) => anyhow::bail!("{reason}"),
     };
     for &(node, name, keep_dir_empty) in raced {
-        let comp = escape_component(name, kept_siblings, Path::new(&node.path))?;
+        let comp = escape_component(name, kept_siblings, &[], Path::new(&node.path))?;
         let pattern = if keep_dir_empty {
             format!("{parent_escaped}/{comp}/*")
         } else {
@@ -470,7 +496,8 @@ fn escape_path_fallback(text: &str) -> std::result::Result<String, String> {
     let leading = text.starts_with('/');
     let mut parts = Vec::new();
     for seg in text.split('/').filter(|s| !s.is_empty()) {
-        let escaped = escape_component(seg, &[], Path::new(text)).map_err(|e| format!("{e:#}"))?;
+        let escaped =
+            escape_component(seg, &[], &[], Path::new(text)).map_err(|e| format!("{e:#}"))?;
         parts.push(escaped);
     }
     let joined = parts.join("/");
@@ -485,6 +512,7 @@ fn extend_escaped_dir(
     parent: &std::result::Result<String, String>,
     name: &std::ffi::OsStr,
     kept_siblings: &[String],
+    non_utf8_preserved: &[Vec<u8>],
     full_path: &Path,
 ) -> std::result::Result<String, String> {
     let Some(name_str) = name.to_str() else {
@@ -493,13 +521,29 @@ fn extend_escaped_dir(
             full_path.display()
         ));
     };
-    extend_escaped_str(parent, name_str, kept_siblings, full_path)
+    extend_escaped_str_with_raw(
+        parent,
+        name_str,
+        kept_siblings,
+        non_utf8_preserved,
+        full_path,
+    )
 }
 
 fn extend_escaped_str(
     parent: &std::result::Result<String, String>,
     name: &str,
     kept_siblings: &[String],
+    full_path: &Path,
+) -> std::result::Result<String, String> {
+    extend_escaped_str_with_raw(parent, name, kept_siblings, &[], full_path)
+}
+
+fn extend_escaped_str_with_raw(
+    parent: &std::result::Result<String, String>,
+    name: &str,
+    kept_siblings: &[String],
+    non_utf8_preserved: &[Vec<u8>],
     full_path: &Path,
 ) -> std::result::Result<String, String> {
     let parent = match parent {
@@ -515,7 +559,8 @@ fn extend_escaped_str(
     } else {
         Vec::new()
     };
-    let comp = escape_component(name, &others, full_path).map_err(|e| format!("{e:#}"))?;
+    let comp = escape_component(name, &others, non_utf8_preserved, full_path)
+        .map_err(|e| format!("{e:#}"))?;
     Ok(format!("{parent}/{comp}"))
 }
 
@@ -551,7 +596,12 @@ fn push_escaped_char(out: &mut String, ch: char) {
 ///   sibling collides at that position). For names with multiple newlines, each
 ///   colliding sibling is blocked at a newline index where that sibling holds a
 ///   non-newline character.
-fn escape_component(name: &str, preserved_siblings: &[String], full_path: &Path) -> Result<String> {
+fn escape_component(
+    name: &str,
+    preserved_siblings: &[String],
+    non_utf8_preserved: &[Vec<u8>],
+    full_path: &Path,
+) -> Result<String> {
     if !name.contains('\n') {
         return Ok(escape_plain_str(name));
     }
@@ -561,6 +611,17 @@ fn escape_component(name: &str, preserved_siblings: &[String], full_path: &Path)
         .enumerate()
         .filter_map(|(idx, &ch)| (ch == '\n').then_some(idx))
         .collect();
+    // Guard against matching a preserved non-UTF-8 sibling via `?` / `[^...]`.
+    // Go's `filepath.Match` decodes each invalid byte via `utf8.DecodeRuneInString`
+    // (1 byte -> U+FFFD), so use `go_runes` rather than Rust's maximal-subpart lossy decode.
+    for raw in non_utf8_preserved {
+        let runes = go_runes(raw);
+        ensure!(
+            !matches_ignoring_newlines(&target, &runes),
+            "cannot disambiguate excluded path {} containing a newline from a non-UTF-8 sibling",
+            full_path.display()
+        );
+    }
     let colliding: Vec<Vec<char>> = preserved_siblings
         .iter()
         .filter(|sib| sib.as_str() != name)
@@ -589,6 +650,28 @@ fn escape_component(name: &str, preserved_siblings: &[String], full_path: &Path)
         }
     }
     Ok(out)
+}
+
+fn go_runes(mut bytes: &[u8]) -> Vec<char> {
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                out.extend(valid.chars());
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if let Ok(prefix) = std::str::from_utf8(&bytes[..valid_len]) {
+                    out.extend(prefix.chars());
+                }
+                out.push('\u{FFFD}');
+                // Go's utf8.DecodeRuneInString advances 1 byte on any invalid sequence.
+                bytes = &bytes[valid_len + 1..];
+            }
+        }
+    }
+    out
 }
 
 fn matches_ignoring_newlines(target: &[char], candidate: &[char]) -> bool {
@@ -847,5 +930,34 @@ mod tests {
             "{:?}",
             walk.patterns
         );
+    }
+
+    #[test]
+    fn refuses_newline_wildcard_that_could_match_non_utf8_preserved_sibling() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a\nb"), b"drop").unwrap();
+        fs::write(root.join(OsStr::from_bytes(b"a\xffb")), b"keep").unwrap();
+
+        let rules = matcher(["a[[:space:]]b"]).unwrap();
+        let err = walk_excludes(root, false, &rules, &HashSet::new(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-UTF-8 sibling"), "{err}");
+
+        // Also catch incomplete multi-byte UTF-8 prefixes where Go advances 1 byte per rune.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path();
+        fs::write(root2.join("a\n\nb"), b"drop").unwrap();
+        fs::write(root2.join(OsStr::from_bytes(b"a\xe2\x82b")), b"keep").unwrap();
+
+        let rules2 = matcher(["a[[:space:]][[:space:]]b"]).unwrap();
+        let err2 = walk_excludes(root2, false, &rules2, &HashSet::new(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("non-UTF-8 sibling"), "{err2}");
     }
 }

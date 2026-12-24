@@ -215,18 +215,28 @@ pub(crate) fn run_backup() -> Result<ExitCode> {
     Err(anyhow::Error::new(err).context("exec restic inside backup helper"))
 }
 
-/// Debug-only hook to create a file strictly between pre-walk and `restic`
-/// scanning so mutable-source race tests are 100% deterministic.
+/// Debug-only hook to create a file or FIFO strictly between pre-walk and
+/// `restic` scanning so mutable-source race tests are 100% deterministic.
 #[cfg(debug_assertions)]
 fn inject_test_race_entry(walk_root: &Path) -> Result<()> {
-    if let Ok(spec) = std::env::var("HOLO_TEST_RACE_FILE")
-        && let Some((rel, body)) = spec.split_once(':')
-    {
-        let target = walk_root.join(rel);
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(spec) = std::env::var_os("HOLO_TEST_RACE_FILE") else {
+        return Ok(());
+    };
+    let raw = spec.as_bytes();
+    if let Some(fifo_rel) = raw.strip_prefix(b"fifo:") {
+        let target = walk_root.join(OsStr::from_bytes(fifo_rel));
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&target, body)?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &target, rustix::fs::Mode::RUSR)?;
+    } else if let Some(sep) = raw.iter().position(|&b| b == b':') {
+        let target = walk_root.join(OsStr::from_bytes(&raw[..sep]));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, &raw[sep + 1..])?;
     }
     Ok(())
 }

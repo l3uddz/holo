@@ -16,7 +16,9 @@ use crate::rclone;
 use crate::repo::{self, GroupedRun, RepoTarget, UploadPlace};
 use crate::restic::Restic;
 use crate::retention::{self, RemotePolicy, RepoRun};
-use crate::run::maintenance::{apply_expiry_and_prune, sync_local_to_remote};
+use crate::run::maintenance::{
+    apply_expiry_and_prune, classify_upload_accurate, sync_local_to_remote,
+};
 use crate::run::{state, warn_leftover_local};
 use crate::signals::Interrupt;
 use crate::table;
@@ -291,23 +293,28 @@ fn ls_all(config: &Config, host: &str, json: bool) -> Result<ExitCode> {
         .collect();
     times.sort_by(|a, b| b.cmp(a));
 
-    let rows: Vec<LsRow> = times
-        .into_iter()
-        .filter_map(
-            |time| match (local_by_time.get(&time), remote_by_time.get(&time)) {
-                (Some(local), remote) => {
-                    let place = match repo::classify_upload(local, remote) {
-                        UploadPlace::LocalOnly => "local",
-                        UploadPlace::Synced => "local+remote",
-                        UploadPlace::RemoteIncomplete => "local+remote(incomplete)",
-                    };
-                    Some(LsRow::from_group(local, place))
-                }
-                (None, Some(remote)) => Some(LsRow::from_group(remote, "remote")),
-                (None, None) => None,
-            },
-        )
-        .collect();
+    let local_arg = local_target.as_ref().map(RepoTarget::restic_arg);
+    let mut rows = Vec::new();
+    for time in times {
+        match (local_by_time.get(&time), remote_by_time.get(&time)) {
+            (Some(local), remote) => {
+                let upload_place = match local_arg.as_deref() {
+                    Some(arg) => {
+                        classify_upload_accurate(&restic, config, arg, local, remote, None)?
+                    }
+                    None => repo::classify_upload(local, remote),
+                };
+                let place = match upload_place {
+                    UploadPlace::LocalOnly => "local",
+                    UploadPlace::Synced => "local+remote",
+                    UploadPlace::RemoteIncomplete => "local+remote(incomplete)",
+                };
+                rows.push(LsRow::from_group(local, place));
+            }
+            (None, Some(remote)) => rows.push(LsRow::from_group(remote, "remote")),
+            (None, None) => {}
+        }
+    }
     write_ls_output(&rows, true, None, json)?;
     Ok(ExitCode::SUCCESS)
 }

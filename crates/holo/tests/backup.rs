@@ -2152,13 +2152,16 @@ fn archive_by_name<'a>(show: &'a serde_json::Value, name: &str) -> &'a serde_jso
 
 #[test]
 fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
-    use std::os::unix::fs::MetadataExt as _;
-
     let fx = Fixture::new();
     fx.app("alpha");
-    // Stack file with 0660 mode and distinct atime/mtime + unreadable file containing secrets.
+    // Stack file, subdirectory, and symlink with distinct atime/mtime +
+    // unreadable file containing secrets.
     fx.write("stack/alpha/shared.cfg", "mode-check\n");
     let shared = fx.path("stack/alpha/shared.cfg");
+    let sub_dir = fx.path("stack/alpha/timed_dir");
+    let link_path = fx.path("stack/alpha/timed_link");
+    fs::create_dir(&sub_dir).unwrap();
+    std::os::unix::fs::symlink("shared.cfg", &link_path).unwrap();
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o660)).unwrap();
     let access_ts = rustix::fs::Timespec {
         tv_sec: 1_700_000_000,
@@ -2168,16 +2171,19 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
         tv_sec: 1_710_000_000,
         tv_nsec: 0,
     };
-    rustix::fs::utimensat(
-        rustix::fs::CWD,
-        &shared,
-        &rustix::fs::Timestamps {
-            last_access: access_ts,
-            last_modification: modify_ts,
-        },
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .unwrap();
+    let stamped = rustix::fs::Timestamps {
+        last_access: access_ts,
+        last_modification: modify_ts,
+    };
+    for p in [&shared, &link_path, &sub_dir] {
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            p,
+            &stamped,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+    }
 
     let secret_file = fx.path(&format!(
         "stack/alpha/sample-secret-value-{RESTIC_PASS}.txt"
@@ -2199,16 +2205,14 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
     );
     assert!(!create_stderr.contains(RESTIC_PASS), "{create_stderr}");
 
-    // Restoring stack must preserve 0660 mode and both atime and mtime.
+    // Restoring stack must preserve 0660 mode and both atime and mtime for
+    // regular files, directories, and symlinks.
     fs::remove_dir_all(fx.path("stack")).unwrap();
     fx.holo()
         .args(["restore", FIRST_RUN, "--config", "--overwrite-config"])
         .assert()
         .success();
-    let restored_meta = fs::metadata(&shared).unwrap();
-    assert_eq!(restored_meta.permissions().mode() & 0o777, 0o660);
-    assert_eq!(restored_meta.atime(), 1_700_000_000);
-    assert_eq!(restored_meta.mtime(), 1_710_000_000);
+    assert_stack_metadata_preserved(&shared, &sub_dir, &link_path);
 
     // Rotate TOKEN and fail ONLY `dump ... /config/env.toml`: `backup show` must fail closed.
     fx.write(
@@ -2232,6 +2236,18 @@ fn skipped_stack_masks_secrets_show_fails_closed_and_stack_modes_persist() {
         !String::from_utf8_lossy(&show_fail.stdout).contains("sample-secret-value"),
         "show leaked secret on failed env.toml dump"
     );
+}
+
+fn assert_stack_metadata_preserved(shared: &Path, sub_dir: &Path, link_path: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let restored_meta = fs::metadata(shared).unwrap();
+    assert_eq!(restored_meta.permissions().mode() & 0o777, 0o660);
+    for (label, p) in [("file", shared), ("dir", sub_dir), ("symlink", link_path)] {
+        let meta = fs::symlink_metadata(p).unwrap();
+        assert_eq!(meta.atime(), 1_700_000_000, "{label} atime");
+        assert_eq!(meta.mtime(), 1_710_000_000, "{label} mtime");
+    }
 }
 
 #[test]
@@ -2494,12 +2510,16 @@ fn dry_run_and_rclone_probe_mask_stored_and_env_only_secrets() {
     let fx = Fixture::new();
     fx.app("alpha");
 
-    // Dry-run masks env-only RESTIC_PASSWORD even when absent from env.toml.
+    // Dry-run masks env-only RESTIC_PASSWORD in BOTH --exclude and data_dir paths.
     let env_only_pw = "env-only-restic-secret-99";
+    let secret_data = fx.path(&format!("apps-{env_only_pw}"));
+    fs::create_dir_all(secret_data.join("alpha")).unwrap();
+    fs::write(secret_data.join("alpha/data.txt"), "ok").unwrap();
     fx.write("config/env.toml", "TOKEN = \"sample-secret-value\"\n");
     let dry = fx
         .holo()
         .args(["backup", "create", "--dry-run", "--exclude", env_only_pw])
+        .env("HOLO_DATA_DIR", &secret_data)
         .env("RESTIC_PASSWORD", env_only_pw)
         .output()
         .unwrap();
@@ -2518,6 +2538,24 @@ fn dry_run_and_rclone_probe_mask_stored_and_env_only_secrets() {
         .unwrap();
     let probe_err = String::from_utf8_lossy(&upload_probe.stderr);
     assert!(!probe_err.contains("sample-secret-value"), "{probe_err}");
+
+    // Raced FIFO with a stored secret in its filename masks the secret in host warnings.
+    let raced_fifo = fx
+        .create_at(FIRST_RUN)
+        .arg("--live")
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .env("HOLO_TEST_RACE_FILE", "fifo:sample-secret-value.fifo")
+        .output()
+        .unwrap();
+    assert!(
+        raced_fifo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raced_fifo.stderr)
+    );
+    let fifo_err = String::from_utf8_lossy(&raced_fifo.stderr);
+    assert!(fifo_err.contains("skip special file"), "{fifo_err}");
+    assert!(fifo_err.contains("********.fifo"), "{fifo_err}");
+    assert!(!fifo_err.contains("sample-secret-value"), "{fifo_err}");
 }
 
 #[test]
@@ -2612,4 +2650,149 @@ exec "{}" "$@"
         leftovers.is_empty(),
         "leftover config restore dirs: {leftovers:?}"
     );
+}
+
+#[test]
+fn raced_non_utf8_exclude_fails_closed_and_never_uploads_excluded_file() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("stack/alpha/backup.toml", "exclude = [\"*.tmp\"]\n");
+    let out = fx
+        .remote_create_at(FIRST_RUN)
+        .arg("--live")
+        .env(
+            "HOLO_TEST_RACE_FILE",
+            OsStr::from_bytes(b"omit\xff.tmp:excluded-bytes"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let show = show_run_json(&fx, FIRST_RUN);
+    assert_eq!(show["state"], "failed: 1");
+    assert!(archive_by_name(&show, "alpha")["snapshot_id"].is_null());
+
+    // Neither local nor remote repository may contain any kind:app snapshot with omit\xff.tmp.
+    for repo in [fx.local_repo(), fx.remote_repo("host")] {
+        let snaps: serde_json::Value =
+            serde_json::from_str(&fx.restic_raw(&repo, &["snapshots", "--json"])).unwrap();
+        let has_app = snaps.as_array().is_some_and(|arr| {
+            arr.iter().any(|s| {
+                s["tags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == "kind:app")
+            })
+        });
+        assert!(!has_app, "excluded non-UTF-8 snapshot survived in {repo:?}");
+    }
+}
+
+#[test]
+fn exit_3_locked_cleanup_keeps_cause_and_orphan_app_upload_is_idempotent() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+
+    // 1. Exit-3 EIO followed by locked `forget` aborts without publishing AND keeps db.sqlite EIO in stderr.
+    common::write_executable(
+        &fx.path("bin/restic"),
+        format!(
+            r#"#!/bin/sh
+if [ "${{FAKE_EXIT3_AND_LOCK-}}" = 1 ]; then
+    case "$*" in
+        *" forget "*) echo 'simulated lock on forget' >&2; exit 11 ;;
+    esac
+    for arg in "$@"; do
+        if [ "$arg" = "apps/alpha" ]; then
+            "{}" "$@"
+            printf '{{"message_type":"error","error":{{"message":"read apps/alpha/db.sqlite: input/output error"}},"during":"archival","item":"apps/alpha/db.sqlite"}}\n' >&2
+            printf '{{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}}\n' >&2
+            exit 3
+        fi
+    done
+fi
+exec "{}" "$@"
+"#,
+            restic_bin().display(),
+            restic_bin().display()
+        ),
+    );
+    let fail = fx
+        .create_at(FIRST_RUN)
+        .env("FAKE_EXIT3_AND_LOCK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+    let fail_err = String::from_utf8_lossy(&fail.stderr);
+    assert!(fail_err.contains("db.sqlite"), "{fail_err}");
+    assert!(fail_err.contains("input/output error"), "{fail_err}");
+    assert!(fail_err.contains("simulated lock on forget"), "{fail_err}");
+
+    // 2. Even if an orphaned kind:app snapshot sits beside a published `complete_apps:0`
+    // config snapshot, upload uploads the run ONCE and the second upload reports nothing pending.
+    let fx2 = Fixture::new();
+    fx2.app("alpha");
+    common::write_executable(
+        &fx2.path("bin/restic"),
+        format!(
+            r#"#!/bin/sh
+if [ "${{FAKE_FAIL_APP-}}" = 1 ]; then
+    for arg in "$@"; do
+        if [ "$arg" = "apps/alpha" ]; then echo 'app failed' >&2; exit 1; fi
+    done
+fi
+exec "{}" "$@"
+"#,
+            restic_bin().display()
+        ),
+    );
+    fx2.create_at(FIRST_RUN)
+        .env("FAKE_FAIL_APP", "1")
+        .assert()
+        .code(1);
+    // Inject an orphan kind:app snapshot for FIRST_RUN directly into the local repo.
+    fx2.restic_raw(
+        &fx2.local_repo(),
+        &[
+            "backup",
+            &fx2.path("apps/alpha").display().to_string(),
+            "--host",
+            "host",
+            "--tag",
+            "holo",
+            "--tag",
+            &format!("run:{FIRST_RUN}"),
+            "--tag",
+            "kind:app",
+            "--tag",
+            "app:alpha",
+            "--tag",
+            "stack:media",
+            "--tag",
+            "mode:stopped",
+        ],
+    );
+    fx2.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
+    // Second upload must agree that FIRST_RUN is already synced and upload nothing.
+    fx2.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
+    let all: serde_json::Value = serde_json::from_slice(
+        &fx2.remote()
+            .args(["backup", "ls", "--all", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(all["runs"][0]["place"], "local+remote");
 }

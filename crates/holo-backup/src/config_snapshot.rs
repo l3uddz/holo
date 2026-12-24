@@ -157,25 +157,17 @@ fn stage_stack(
     info: &mut Archive,
 ) -> Result<()> {
     let mut dir_meta: Vec<(PathBuf, u32, Timestamps)> = Vec::new();
-    let walker = ignore::WalkBuilder::new(root)
-        .standard_filters(false)
-        .filter_entry(keep_stack_entry)
-        .sort_by_file_name(OsStr::cmp)
-        .build();
-    for item in walker {
-        match item {
-            Ok(entry) => stage_stack_entry(
-                config,
-                password,
-                root,
-                dst_root,
-                &entry,
-                info,
-                &mut dir_meta,
-            )?,
-            Err(err) => skip_walk_error(config, password, &err, info)?,
-        }
+    // Capture the stack root metadata BEFORE opening/reading the directory so
+    // its access timestamp is recorded prior to traversal.
+    if let Ok(meta) = fs::symlink_metadata(root) {
+        dir_meta.push((
+            dst_root.to_path_buf(),
+            meta.permissions().mode(),
+            metadata_times(&meta),
+        ));
     }
+    info.files += 1;
+    stage_stack_dir(config, password, root, dst_root, 1, info, &mut dir_meta)?;
     // Apply timestamps and recorded directory modes bottom-up so read-only
     // folders stay writable while staging children and keep owner read/search
     // for Restic.
@@ -188,36 +180,77 @@ fn stage_stack(
     Ok(())
 }
 
+fn is_generated_root_compose(name: &OsStr) -> bool {
+    holo_docker_core::is_generated_compose_file(name)
+        || holo_docker_core::is_legacy_generated_compose_file(name)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stage_stack_entry(
+fn stage_stack_dir(
     config: &Config,
     password: &str,
-    root: &Path,
-    dst_root: &Path,
-    entry: &ignore::DirEntry,
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
     info: &mut Archive,
     dir_meta: &mut Vec<(PathBuf, u32, Timestamps)>,
 ) -> Result<()> {
-    let src = entry.path();
-    let rel = src.strip_prefix(root)?;
-    let dst = dst_root.join(rel);
-    let kind = entry.file_type().context("stack member type is missing")?;
-    if kind.is_dir() {
-        fs::create_dir_all(&dst)?;
-        if let Ok(meta) = fs::symlink_metadata(src) {
-            dir_meta.push((dst, meta.permissions().mode(), metadata_times(&meta)));
+    let Ok(read) = fs::read_dir(src_dir) else {
+        record_skipped(config, password, src_dir, info);
+        return Ok(());
+    };
+    let mut children: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for item in read {
+        let Ok(entry) = item else {
+            record_skipped(config, password, src_dir, info);
+            continue;
+        };
+        children.push((entry.file_name(), entry.path()));
+    }
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, src) in children {
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            record_skipped(config, password, &src, info);
+            continue;
+        };
+        let ty = meta.file_type();
+        if depth == 1 && !ty.is_dir() && is_generated_root_compose(&name) {
+            continue;
         }
+        let dst = dst_dir.join(&name);
+        stage_stack_child(config, password, &src, &dst, &meta, depth, info, dir_meta)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_stack_child(
+    config: &Config,
+    password: &str,
+    src: &Path,
+    dst: &Path,
+    meta: &Metadata,
+    depth: usize,
+    info: &mut Archive,
+    dir_meta: &mut Vec<(PathBuf, u32, Timestamps)>,
+) -> Result<()> {
+    let ty = meta.file_type();
+    if ty.is_dir() {
+        let times = metadata_times(meta);
+        fs::create_dir_all(dst)?;
+        dir_meta.push((dst.to_path_buf(), meta.permissions().mode(), times));
         info.files += 1;
-    } else if kind.is_symlink() {
+        stage_stack_dir(config, password, src, dst, depth + 1, info, dir_meta)?;
+    } else if ty.is_symlink() {
+        // Capture symlink timestamps from `meta` BEFORE `read_link` updates atime.
+        let times = metadata_times(meta);
         let target = fs::read_link(src)?;
-        std::os::unix::fs::symlink(target, &dst)?;
-        if let Ok(meta) = fs::symlink_metadata(src) {
-            let _ = utimensat(CWD, &dst, &metadata_times(&meta), AtFlags::SYMLINK_NOFOLLOW);
-        }
+        std::os::unix::fs::symlink(target, dst)?;
+        let _ = utimensat(CWD, dst, &times, AtFlags::SYMLINK_NOFOLLOW);
         info.files += 1;
-    } else if kind.is_file() {
+    } else if ty.is_file() {
         match open_nonblocking(src) {
-            Ok(file) => copy_regular_file(file, src, &dst, info)?,
+            Ok(file) => copy_regular_file(file, src, dst, info)?,
             Err(_) => record_skipped(config, password, src, info),
         }
     } else {
@@ -235,25 +268,6 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
                 .cast_signed(),
         )
         .open(path)
-}
-
-fn skip_walk_error(
-    config: &Config,
-    password: &str,
-    err: &ignore::Error,
-    info: &mut Archive,
-) -> Result<()> {
-    if let ignore::Error::WithPath { path, err } = err
-        && err.is_io()
-    {
-        record_skipped(config, password, path, info);
-        return Ok(());
-    }
-    if let ignore::Error::WithDepth { err, .. } = err {
-        return skip_walk_error(config, password, err, info);
-    }
-    let masked = restic::sanitize(config, None, password, &err.to_string());
-    bail!("could not walk a registered stack: {masked}");
 }
 
 fn record_skipped(config: &Config, password: &str, path: &Path, info: &mut Archive) {
