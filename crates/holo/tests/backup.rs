@@ -6940,22 +6940,45 @@ fn assert_remote_two_connection_low_space_restore(fx: &Fixture, state: &Path) {
     );
 }
 
-fn assert_deferred_shortfall_and_enospc_clean_stage(fx: &Fixture, state: &Path) {
-    let app_dir = fx.path("apps/alpha");
-    let docker_log = fx.path("docker.log");
-    fx.write("fake/running", "aa\n");
+fn register_running_alpha(fx: &Fixture) {
+    fx.write("running", "aa\n");
     fx.write(
-        "fake/inspected",
-        &serde_json::json!([{
-            "Id": "aa",
-            "Name": "/alpha",
-            "Config": {"Labels": {}},
-            "HostConfig": {"AutoRemove": false},
-            "State": {"Paused": false},
-            "Mounts": [{"Type": "bind", "Source": app_dir, "RW": true}]
-        }])
-        .to_string(),
+        "inspected",
+        &format!(
+            "{}\n",
+            container_line(
+                "aa",
+                "alpha",
+                &serde_json::json!([{
+                    "Type": "bind",
+                    "Source": fx.path("apps/alpha"),
+                    "RW": true,
+                }]),
+                "default",
+                None,
+            )
+        ),
     );
+}
+
+fn assert_running_alpha_visible(fx: &Fixture, state: &Path) {
+    let probe = fx
+        .holo()
+        .env("HOLO_TEST_BTRFS_NOCOW", state)
+        .args(["restore", "latest", "alpha", "--dry-run"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    assert!(
+        stderr.contains("stop container alpha"),
+        "expected running container `alpha` in dry-run plan:\n{stderr}"
+    );
+}
+
+fn assert_deferred_shortfall_and_enospc_clean_stage(fx: &Fixture, state: &Path) {
+    let docker_log = fx.path("docker.log");
+    register_running_alpha(fx);
+    assert_running_alpha_visible(fx, state);
 
     // Mutate all 12 KiB so delta exceeds 4 KiB free space.
     fx.write("apps/alpha/unchanged.bin", &"Z".repeat(12 * 1024));
@@ -7011,7 +7034,8 @@ fn assert_deferred_shortfall_and_enospc_clean_stage(fx: &Fixture, state: &Path) 
             .contains("stop aa"),
         "fatal ENOSPC during seeding must not stop containers"
     );
-    fx.write("fake/running", "");
+    fx.write("running", "");
+    fx.write("inspected", "");
 }
 
 fn assert_upfront_btrfs_and_non_deferred_fallbacks(fx: &Fixture, state: &Path) {
@@ -7177,10 +7201,12 @@ fn btrfs_reflink_sigint_cancels_all_restore_helper_phases_and_cleans_stage() {
     fx.create_at(FIRST_RUN).assert().success();
     let state = fx.path("btrfs-state");
     write_btrfs_root_state(&state, &fx.path("apps"), "");
+    register_running_alpha(&fx);
 
     for phase in ["seed", "check", "restore", "remap"] {
         let ready = fx.path(&format!("pause-{phase}.ready"));
         let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(fx.path("docker.log"));
         let child = fx
             .holo()
             .env("HOLO_TEST_BTRFS_NOCOW", &state)
@@ -7223,6 +7249,11 @@ fn btrfs_reflink_sigint_cancels_all_restore_helper_phases_and_cleans_stage() {
             fs::read(fx.path("apps/alpha/data.bin")).unwrap(),
             vec![b'S'; 12 * 1024]
         );
+        let docker_log = fs::read_to_string(fx.path("docker.log")).unwrap_or_default();
+        assert!(
+            !docker_log.lines().any(|line| line.starts_with("stop ")),
+            "phase `{phase}` must not stop containers:\n{docker_log}"
+        );
     }
 }
 
@@ -7234,6 +7265,7 @@ fn btrfs_reflink_sigint_and_sigterm_forward_to_running_restic_children() {
     fx.create_at(FIRST_RUN).assert().success();
     let state = fx.path("btrfs-state");
     write_btrfs_root_state(&state, &fx.path("apps"), "");
+    register_running_alpha(&fx);
 
     let real_restic = restic_bin();
     let wrapper = format!(

@@ -2308,7 +2308,14 @@ fn sha256_file(path: &Path) -> String {
     digest
 }
 
+const REAL_BTRFS_BIG_BYTES: usize = 260 * 1024 * 1024;
+const REAL_BTRFS_BIG_BYTES_U64: u64 = REAL_BTRFS_BIG_BYTES as u64;
+
 fn btrfs_free_bytes(path: &Path) -> u64 {
+    // Commit pending btrfs transactions so `statvfs` reports settled space
+    // immediately after removing `.replaced-*` or rewriting large files.
+    let dir = fs::File::open(path).unwrap();
+    rustix::fs::syncfs(&dir).unwrap();
     let stat = rustix::fs::statvfs(path).unwrap();
     stat.f_bavail.saturating_mul(stat.f_frsize)
 }
@@ -2360,8 +2367,11 @@ fn seed_real_btrfs_reflink_tree(app_dir: &Path) -> RealReflinkHashes {
     use rustix::fs::{AtFlags, Timespec, Timestamps};
     use std::os::unix::fs::symlink;
 
-    let big_bytes = 240 * 1024 * 1024;
-    let big = write_incompressible_file(&app_dir.join("big.bin"), big_bytes, 0x9e37_79b9_7f4a_7c15);
+    let big = write_incompressible_file(
+        &app_dir.join("big.bin"),
+        REAL_BTRFS_BIG_BYTES,
+        0x9e37_79b9_7f4a_7c15,
+    );
     let corrupt = write_incompressible_file(
         &app_dir.join("corrupt.bin"),
         64 * 1024,
@@ -2580,12 +2590,13 @@ fn verify_real_btrfs_low_space_refusal(
     fs::remove_dir_all(replaced).unwrap();
     let mutated_hash = write_incompressible_file(
         &app_dir.join("big.bin"),
-        240 * 1024 * 1024,
+        REAL_BTRFS_BIG_BYTES,
         0x7777_8888_9999_aaaa,
     );
+    let free = btrfs_free_bytes(data);
     assert!(
-        btrfs_free_bytes(data) < 240 * 1024 * 1024,
-        "expected free space below 240 MiB before refusal check"
+        free < REAL_BTRFS_BIG_BYTES_U64,
+        "expected free space ({free} B) below {REAL_BTRFS_BIG_BYTES_U64} B before refusal check"
     );
     let cname = container(stack, "app");
     let started_before = docker(&["inspect", "--format", "{{.State.StartedAt}}", &cname]);
@@ -2655,9 +2666,10 @@ fn real_btrfs_reflink_restore_contract() {
 
     let app_dir = data.join("app");
     let hashes = seed_real_btrfs_reflink_tree(&app_dir);
+    let free = btrfs_free_bytes(&data);
     assert!(
-        btrfs_free_bytes(&data) < 240 * 1024 * 1024,
-        "expected free space strictly below 240 MiB app size on 512 MiB btrfs image"
+        free < REAL_BTRFS_BIG_BYTES_U64,
+        "expected free space ({free} B) strictly below {REAL_BTRFS_BIG_BYTES_U64} B app size on 512 MiB btrfs image"
     );
 
     let backup = static_holo(&fx, "config.toml")
