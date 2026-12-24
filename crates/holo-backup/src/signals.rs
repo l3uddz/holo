@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
 use holo_sys::process::{CancelHandle, kill_group, wait_exited_nowait};
 use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
@@ -76,21 +76,6 @@ impl fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-#[derive(Debug)]
-pub(crate) struct Aborted;
-
-impl fmt::Display for Aborted {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("backup stopped after an archive write failed")
-    }
-}
-
-impl std::error::Error for Aborted {}
-
-/// Stops one rclone command of holo, without a signal from the user.
-#[derive(Default)]
-pub(crate) struct Stop(AtomicBool);
-
 pub(crate) struct Interrupt {
     state: Arc<State>,
     signals: Handle,
@@ -101,7 +86,6 @@ pub(crate) struct Interrupt {
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
-    aborted: AtomicBool,
     children: Mutex<BTreeMap<String, u32>>,
     host_restic: Mutex<Option<Pid>>,
     bridges: Mutex<BTreeMap<u64, Pid>>,
@@ -169,9 +153,6 @@ impl Interrupt {
         if self.cancelled() {
             return Err(Cancelled.into());
         }
-        if self.state.aborted.load(Ordering::Acquire) {
-            return Err(Aborted.into());
-        }
         Ok(())
     }
 
@@ -189,11 +170,6 @@ impl Interrupt {
         }
         let failure = result.err().filter(|err| !err.is::<Cancelled>());
         Err(Interrupted { operation, failure }.into())
-    }
-
-    pub(crate) fn abort_helpers(&self, config: &Config) {
-        self.state.aborted.store(true, Ordering::Release);
-        cancel_helpers(&config.preference_exports(), &self.state, false);
     }
 
     pub(crate) fn spawn<'a>(
@@ -221,7 +197,6 @@ impl Interrupt {
     /// Spawns a host-side `restic` process tracked separately so Ctrl-C
     /// signals only the `restic` PID first, allowing Restic to release its
     /// repository lock cleanly while its `rclone` child stays alive.
-    #[allow(dead_code)]
     pub(crate) fn spawn_restic(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
         let mut tracked = self
             .state
@@ -243,7 +218,6 @@ impl Interrupt {
     /// Spawns a bridge `rclone serve restic --stdio` process tracked in the
     /// multi-child bridge table. Kept alive while Restic handles `SIGINT` so
     /// remote locks are released cleanly.
-    #[allow(dead_code)]
     pub(crate) fn spawn_bridge(&self, command: &mut Command) -> Result<(Child, BridgeTicket<'_>)> {
         let mut bridges = self
             .state
@@ -268,28 +242,13 @@ impl Interrupt {
         ))
     }
 
-    /// Prevents the rclone command that has `stop` from starting, or stops
-    /// it when it runs.
-    pub(crate) fn stop_rclone(&self, stop: &Stop) {
-        stop.0.store(true, Ordering::Release);
-        cancel_rclone(&self.state, SIGTERM);
-    }
-
-    pub(crate) fn spawn_rclone(
-        &self,
-        command: &mut Command,
-        stop: Option<&Stop>,
-    ) -> Result<(Child, Ticket<'_>)> {
+    pub(crate) fn spawn_rclone(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
         let mut tracked = self
             .state
             .rclone
             .lock()
             .map_err(|_| anyhow::anyhow!("rclone tracker failed"))?;
         self.check()?;
-        ensure!(
-            !stop.is_some_and(|stop| stop.0.load(Ordering::Acquire)),
-            "rclone was stopped before it started"
-        );
         let child = command.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!("rclone is missing. Install rclone or unset backup_remote")
@@ -640,13 +599,11 @@ impl Drop for Ticket<'_> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct BridgeTicket<'a> {
     interrupt: &'a Interrupt,
     id: u64,
 }
 
-#[allow(dead_code)]
 impl BridgeTicket<'_> {
     pub(crate) fn wait(self, mut child: Child) -> Result<ExitStatus> {
         let exited = wait_exited_nowait(&child);

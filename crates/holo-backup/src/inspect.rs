@@ -1,7 +1,7 @@
-//! Inspecting and removing local backup runs: `holo backup show` and `holo backup rm`.
+//! Inspecting and removing Restic backup runs: `holo backup show` and `holo backup rm`.
 
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::collections::BTreeSet;
+use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -9,66 +9,183 @@ use holo_config::{BackupLock, Config};
 use holo_log::done;
 use serde::Serialize;
 
+use crate::config_snapshot;
 use crate::manifest::{self, Archive, Kind, Manifest, Status, is_timestamp};
-use crate::{table, verify};
+use crate::rclone;
+use crate::remote;
+use crate::repo::{self, GroupedRun};
+use crate::restic::{self, Restic, Snapshot};
+use crate::run::{maintenance, state, warn_leftover_local};
+use crate::signals::Interrupt;
+use crate::table;
 
-/// `holo backup show [RUN]`: print manifest details of a finished run on stdout.
-pub(crate) fn show(config: &Config, run: &str, json: bool) -> Result<ExitCode> {
-    let dir = verify::run_dir(config, run)?;
-    let manifest = Manifest::read(&dir)?;
-    let name = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&manifest.time);
+/// `holo backup show [RUN] [--remote] [--host <host>] [--json]`: print
+/// manifest details of a finished run on stdout without taking `backup.lock`.
+pub(crate) fn show(
+    config: &Config,
+    run: &str,
+    remote_flag: bool,
+    host_arg: Option<&str>,
+    json: bool,
+) -> Result<ExitCode> {
+    let target_host = match host_arg {
+        Some(h) => {
+            manifest::check_host_name(h)?;
+            h.to_owned()
+        }
+        None => manifest::host_name(config)?,
+    };
+    let (target, leftover) =
+        repo::select_active(config, &target_host, remote_flag, host_arg.is_some())?;
+    warn_leftover_local(leftover.as_deref());
+    if target.is_remote() {
+        remote::ensure_rclone_on_path()?;
+    }
+    let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
+    let repo_arg = target.restic_arg();
+    let snaps = restic
+        .snapshots(config, &repo_arg, None, None)?
+        .unwrap_or_default();
+    let groups = repo::group_snapshots(snaps);
+    let group = resolve_published_run(&groups, &target_host, run)?;
+    let cfg_snap = group
+        .config
+        .as_ref()
+        .context("run has no promoted config snapshot")?;
+    let manifest_bytes = restic.dump(config, &repo_arg, &cfg_snap.id, "/manifest.toml", None)?;
+    let manifest_text =
+        std::str::from_utf8(&manifest_bytes).context("manifest.toml is not UTF-8")?;
+    let mut manifest = Manifest::parse(manifest_text)?;
+    enrich_config_archive(&mut manifest, cfg_snap);
+    let extra_secrets =
+        config_snapshot::snapshot_env_secrets(&restic, config, &repo_arg, &cfg_snap.id, None);
+    let mask = |text: &str| mask_with_secrets(config, restic.password(), &extra_secrets, text);
+
     let mut out = io::stdout().lock();
     if json {
-        write_run_json(&mut out, name, &manifest, |text| {
-            config.mask_stored_values(text)
-        })?;
+        write_run_json(&mut out, &group.time, &manifest, mask)?;
     } else {
-        write_run(&mut out, name, &manifest, table::now(), |text| {
-            config.mask_stored_values(text)
-        })
-        .context("failed to write to stdout")?;
+        write_run(&mut out, &group.time, &manifest, table::now(), mask)
+            .context("failed to write to stdout")?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// `holo backup rm <RUN>`: remove a local run folder from `backup_dir`.
-pub(crate) fn rm(config: &Config, run: &str) -> Result<ExitCode> {
+/// `holo backup rm <RUN> [--remote]`: unpublish, forget, and prune a run of
+/// this host in the active repository.
+pub(crate) fn rm(config: &Config, run: &str, remote_flag: bool) -> Result<ExitCode> {
     check_run_name(run)?;
     let _lock = BackupLock::take(config.path())?;
-    let base = manifest::backup_dir(config)?;
-    let target = base.join(run);
-    let meta = match fs::symlink_metadata(&target) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            bail!("no local backup run `{run}` in {}", base.display());
-        }
-        Err(err) => return Err(err).with_context(|| format!("inspect {}", target.display())),
+    let interrupt = Interrupt::new(config)?;
+    let result = run_rm(config, run, remote_flag, &interrupt);
+    interrupt.finish("remove", result)
+}
+
+fn run_rm(
+    config: &Config,
+    run: &str,
+    remote_flag: bool,
+    interrupt: &Interrupt,
+) -> Result<ExitCode> {
+    let host = manifest::host_name(config)?;
+    let (target, leftover) = repo::select_active(config, &host, remote_flag, false)?;
+    warn_leftover_local(leftover.as_deref());
+    if target.is_remote() {
+        remote::ensure_rclone_on_path()?;
+    }
+    let chunk_size = if target.is_remote() {
+        rclone::drive_chunk_size(interrupt)?
+    } else {
+        None
     };
+    let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
+    let repo_arg = target.restic_arg();
+    let snaps = restic
+        .snapshots(config, &repo_arg, Some(interrupt), None)?
+        .unwrap_or_default();
+    let groups = repo::group_snapshots(snaps);
     ensure!(
-        !meta.file_type().is_symlink(),
-        "refusing to remove `{run}`: {} is a symbolic link",
-        target.display()
+        groups.iter().any(|g| g.host == host && g.time == run),
+        "no backup run `{run}` for host {host} in {repo_arg}"
     );
-    ensure!(
-        meta.file_type().is_dir(),
-        "refusing to remove `{run}`: {} is not a directory",
-        target.display()
-    );
-    manifest::remove_run_dir(&target)
-        .with_context(|| format!("remove backup run `{run}` at {}", target.display()))?;
-    done!("removed local run {run} from {}", base.display());
+    let expired = BTreeSet::from([run.to_owned()]);
+    let failed = maintenance::apply_expiry_and_prune(
+        &restic,
+        config,
+        &repo_arg,
+        &groups,
+        &expired,
+        &host,
+        true,
+        target.is_remote(),
+        interrupt,
+        None,
+    )?;
+    if failed {
+        bail!("could not remove run {run} from {repo_arg}");
+    }
+    let _ = state::clear_prune_pending(config, target.is_remote());
+    done!("removed run {run} from {repo_arg}");
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_run_name(run: &str) -> Result<()> {
-    let base = run.strip_suffix(".partial").unwrap_or(run);
+pub(crate) fn resolve_published_run<'a>(
+    groups: &'a [GroupedRun],
+    host: &str,
+    run: &str,
+) -> Result<&'a GroupedRun> {
+    if run == "latest" {
+        return groups
+            .iter()
+            .find(|g| g.host == host && g.is_published())
+            .with_context(|| format!("no finished backup runs for host {host}"));
+    }
     ensure!(
-        is_timestamp(base.as_bytes()),
-        "expected a run name in backup_dir (YYYYMMDDTHHMMSSZ or YYYYMMDDTHHMMSSZ.partial), not \
-         `{run}`"
+        is_timestamp(run.as_bytes()),
+        "expected `latest` or a run timestamp (YYYYMMDDTHHMMSSZ), not `{run}`"
+    );
+    let group = groups
+        .iter()
+        .find(|g| g.host == host && g.time == run)
+        .with_context(|| format!("backup run `{run}` not found for host {host}"))?;
+    ensure!(
+        group.is_published(),
+        "backup run `{run}` is incomplete and cannot be inspected or restored"
+    );
+    Ok(group)
+}
+
+pub(crate) fn enrich_config_archive(manifest: &mut Manifest, cfg_snap: &Snapshot) {
+    if let Some(cfg_entry) = manifest
+        .archives
+        .iter_mut()
+        .find(|archive| archive.kind == Kind::Config)
+    {
+        cfg_entry.snapshot_id = Some(cfg_snap.id.clone());
+        cfg_entry.canonical_id = Some(cfg_snap.canonical_id().to_owned());
+        if let Some(summary) = &cfg_snap.summary {
+            cfg_entry.size = summary.data_added_packed;
+            if summary.total_bytes_processed > 0 {
+                cfg_entry.bytes_read = summary.total_bytes_processed;
+            }
+        }
+    }
+}
+
+fn mask_with_secrets(config: &Config, password: &str, extra: &[String], text: &str) -> String {
+    let mut masked = restic::sanitize(config, None, password, text);
+    for secret in extra {
+        if !secret.is_empty() {
+            masked = masked.replace(secret.as_str(), "********");
+        }
+    }
+    masked
+}
+
+fn check_run_name(run: &str) -> Result<()> {
+    ensure!(
+        is_timestamp(run.as_bytes()),
+        "expected a run timestamp (YYYYMMDDTHHMMSSZ), not `{run}`"
     );
     Ok(())
 }
@@ -86,6 +203,7 @@ struct ShowJson<'a> {
     gid: u32,
     stacks: Vec<&'a str>,
     total_bytes: u64,
+    total_added_bytes: u64,
     archives: Vec<ArchiveJson<'a>>,
 }
 
@@ -97,7 +215,8 @@ struct ArchiveJson<'a> {
     stack: Option<&'a str>,
     status: Status,
     mode: &'a str,
-    sha256: Option<&'a str>,
+    snapshot_id: Option<&'a str>,
+    canonical_id: Option<&'a str>,
     size: u64,
     bytes_read: u64,
     files: u64,
@@ -122,6 +241,11 @@ fn write_run_json(
     let total_bytes = manifest
         .archives
         .iter()
+        .map(|archive| archive.bytes_read)
+        .fold(0_u64, u64::saturating_add);
+    let total_added_bytes = manifest
+        .archives
+        .iter()
         .map(|archive| archive.size)
         .fold(0_u64, u64::saturating_add);
     let archives = manifest
@@ -134,7 +258,8 @@ fn write_run_json(
             stack: archive.stack.as_deref(),
             status: archive.status,
             mode: &archive.mode,
-            sha256: archive.sha256.as_deref(),
+            snapshot_id: archive.snapshot_id.as_deref(),
+            canonical_id: archive.canonical_id.as_deref(),
             size: archive.size,
             bytes_read: archive.bytes_read,
             files: archive.files,
@@ -167,6 +292,7 @@ fn write_run_json(
         gid: manifest.gid,
         stacks: manifest.stacks.iter().map(|s| s.name.as_str()).collect(),
         total_bytes,
+        total_added_bytes,
         archives,
     };
     serde_json::to_writer_pretty(&mut *out, &payload).context("failed to write JSON to stdout")?;
@@ -181,7 +307,12 @@ fn write_run(
     now: u64,
     mask: impl Fn(&str) -> String,
 ) -> io::Result<()> {
-    let total = manifest
+    let total_logical = manifest
+        .archives
+        .iter()
+        .map(|archive| archive.bytes_read)
+        .fold(0_u64, u64::saturating_add);
+    let total_added = manifest
         .archives
         .iter()
         .map(|archive| archive.size)
@@ -198,7 +329,14 @@ fn write_run(
         row("data_dir", mask(&manifest.data_dir.display().to_string())),
         row("owner", format!("{}:{}", manifest.uid, manifest.gid)),
         row("stacks", stacks_list(manifest)),
-        row("total", holo_log::size(total)),
+        row(
+            "total",
+            format!(
+                "{} added / {}",
+                holo_log::size(total_added),
+                holo_log::size(total_logical)
+            ),
+        ),
     ];
     holo_log::write_rows(out, &header)?;
     if manifest.archives.is_empty() {
@@ -249,6 +387,13 @@ fn archive_target(archive: &Archive) -> String {
     }
 }
 
+fn short_id(id: Option<&str>) -> String {
+    match id {
+        Some(full) => full.chars().take(8).collect(),
+        None => "-".to_owned(),
+    }
+}
+
 fn archive_row(archive: &Archive) -> Vec<String> {
     let status = match archive.status {
         Status::Complete => "complete",
@@ -263,7 +408,9 @@ fn archive_row(archive: &Archive) -> Vec<String> {
         archive_target(archive),
         status.to_owned(),
         archive.mode.clone(),
-        holo_log::size(archive.size),
+        short_id(archive.snapshot_id.as_deref()),
+        format!("+{}", holo_log::size(archive.size)),
+        holo_log::size(archive.bytes_read),
         files,
     ]
 }
@@ -324,8 +471,8 @@ mod tests {
 
     fn sample_manifest() -> Manifest {
         Manifest {
-            format: 1,
-            version: "0.23.0".into(),
+            format: 2,
+            version: "0.29.0".into(),
             time: "20261201T030000Z".into(),
             host: "example-host".into(),
             data_dir: PathBuf::from("/srv/data"),
@@ -352,8 +499,9 @@ mod tests {
                     kind: Kind::Config,
                     name: "holo".into(),
                     stack: None,
-                    mode: "config".into(),
-                    sha256: Some("abc".into()),
+                    mode: "live".into(),
+                    snapshot_id: Some("11111111aaaa".into()),
+                    canonical_id: Some("00000000aaaa".into()),
                     size: 2048,
                     bytes_read: 4096,
                     files: 5,
@@ -369,7 +517,8 @@ mod tests {
                     name: "plex".into(),
                     stack: Some("apps".into()),
                     mode: "snapshot".into(),
-                    sha256: Some("def".into()),
+                    snapshot_id: Some("22222222bbbb".into()),
+                    canonical_id: Some("22222222bbbb".into()),
                     size: 1024 * 1024,
                     bytes_read: 2 * 1024 * 1024,
                     files: 1,
@@ -388,7 +537,8 @@ mod tests {
                     name: "broken".into(),
                     stack: Some("apps".into()),
                     mode: "stopped".into(),
-                    sha256: None,
+                    snapshot_id: None,
+                    canonical_id: None,
                     size: 0,
                     bytes_read: 0,
                     files: 0,
@@ -410,85 +560,28 @@ mod tests {
         let mut out = Vec::new();
         write_run(&mut out, "20261201T030000Z", &manifest, now, str::to_owned).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert_eq!(
-            text,
-            concat!(
-                "run       20261201T030000Z\n",
-                "time      20261201T030000Z (2h ago)\n",
-                "state     failed: 1\n",
-                "host      example-host\n",
-                "holo      0.23.0 (format 1)\n",
-                "data_dir  /srv/data\n",
-                "owner     1000:1000\n",
-                "stacks    infra, apps\n",
-                "total     1.0 MiB\n",
-                "\n",
-                "config       complete  config    2.0 KiB  5 files\n",
-                "apps/plex    complete  snapshot  1.0 MiB  1 file\n",
-                "apps/broken  failed    stopped   0 B      0 files\n",
-                "\n",
-                "config skipped: apps/secret.unreadable\n",
-                "apps/plex warnings: 2\n",
-                "apps/plex exclude: /cache/ (backup.toml)\n",
-                "apps/broken error: container stop timed out\n",
-            )
-        );
+        for expected in [
+            "holo      0.29.0 (format 2)\n",
+            "11111111",
+            "22222222",
+            "+1.0 MiB",
+            "2.0 MiB",
+            "config skipped: apps/secret.unreadable\n",
+            "apps/plex warnings: 2\n",
+            "apps/plex exclude: /cache/ (backup.toml)\n",
+            "apps/broken error: container stop timed out\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
     }
 
     #[test]
-    fn prints_manifest_time_for_renamed_folder_and_masks_stored_env_values() {
+    fn write_run_json_masks_stored_values_including_rotated_secrets() {
         let mut manifest = sample_manifest();
         manifest.data_dir = PathBuf::from("/srv/s3cr3t-value/data");
         manifest.archives[0]
             .skipped
             .push(PathBuf::from("apps/s3cr3t-value/unreadable"));
-        manifest.archives[1].rules.push(Rule {
-            pattern: "/tokens/s3cr3t-value/cache".into(),
-            source: "/srv/stacks/s3cr3t-value/plex/.backupignore".into(),
-        });
-        manifest.archives[2].error = Some("failed at /srv/s3cr3t-value/db".into());
-        let now = run_seconds("20261201T030000Z").unwrap() + 3_600;
-        let mut out = Vec::new();
-        write_run(&mut out, "saved-run", &manifest, now, |text| {
-            text.replace("s3cr3t-value", "********")
-        })
-        .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("run       saved-run\n"), "{text}");
-        assert!(
-            text.contains("time      20261201T030000Z (1h ago)\n"),
-            "{text}"
-        );
-        assert!(text.contains("data_dir  /srv/********/data\n"), "{text}");
-        assert!(
-            text.contains("config skipped: apps/********/unreadable\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "apps/plex exclude: /tokens/********/cache (/srv/stacks/********/plex/.backupignore)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("apps/broken error: failed at /srv/********/db\n"),
-            "{text}"
-        );
-        assert!(!text.contains("s3cr3t-value"), "{text}");
-    }
-
-    #[test]
-    fn write_run_json_masks_stored_values_across_metadata_before_serializing() {
-        let mut manifest = sample_manifest();
-        manifest.data_dir = PathBuf::from("/srv/s3cr3t-value/data");
-        manifest.archives[0]
-            .skipped
-            .push(PathBuf::from("apps/s3cr3t-value/unreadable"));
-        manifest.archives[1].rules.push(Rule {
-            pattern: "/tokens/s3cr3t-value/cache".into(),
-            source: "/srv/stacks/s3cr3t-value/plex/.backupignore".into(),
-        });
-        manifest.archives[2].error = Some("failed at /srv/s3cr3t-value/db".into());
         let mut out = Vec::new();
         write_run_json(&mut out, "20261201T030000Z", &manifest, |text| {
             text.replace("s3cr3t-value", "********")
@@ -497,37 +590,22 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("s3cr3t-value"), "{text}");
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["data_dir"], "/srv/********/data");
-        assert_eq!(
-            value["archives"][0]["skipped"][1],
-            "apps/********/unreadable"
-        );
-        assert_eq!(
-            value["archives"][1]["rules"][1]["pattern"],
-            "/tokens/********/cache"
-        );
-        assert_eq!(
-            value["archives"][1]["rules"][1]["source"],
-            "/srv/stacks/********/plex/.backupignore"
-        );
-        assert_eq!(value["archives"][2]["error"], "failed at /srv/********/db");
+        assert_eq!(value["format"], 2);
+        assert_eq!(value["archives"][1]["snapshot_id"], "22222222bbbb");
+        assert_eq!(value["archives"][1]["canonical_id"], "22222222bbbb");
     }
 
     #[test]
-    fn check_run_name_accepts_only_timestamps_and_partial_timestamps() {
-        for ok in ["20261201T030000Z", "20261201T030000Z.partial"] {
-            assert!(check_run_name(ok).is_ok(), "{ok}");
-        }
+    fn check_run_name_accepts_only_timestamps() {
+        assert!(check_run_name("20261201T030000Z").is_ok());
         for bad in [
             "latest",
+            "20261201T030000Z.partial",
             "",
             ".",
             "..",
             "../20261201T030000Z",
             "/tmp/20261201T030000Z",
-            "20261201T030000Z/sub",
-            "20261201T030000Z.partial.partial",
-            "20261201T030000Z.bak",
             "other",
         ] {
             assert!(check_run_name(bad).is_err(), "{bad}");

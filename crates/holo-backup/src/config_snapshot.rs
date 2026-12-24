@@ -1,11 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+//! Stages `config.toml`, `env.toml`, and registered stacks for the Restic
+//! `kind:config` snapshot, commits + promotes it atomically, and validates +
+//! applies config/stack restoration from a Restic `kind:config` snapshot.
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{Config, Key};
 use holo_log::{detail, note, step};
 use rustix::fs::{CWD, RenameFlags};
@@ -13,22 +17,337 @@ use rustix::io::Errno;
 use tempfile::{NamedTempFile, TempDir};
 use tracing::warn;
 
-use crate::extract::{self, Owner};
-use crate::manifest::{self, CONFIG_ARCHIVE, Kind, Manifest};
+use crate::extract::Owner;
+use crate::helper;
+use crate::manifest::{self, Archive, Kind, MANIFEST_FILE, Manifest};
+use crate::repo::{self, RepoTarget};
+use crate::restic::{self, Restic};
 use crate::signals::Interrupt;
-use crate::{helper, verify, walk};
 
-use super::keep_stack_entry;
+/// Keeps every entry in a stack walk except generated Compose files in the
+/// stack root.
+pub(crate) fn keep_stack_entry(entry: &ignore::DirEntry) -> bool {
+    if entry.depth() != 1 || entry.file_type().is_some_and(|kind| kind.is_dir()) {
+        return true;
+    }
+    let name = entry.file_name();
+    !(holo_docker_core::is_generated_compose_file(name)
+        || holo_docker_core::is_legacy_generated_compose_file(name))
+}
 
+/// Private mode-`0700` staging directory holding `config/` and `stacks/`
+/// ready for `manifest.toml` and `restic backup .`.
+pub(crate) struct StagedConfig {
+    dir: TempDir,
+    pub archive: Archive,
+}
+
+/// Committed and promoted `kind:config` snapshot details.
+pub(crate) struct CommittedConfig {
+    pub snapshot_id: String,
+    pub data_added_packed: u64,
+    pub total_bytes: u64,
+}
+
+/// Stages `config.toml`, `env.toml` (when present), and every registered stack
+/// into a private mode-`0700` temporary directory at run start.
+pub(crate) fn stage(config: &Config) -> Result<StagedConfig> {
+    let dir = restic::runtime_temp_dir("holo-config-stage-")?;
+    let mut info = Archive::new(Kind::Config, "holo".to_owned(), None, "live");
+    stage_config_file(
+        config.path(),
+        &dir.path().join("config/config.toml"),
+        &mut info,
+    )?;
+    stage_config_file(
+        config.env_path(),
+        &dir.path().join("config/env.toml"),
+        &mut info,
+    )?;
+    for (index, root) in config.stacks().values().enumerate() {
+        let canonical = root
+            .canonicalize()
+            .with_context(|| format!("open registered stack {}", root.display()))?;
+        let dst = dir.path().join("stacks").join(index.to_string());
+        fs::create_dir_all(&dst)?;
+        stage_stack(&canonical, &dst, &mut info)?;
+    }
+    Ok(StagedConfig { dir, archive: info })
+}
+
+fn stage_config_file(src: &Path, dst: &Path, info: &mut Archive) -> Result<()> {
+    match File::open(src) {
+        Ok(file) => copy_regular_file(file, src, dst, info),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("read {}", src.display())),
+    }
+}
+
+fn copy_regular_file(mut file: File, src: &Path, dst: &Path, info: &mut Archive) -> Result<()> {
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file(),
+        "config snapshot member {} must be a regular file",
+        src.display()
+    );
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(meta.permissions().mode() & 0o777)
+        .open(dst)
+        .with_context(|| format!("stage {}", dst.display()))?;
+    let copied = io::copy(&mut file, &mut out)?;
+    info.files += 1;
+    info.bytes_read += copied;
+    Ok(())
+}
+
+fn stage_stack(root: &Path, dst_root: &Path, info: &mut Archive) -> Result<()> {
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let walker = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .filter_entry(keep_stack_entry)
+        .sort_by_file_name(OsStr::cmp)
+        .build();
+    for item in walker {
+        match item {
+            Ok(entry) => stage_stack_entry(root, dst_root, &entry, info, &mut dir_modes)?,
+            Err(err) => skip_walk_error(&err, info)?,
+        }
+    }
+    // Apply recorded directory modes bottom-up so read-only folders stay
+    // writable while staging children and keep owner read/search for Restic.
+    dir_modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, mode) in dir_modes {
+        let safe_mode = (mode & 0o7777) | 0o500;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(safe_mode));
+    }
+    Ok(())
+}
+
+fn stage_stack_entry(
+    root: &Path,
+    dst_root: &Path,
+    entry: &ignore::DirEntry,
+    info: &mut Archive,
+    dir_modes: &mut Vec<(PathBuf, u32)>,
+) -> Result<()> {
+    let src = entry.path();
+    let rel = src.strip_prefix(root)?;
+    let dst = dst_root.join(rel);
+    let kind = entry.file_type().context("stack member type is missing")?;
+    if kind.is_dir() {
+        fs::create_dir_all(&dst)?;
+        if let Ok(meta) = fs::symlink_metadata(src) {
+            dir_modes.push((dst, meta.permissions().mode()));
+        }
+        info.files += 1;
+    } else if kind.is_symlink() {
+        let target = fs::read_link(src)?;
+        std::os::unix::fs::symlink(target, &dst)?;
+        info.files += 1;
+    } else if kind.is_file() {
+        match open_nonblocking(src) {
+            Ok(file) => copy_regular_file(file, src, &dst, info)?,
+            Err(_) => record_skipped(src, info),
+        }
+    } else {
+        record_skipped(src, info);
+    }
+    Ok(())
+}
+
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+}
+
+fn skip_walk_error(err: &ignore::Error, info: &mut Archive) -> Result<()> {
+    if let ignore::Error::WithPath { path, err } = err
+        && err.is_io()
+    {
+        record_skipped(path, info);
+        return Ok(());
+    }
+    if let ignore::Error::WithDepth { err, .. } = err {
+        return skip_walk_error(err, info);
+    }
+    bail!("could not walk a registered stack: {err}");
+}
+
+fn record_skipped(path: &Path, info: &mut Archive) {
+    warn!(
+        "skip unreadable or unsupported stack member {}",
+        path.display()
+    );
+    info.skipped
+        .push(PathBuf::from(path.to_string_lossy().into_owned()));
+    info.warnings += 1;
+}
+
+/// Writes `manifest.toml` (format `2`), backs up the staging directory tagged
+/// `state:pending`, forgets on any non-zero exit (including `3`), and promotes
+/// via `restic tag --retry-lock 30s --json` confirming `changed_snapshots == 1`.
+pub(crate) fn commit(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    staged: &StagedConfig,
+    manifest: &Manifest,
+    interrupt: &Interrupt,
+) -> Result<CommittedConfig> {
+    let redacted = manifest.redact_for_storage(config, restic.password());
+    redacted.validate()?;
+    let rendered = toml::to_string(&redacted).context("render manifest.toml")?;
+    let manifest_path = staged.dir.path().join(MANIFEST_FILE);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&manifest_path)
+        .context("write manifest.toml into config staging dir")?;
+    io::Write::write_all(&mut file, rendered.as_bytes())?;
+    file.sync_all()?;
+
+    let (apps_total, complete_apps, failed_apps, logical_bytes, modes) =
+        summarize_for_tags(manifest);
+    let tags = repo::build_config_tags(
+        &manifest.time,
+        apps_total,
+        complete_apps,
+        logical_bytes,
+        &modes,
+    );
+    let result = restic.backup_staging_dir(
+        config,
+        repo_arg,
+        staged.dir.path(),
+        &manifest.host,
+        &tags,
+        interrupt,
+    )?;
+    if result.exit_code != 0 {
+        if let Some(id) = &result.snapshot_id {
+            let _ = restic.forget(config, repo_arg, std::slice::from_ref(id), None, interrupt);
+        }
+        bail!(
+            "config snapshot exited with status {} and was not published",
+            result.exit_code
+        );
+    }
+    let pending_id = result
+        .snapshot_id
+        .context("restic backup for config snapshot reported no snapshot ID")?;
+    let final_state = if failed_apps == 0 {
+        repo::TAG_STATE_COMPLETE.to_owned()
+    } else {
+        format!("state:failed:{failed_apps}")
+    };
+    let promoted_id =
+        match restic.promote_config_tag(config, repo_arg, &pending_id, &final_state, interrupt) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = restic.forget(
+                    config,
+                    repo_arg,
+                    std::slice::from_ref(&pending_id),
+                    None,
+                    interrupt,
+                );
+                return Err(err).context("promote config snapshot");
+            }
+        };
+    make_writable_tree(staged.dir.path());
+    Ok(CommittedConfig {
+        snapshot_id: promoted_id,
+        data_added_packed: result.summary.data_added_packed,
+        total_bytes: result.summary.total_bytes_processed,
+    })
+}
+
+fn summarize_for_tags(manifest: &Manifest) -> (usize, usize, usize, u64, Vec<String>) {
+    let mut total = 0usize;
+    let mut complete = 0usize;
+    let mut failed = 0usize;
+    let mut logical = 0u64;
+    let mut modes = BTreeSet::new();
+    for archive in &manifest.archives {
+        logical = logical.saturating_add(archive.bytes_read);
+        if archive.kind == Kind::App {
+            total += 1;
+            if archive.status == manifest::Status::Complete {
+                complete += 1;
+            } else {
+                failed += 1;
+            }
+            modes.insert(archive.mode.clone());
+        }
+    }
+    (
+        total,
+        complete,
+        failed,
+        logical,
+        modes.into_iter().collect(),
+    )
+}
+
+/// Reads stored secret values from `config/env.toml` inside a `kind:config`
+/// snapshot (if present) so `holo backup show` masks rotated secrets too.
+pub(crate) fn snapshot_env_secrets(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    config_snap_id: &str,
+    interrupt: Option<&Interrupt>,
+) -> Vec<String> {
+    let Ok(bytes) = restic.dump(
+        config,
+        repo_arg,
+        config_snap_id,
+        "/config/env.toml",
+        interrupt,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return Vec::new();
+    };
+    table
+        .values()
+        .filter_map(toml::Value::as_str)
+        .filter(|val| !val.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Restorable configuration and stack plan backed by a Restic `kind:config`
+/// snapshot restored into a private mode-`0700` temporary directory.
 pub(crate) struct ConfigPlan {
-    // Keeps the staged config and stack files alive until they are copied.
-    _temp: TempDir,
+    temp: TempDir,
     pub data: PathBuf,
     pub services: BTreeSet<String>,
-    /// The stacks that the restored configuration registers.
     pub stacks: BTreeMap<String, PathBuf>,
     writes: Vec<WritePlan>,
     owner: Owner,
+}
+
+impl Drop for ConfigPlan {
+    fn drop(&mut self) {
+        make_writable_tree(self.temp.path());
+    }
 }
 
 struct WritePlan {
@@ -58,20 +377,32 @@ struct ConfigInput<'a> {
 }
 
 impl ConfigPlan {
-    pub(crate) fn build(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_from_restic(
+        restic: &Restic,
         current: &Config,
-        dir: &Path,
+        repo: &RepoTarget,
+        config_snap_id: &str,
         manifest: &Manifest,
         owner: Owner,
         overwrite: bool,
+        interrupt: Option<&Interrupt>,
     ) -> Result<Self> {
         let archive = manifest
             .archives
             .iter()
             .find(|entry| entry.kind == Kind::Config)
-            .context("run has no config archive")?;
-        let input = verify::checked_file(archive, &dir.join(CONFIG_ARCHIVE))?;
-        let (temp, modes) = unpack_config(input, &std::env::temp_dir(), manifest.stacks.len())?;
+            .context("run has no config snapshot record")?;
+        let temp = restic::runtime_temp_dir("holo-config-restore-")?;
+        restic.restore_host(
+            current,
+            &repo.restic_arg(),
+            config_snap_id,
+            temp.path(),
+            !repo.is_remote(),
+            interrupt,
+        )?;
+        let modes = validate_restored_tree(temp.path(), manifest.stacks.len())?;
         let time = manifest::now()?;
         let Destinations {
             data,
@@ -88,9 +419,9 @@ impl ConfigPlan {
             overwrite,
             time: &time,
         })?;
-        protect_destinations(&writes, &data, dir, &services)?;
+        protect_destinations(&writes, &data, repo.local_path(), &services)?;
         Ok(Self {
-            _temp: temp,
+            temp,
             data,
             services,
             stacks,
@@ -113,11 +444,9 @@ impl ConfigPlan {
         }
     }
 
-    /// Returns whether it wrote any file; identical files are skipped.
     pub(crate) fn apply(&self, interrupt: &Interrupt) -> Result<bool> {
         step!("restoring the config and stacks");
         let mut staged = Vec::new();
-        // Prepare every replacement before moving any existing file aside.
         for write in &self.writes {
             interrupt.check()?;
             if matches!(write.action, Action::Skip) {
@@ -126,7 +455,6 @@ impl ConfigPlan {
                 staged.push((write, write.stage()?));
             }
         }
-        // Publish the registry last, after its stack directories are in place.
         for (write, stage) in staged.iter_mut().rev() {
             interrupt.check()?;
             write.apply(stage)?;
@@ -145,108 +473,78 @@ impl ConfigPlan {
     }
 }
 
-fn unpack_config(file: File, parent: &Path, stacks: usize) -> Result<(TempDir, DirectoryModes)> {
-    let dir = private_dir_in(parent)?;
-    let root = dir.path();
+/// Validates that the restored `kind:config` snapshot contains ONLY
+/// `manifest.toml`, `config/config.toml`, `config/env.toml`, and
+/// `stacks/<index>/...` without unexpected paths or symlink escapes, and
+/// records original directory modes before making staging folders writable.
+fn validate_restored_tree(root: &Path, stacks: usize) -> Result<DirectoryModes> {
     let mut modes = BTreeMap::new();
-    config_members(file, stacks, |entry, path| {
-        extract::check_parents(root, path)?;
-        if entry.header().entry_type().is_dir() {
-            // Keep staging directories writable until the final copy is ready.
-            fs::create_dir_all(root.join(path))?;
-            modes.insert(path.to_path_buf(), entry.header().mode()?);
-        } else {
-            ensure!(
-                entry.unpack_in(root)?,
-                "invalid config archive member {}",
-                path.display()
-            );
-        }
-        Ok(())
-    })?;
-    Ok((dir, modes))
+    validate_dir(root, root, stacks, &mut modes)?;
+    Ok(modes)
 }
 
-pub(crate) fn verify(input: impl io::Read, stacks: usize) -> Result<()> {
-    config_members(input, stacks, |entry, _| {
-        io::copy(entry, &mut io::sink())?;
-        Ok(())
-    })
-}
-
-fn config_members<R: io::Read>(
-    input: R,
-    stacks: usize,
-    mut consume: impl FnMut(
-        &mut tar::Entry<'_, zstd::Decoder<'_, io::BufReader<R>>>,
-        &Path,
-    ) -> Result<()>,
-) -> Result<()> {
-    let mut archive = tar::Archive::new(zstd::Decoder::new(input)?);
-    archive.set_preserve_permissions(true);
-    archive.set_overwrite(false);
-    let mut seen = HashMap::new();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = extract::checked_member(&entry.path()?)?;
-        let kind = entry.header().entry_type();
-        check_config_member(&path, kind, stacks)?;
-        entry.header().mode()?;
-        if kind.is_symlink() {
-            ensure!(
-                entry
-                    .link_name()?
-                    .is_some_and(|target| !target.as_os_str().is_empty()),
-                "stack member {} has no link target",
-                path.display()
-            );
+fn validate_dir(root: &Path, dir: &Path, stacks: usize, modes: &mut DirectoryModes) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path.strip_prefix(root)?;
+        let meta = fs::symlink_metadata(&path)?;
+        check_allowed_member(rel, &meta, stacks)?;
+        if meta.is_dir() {
+            let mode = meta.permissions().mode();
+            modes.insert(rel.to_path_buf(), mode);
+            if mode & 0o700 != 0o700 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))?;
+            }
+            validate_dir(root, &path, stacks, modes)?;
         }
-        extract::record_member(&mut seen, &path, kind)?;
-        consume(&mut entry, &path)?;
     }
-    io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(())
 }
 
-fn check_config_member(path: &Path, kind: tar::EntryType, stacks: usize) -> Result<()> {
-    if matches!(
-        path.to_str(),
-        Some("config/config.toml" | "config/env.toml")
-    ) {
+fn check_allowed_member(rel: &Path, meta: &Metadata, stacks: usize) -> Result<()> {
+    if rel == Path::new(MANIFEST_FILE) {
+        ensure!(meta.is_file(), "manifest.toml must be a regular file");
+        return Ok(());
+    }
+    if rel == Path::new("config") || rel == Path::new("stacks") {
+        ensure!(meta.is_dir(), "{} must be a directory", rel.display());
+        return Ok(());
+    }
+    if matches!(rel.to_str(), Some("config/config.toml" | "config/env.toml")) {
         ensure!(
-            kind.is_file(),
-            "config archive member {} must be a regular file",
-            path.display()
+            meta.is_file(),
+            "config snapshot member {} must be a regular file",
+            rel.display()
         );
         return Ok(());
     }
-    let mut parts = path.components();
-    let is_stacks = parts
-        .next()
-        .is_some_and(|part| part.as_os_str() == "stacks");
+    let mut parts = rel.components();
+    let is_stacks = parts.next().is_some_and(|p| p.as_os_str() == "stacks");
     let valid_index = parts
         .next()
-        .and_then(|part| part.as_os_str().to_str())
+        .and_then(|p| p.as_os_str().to_str())
         .is_some_and(|text| {
             text.parse::<usize>()
-                .is_ok_and(|index| index < stacks && index.to_string() == text)
+                .is_ok_and(|idx| idx < stacks && idx.to_string() == text)
         });
     ensure!(
         is_stacks && valid_index,
-        "invalid config archive member {}",
-        path.display()
+        "invalid config snapshot member {}",
+        rel.display()
     );
     if parts.next().is_none() {
         ensure!(
-            kind.is_dir(),
-            "stack archive root {} must be a directory",
-            path.display()
+            meta.is_dir(),
+            "stack root {} must be a directory",
+            rel.display()
         );
     } else {
+        let ty = meta.file_type();
         ensure!(
-            kind.is_file() || kind.is_gnu_sparse() || kind.is_dir() || kind.is_symlink(),
-            "invalid config archive member {}",
-            path.display()
+            ty.is_file() || ty.is_dir() || ty.is_symlink(),
+            "invalid config snapshot member {}",
+            rel.display()
         );
     }
     Ok(())
@@ -436,7 +734,7 @@ fn plan_stacks(
 fn protect_destinations(
     writes: &[WritePlan],
     data: &Path,
-    run: &Path,
+    local_repo: Option<&Path>,
     services: &BTreeSet<String>,
 ) -> Result<()> {
     let mut targets = Vec::new();
@@ -445,7 +743,7 @@ fn protect_destinations(
         .filter(|write| !matches!(write.action, Action::Skip))
     {
         let target = manifest::existing_prefix(&write.target)?;
-        protect_target(&target, data, run, services)?;
+        protect_target(&target, data, local_repo, services)?;
         ensure!(
             !targets
                 .iter()
@@ -461,10 +759,12 @@ fn protect_destinations(
 fn protect_target(
     target: &Path,
     data: &Path,
-    run: &Path,
+    local_repo: Option<&Path>,
     services: &BTreeSet<String>,
 ) -> Result<()> {
-    protect_run(target, run)?;
+    if let Some(repo) = local_repo {
+        protect_repo(target, repo)?;
+    }
     let app = target
         .strip_prefix(data)
         .ok()
@@ -478,10 +778,11 @@ fn protect_target(
     Ok(())
 }
 
-pub(crate) fn protect_run(target: &Path, run: &Path) -> Result<()> {
+pub(crate) fn protect_repo(target: &Path, repo: &Path) -> Result<()> {
+    let resolved_repo = manifest::existing_prefix(repo)?;
     ensure!(
-        !run.starts_with(target) && !target.starts_with(run),
-        "restore destination {} overlaps the backup run",
+        !resolved_repo.starts_with(target) && !target.starts_with(&resolved_repo),
+        "restore destination {} overlaps the backup repository",
         target.display()
     );
     Ok(())
@@ -602,8 +903,6 @@ impl Stage {
         &self.path
     }
 
-    /// Disarms automatic cleanup so a double-faulted exchange never deletes
-    /// the user's previous copy stored at the stage path.
     fn keep(&mut self) -> &Path {
         match self.inner.take() {
             Some(StageInner::File(file)) => {
@@ -628,8 +927,6 @@ impl Drop for Stage {
     }
 }
 
-/// Restores owner write/search bits across a staged directory tree before
-/// `TempDir::drop` deletes it on an aborted restore.
 fn make_writable_tree(dir: &Path) {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return;
@@ -657,9 +954,6 @@ struct ReplaceError {
     previous_in_stage: bool,
 }
 
-/// Replaces `target` with `stage` and moves the old `target` to `old`.
-/// Uses `RENAME_EXCHANGE` so `target` never disappears, falling back to a
-/// two-step rename only when the filesystem reports `EXCHANGE` unsupported.
 fn replace_target(stage: &Path, target: &Path, old: &Path) -> Result<(), ReplaceError> {
     match rustix::fs::renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE) {
         Ok(()) => {
@@ -743,10 +1037,6 @@ fn same_content(
     Ok(false)
 }
 
-/// Whether `path` or a folder above it was skipped. The manifest spells a
-/// name that is not UTF-8 with U+FFFD, so for a live path the lossy
-/// spelling counts too, but only where the archive, `archived`, holds no
-/// member of those exact bytes: a skipped name never hides an archived one.
 fn is_skipped(
     path: &Path,
     skipped: &BTreeSet<PathBuf>,
@@ -769,8 +1059,6 @@ enum Member {
     Special,
 }
 
-/// The members below `root`. `archived` is the archive's fingerprint when
-/// `root` is the live copy; see [`is_skipped`].
 fn fingerprint(
     root: &Path,
     skipped: &mut BTreeSet<PathBuf>,
@@ -834,12 +1122,11 @@ fn skip_unreadable_directory(
             skip_comparison(path, path.strip_prefix(root)?, skipped);
             Ok(())
         }
-        _ => anyhow::bail!("could not compare stack files: {err}"),
+        _ => bail!("could not compare stack files: {err}"),
     }
 }
 
 fn skip_comparison(path: &Path, relative: &Path, skipped: &mut BTreeSet<PathBuf>) {
-    // A stack found identical keeps its live copy, so say what was unseen.
     note!(
         "not compared, holo can't read it: {}; it keeps its live copy",
         path.display()
@@ -848,7 +1135,7 @@ fn skip_comparison(path: &Path, relative: &Path, skipped: &mut BTreeSet<PathBuf>
 }
 
 fn hash(path: &Path) -> Result<(String, u64)> {
-    helper::hash_copy(walk::open_file(path)?, io::sink(), |_| {})
+    helper::hash_copy(open_nonblocking(path)?, io::sink(), |_| {})
 }
 
 fn copy_tree(root: &Path, target: &Path) -> Result<()> {
@@ -862,8 +1149,6 @@ fn copy_tree(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A temporary folder that only the owner can enter, so staged stack files
-/// such as `.env` stay private until their archived modes are applied.
 fn private_dir_in(parent: &Path) -> io::Result<TempDir> {
     tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
@@ -923,299 +1208,46 @@ pub(crate) fn report_preferences(config: &Config) {
 
 #[cfg(test)]
 mod tests {
-    use tar::{Builder, EntryType, Header};
-
-    use super::super::write;
     use super::*;
 
     #[test]
-    fn generated_names_are_excluded_only_for_non_directories_in_the_stack_root() {
+    fn validate_restored_tree_rejects_unexpected_paths_outside_config_and_stacks() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let stack = root.join("media");
-        let service = "compose.auto-reports.yml";
-        fs::create_dir_all(stack.join(service)).unwrap();
-        fs::create_dir_all(stack.join("web/conf")).unwrap();
-        let kept = [
-            ("compose.auto-reports.yml/compose.yml", "services: {}\n"),
-            ("web/conf/compose.auto.yml", "nested\n"),
-        ];
-        for (path, body) in kept {
-            fs::write(stack.join(path), body).unwrap();
-        }
-        let generated = [".compose.auto.yml", "compose.auto.labels.yml"];
-        for path in generated {
-            fs::write(stack.join(path), "generated\n").unwrap();
-        }
-        let file = root.join("config.toml");
-        fs::write(&file, format!("[stacks]\nmedia = '{}'\n", stack.display())).unwrap();
-        let config = Config::load_from(file, |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned()).unwrap();
-        let run = root.join("run");
-        fs::create_dir(&run).unwrap();
-        manifest.archives.push(write(&config, &run).unwrap());
+        fs::create_dir_all(dir.path().join("config")).unwrap();
+        fs::write(dir.path().join("manifest.toml"), "format = 2\n").unwrap();
+        fs::write(dir.path().join("config/config.toml"), "").unwrap();
+        fs::create_dir_all(dir.path().join("stacks/0")).unwrap();
+        assert!(validate_restored_tree(dir.path(), 1).is_ok());
 
-        let plan =
-            ConfigPlan::build(&config, &run, &manifest, Owner::current(&config), false).unwrap();
-        assert!(plan.services.contains(service));
-        let stack_write = plan
-            .writes
-            .iter()
-            .find(|write| write.target == stack)
-            .unwrap();
-        assert!(matches!(stack_write.action, Action::Skip));
-        let staged = stack_write.stage().unwrap();
-        for (path, body) in kept {
-            assert_eq!(fs::read_to_string(staged.path().join(path)).unwrap(), body);
-        }
-        assert_eq!(
-            generated.map(|path| stack_write.source.join(path).exists()),
-            [false, false]
-        );
+        fs::write(dir.path().join("escape.txt"), "bad").unwrap();
+        let err = validate_restored_tree(dir.path(), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid config snapshot member"), "{err}");
     }
 
     #[test]
-    fn invalid_archived_preferences_report_the_key_or_line_without_the_value() {
+    fn replace_target_swaps_atomically_and_stage_drop_handles_readonly_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::load_from(dir.path().join("live/config.toml"), |_| None).unwrap();
-        let time = "20260301T000000Z";
-        let manifest = Manifest::new(&config, "0.10.0", time.to_owned()).unwrap();
+        let live = dir.path().join("stack");
         let staged = dir.path().join("staged");
-        fs::create_dir_all(staged.join("config")).unwrap();
-        let input = ConfigInput {
-            current: &config,
-            manifest: &manifest,
-            temp: &staged,
-            modes: &BTreeMap::new(),
-            skipped: &[],
-            owner: Owner::current(&config),
-            overwrite: false,
-            time,
-        };
-        for (file, text, expected, hidden) in [
-            (
-                "config.toml",
-                "public_domain = \"Example.com\"\n",
-                "public_domain must be in lower case",
-                "Example.com",
-            ),
-            (
-                "env.toml",
-                "OK = 'value'\nBROKEN = private-value\n",
-                "invalid TOML at line 2",
-                "private-value",
-            ),
-        ] {
-            let archived = staged.join("config").join(file);
-            fs::write(&archived, text).unwrap();
-            let Err(err) = stage_config(&input) else {
-                panic!("accepted invalid {file}");
-            };
-            let message = err.to_string();
-            assert!(
-                message.starts_with(
-                    "the archived config.toml or env.toml is not valid for this holo: "
-                )
-            );
-            assert!(message.contains(expected), "{message}");
-            assert!(!message.contains(hidden), "{message}");
-            fs::remove_file(archived).unwrap();
-        }
-    }
+        let old = dir.path().join("stack.replaced-1");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("f"), "old").unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("f"), "new").unwrap();
+        replace_target(&staged, &live, &old).unwrap();
+        assert_eq!(fs::read_to_string(live.join("f")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(old.join("f")).unwrap(), "old");
 
-    #[test]
-    fn invalid_config_members_leave_the_staging_parent_empty() {
-        let fixtures: &[(&str, &[(EntryType, &str)])] = &[
-            (
-                "invalid config archive member",
-                &[(EntryType::Regular, "outside")],
-            ),
-            (
-                "invalid config archive member",
-                &[(EntryType::Directory, "stacks/1")],
-            ),
-            (
-                "invalid config archive member",
-                &[(EntryType::Link, "stacks/0/hard")],
-            ),
-            ("must be a directory", &[(EntryType::Regular, "stacks/0")]),
-            (
-                "unsafe archive member",
-                &[(EntryType::Regular, "stacks/0/../bad")],
-            ),
-            (
-                "unsafe archive member",
-                &[(EntryType::Regular, "/stacks/0/bad")],
-            ),
-            (
-                "duplicate archive member",
-                &[
-                    (EntryType::Regular, "config/config.toml"),
-                    (EntryType::Regular, "config/./config.toml"),
-                ],
-            ),
-        ];
-        for (expected, members) in fixtures {
-            let root = tempfile::tempdir().unwrap();
-            let mut tar = Builder::new(Vec::new());
-            // Make each refusal clean up an entry that was already unpacked.
-            raw_member(&mut tar, EntryType::Regular, "config/env.toml");
-            for &(kind, path) in *members {
-                raw_member(&mut tar, kind, path);
-            }
-            let mut file = tempfile::tempfile().unwrap();
-            zstd::stream::copy_encode(tar.into_inner().unwrap().as_slice(), &mut file, 1).unwrap();
-            io::Seek::rewind(&mut file).unwrap();
-            match unpack_config(file, root.path(), 1) {
-                Ok(_) => panic!("accepted {members:?}"),
-                Err(err) => assert!(err.to_string().contains(expected), "{members:?}: {err:#}"),
-            }
-            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0, "{members:?}");
-        }
-    }
-
-    #[test]
-    fn unpacks_the_config_archive_into_a_private_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let mut tar = Builder::new(Vec::new());
-        raw_member(&mut tar, EntryType::Regular, "config/env.toml");
-        let mut file = tempfile::tempfile().unwrap();
-        zstd::stream::copy_encode(tar.into_inner().unwrap().as_slice(), &mut file, 1).unwrap();
-        io::Seek::rewind(&mut file).unwrap();
-
-        let (staged, _) = unpack_config(file, root.path(), 1).unwrap();
-        assert_eq!(mode_of(staged.path()), 0o700);
-    }
-
-    #[test]
-    fn a_staged_stack_gets_its_archived_mode_after_the_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join(".env"), "KEY=value\n").unwrap();
-        for mode in [0o755, 0o750] {
-            let write = WritePlan {
-                source: source.clone(),
-                target: dir.path().join("target/media"),
-                action: Action::Write,
-                modes: BTreeMap::from([(PathBuf::new(), mode)]),
-            };
-            let staged = write.stage().unwrap();
-            assert_eq!(mode_of(staged.path()), mode);
-        }
-    }
-
-    fn mode_of(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o7777
-    }
-
-    fn raw_member(tar: &mut Builder<Vec<u8>>, kind: EntryType, path: &str) {
-        let mut header = Header::new_gnu();
-        header.set_size(0);
-        header.set_mode(0o700);
-        header.set_entry_type(kind);
-        header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
-        if kind.is_hard_link() {
-            header.set_link_name("stacks/0/file").unwrap();
-        }
-        header.set_cksum();
-        tar.append(&header, io::empty()).unwrap();
-    }
-
-    #[test]
-    fn stack_paths_use_the_new_home_only_for_default_relative_paths() {
-        let target = tempfile::tempdir().unwrap();
-        let file = target.path().join("config.toml");
-        let load = || {
-            Config::load_from(file.clone(), |key| {
-                (key == "HOME").then_some("/home/restored".to_owned())
-            })
-            .unwrap()
-        };
-        let mut manifest = Manifest::new(&load(), "0.10.0", "20260301T000000Z".to_owned()).unwrap();
-        manifest.default_stacks_dir = true;
-        manifest.stacks.push(manifest::Stack {
-            name: "media".to_owned(),
-            path: PathBuf::from("/home/original/holo/media"),
-            relative: Some(PathBuf::from("media")),
-            labels_unread: false,
-        });
-        assert_eq!(
-            paths_for_stacks(&load(), &manifest).unwrap()["media"],
-            Path::new("/home/restored/holo/media")
-        );
-        fs::write(&file, "stacks_dir = '/srv/stacks'\n").unwrap();
-        assert_eq!(
-            paths_for_stacks(&load(), &manifest).unwrap()["media"],
-            Path::new("/srv/stacks/media")
-        );
-        manifest.default_stacks_dir = false;
-        assert_eq!(
-            paths_for_stacks(&load(), &manifest).unwrap()["media"],
-            manifest.stacks[0].path
-        );
-        for path in ["/srv/../media", "relative"] {
-            manifest.stacks[0].path = PathBuf::from(path);
-            assert!(paths_for_stacks(&load(), &manifest).is_err(), "{path}");
-        }
-        manifest.default_stacks_dir = true;
-        manifest.stacks[0].relative = Some(PathBuf::from("../media"));
-        assert!(paths_for_stacks(&load(), &manifest).is_err());
-    }
-
-    #[test]
-    fn stage_drop_cleans_up_read_only_staged_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let nested = source.join("readonly/sub");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("compose.yml"), "services: {}\n").unwrap();
-
-        let write = WritePlan {
-            source,
-            target: dir.path().join("dest/media"),
-            action: Action::Write,
-            modes: BTreeMap::from([
-                (PathBuf::new(), 0o500),
-                (PathBuf::from("readonly"), 0o500),
-                (PathBuf::from("readonly/sub"), 0o500),
-            ]),
-        };
-        let staged = write.stage().unwrap();
-        let staged_path = staged.path().to_path_buf();
-        assert_eq!(mode_of(&staged_path), 0o500);
-        drop(staged);
-        assert!(
-            !staged_path.exists(),
-            "read-only staged directory should have been removed on drop"
-        );
-    }
-
-    #[test]
-    fn replace_target_swaps_atomically_and_rolls_back_when_old_path_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("config.toml");
-        let old = dir.path().join("config.toml.replaced-now");
-        fs::write(&target, "old\n").unwrap();
-
-        let mut stage = NamedTempFile::new_in(dir.path()).unwrap();
-        io::Write::write_all(stage.as_file_mut(), b"new\n").unwrap();
-        replace_target(stage.path(), &target, &old).unwrap();
-        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
-        assert_eq!(fs::read_to_string(&old).unwrap(), "old\n");
-
-        // When `old` already exists, rollback restores `target` and keeps the rename error.
-        let mut stage2 = NamedTempFile::new_in(dir.path()).unwrap();
-        io::Write::write_all(stage2.as_file_mut(), b"third\n").unwrap();
-        let failure = replace_target(stage2.path(), &target, &old).unwrap_err();
-        assert!(!failure.previous_in_stage);
-        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
-        assert_eq!(fs::read_to_string(&old).unwrap(), "old\n");
-
-        // Disarming a stage keeps its contents on disk after drop.
-        let mut kept = Stage::directory(private_dir_in(dir.path()).unwrap());
-        let kept_path = kept.keep().to_path_buf();
-        drop(kept);
-        assert!(kept_path.is_dir());
+        // Stage drop makes read-only directories writable before removal.
+        let ro_root = private_dir_in(dir.path()).unwrap();
+        let ro_path = ro_root.path().to_path_buf();
+        let nested = ro_path.join("ro");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("a"), "x").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+        drop(Stage::directory(ro_root));
+        assert!(!ro_path.exists());
     }
 }

@@ -2,7 +2,7 @@
 //! client (`__helper restic-bridge`). Keeps `rclone.conf` and network access
 //! on the host while helper containers remain `--network none`.
 
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -26,7 +26,6 @@ const ACCEPT_POLL: Duration = Duration::from_millis(25);
 
 /// Runs `operation` with a live host-side `rclone serve restic --stdio` bridge
 /// whose spawned `rclone` children are tracked directly by `interrupt`.
-#[allow(dead_code)]
 pub(crate) fn with_bridge<T>(
     rclone_repo_path: &str,
     drive_chunk_size: Option<&'static str>,
@@ -119,16 +118,21 @@ fn handle_connection<'a>(
     let (mut child, ticket) = spawn(&mut cmd).context("spawn rclone serve restic")?;
     let mut child_in = child.stdin.take().context("rclone stdin missing")?;
     let mut child_out = child.stdout.take().context("rclone stdout missing")?;
+    let child_err = child.stderr.take();
     let mut reader_stream = stream.try_clone().context("clone bridge socket")?;
     let mut writer_stream = stream;
     std::thread::scope(|scope| {
+        let err_reader = scope.spawn(move || read_stderr_debug(child_err));
         let to_child = scope.spawn(move || {
-            let _ = io::copy(&mut reader_stream, &mut child_in);
+            let _ = copy_stream(&mut reader_stream, &mut child_in);
             drop(child_in);
         });
-        let _ = io::copy(&mut child_out, &mut writer_stream);
-        let _ = writer_stream.shutdown(Shutdown::Write);
+        let _ = copy_stream(&mut child_out, &mut writer_stream);
+        // Shut down both halves once rclone closes stdout so `to_child` never
+        // blocks waiting for a peer that is waiting on our EOF.
+        let _ = writer_stream.shutdown(Shutdown::Both);
         let _ = to_child.join();
+        let _ = err_reader.join();
     });
     if let Some(ticket) = ticket {
         let _ = ticket.wait(child);
@@ -136,6 +140,16 @@ fn handle_connection<'a>(
         let _ = child.wait();
     }
     Ok(())
+}
+
+fn read_stderr_debug(stderr: Option<std::process::ChildStderr>) {
+    let Some(mut stderr) = stderr else { return };
+    let mut text = String::new();
+    let _ = stderr.read_to_string(&mut text);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        debug!("rclone serve restic stderr: {trimmed}");
+    }
 }
 
 pub(crate) fn build_serve_command(
@@ -147,7 +161,7 @@ pub(crate) fn build_serve_command(
     cmd.args(["serve", "restic", "--stdio", rclone_repo_path])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0);
     rclone::apply_env(&mut cmd, drive_chunk_size);
     cmd
@@ -156,7 +170,6 @@ pub(crate) fn build_serve_command(
 /// Container-side entry point for `holo __helper restic-bridge <socket> <sentinel>`.
 /// Validates `sentinel == "bridge"`, connects to the Unix socket, and splices
 /// stdin/stdout bidirectionally with clean half-close on EOF.
-#[allow(dead_code)]
 pub(crate) fn run_client(socket: &Path, sentinel: &str) -> Result<()> {
     ensure!(
         sentinel == SENTINEL,
@@ -170,22 +183,19 @@ pub(crate) fn run_client(socket: &Path, sentinel: &str) -> Result<()> {
 fn splice_stdio(stream: UnixStream) -> Result<()> {
     let mut sock_read = stream.try_clone().context("clone bridge socket")?;
     let mut sock_write = stream;
-    std::thread::scope(|scope| {
-        let up = scope.spawn(move || {
-            let mut stdin = io::stdin().lock();
-            let res = copy_stream(&mut stdin, &mut sock_write);
-            let _ = sock_write.shutdown(Shutdown::Write);
-            res
-        });
-        let mut stdout = io::stdout().lock();
-        let down = copy_stream(&mut sock_read, &mut stdout);
-        let _ = stdout.flush();
-        let up_res = up
-            .join()
-            .map_err(|_| anyhow::anyhow!("bridge stdin thread panicked"))?;
-        down?;
-        up_res
-    })
+    // Detached stdin->socket pump so when the server closes stdout (EOF on
+    // `sock_read`), the process exits immediately and delivers EOF to Restic's
+    // stdout pipe instead of deadlocking in `stdin.read()`.
+    let _up = std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = copy_stream(&mut stdin, &mut sock_write);
+        let _ = sock_write.shutdown(Shutdown::Write);
+    });
+    let mut stdout = io::stdout().lock();
+    let down = copy_stream(&mut sock_read, &mut stdout);
+    let _ = stdout.flush();
+    let _ = sock_read.shutdown(Shutdown::Both);
+    down
 }
 
 fn copy_stream(reader: &mut impl io::Read, writer: &mut impl io::Write) -> Result<()> {
@@ -201,15 +211,12 @@ fn copy_stream(reader: &mut impl io::Read, writer: &mut impl io::Write) -> Resul
 }
 
 /// Returns the container socket path inside `/run/holo`.
-#[allow(dead_code)]
 pub(crate) fn container_socket_path() -> PathBuf {
     PathBuf::from("/run/holo").join(SOCKET_NAME)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
-
     use super::*;
 
     #[test]

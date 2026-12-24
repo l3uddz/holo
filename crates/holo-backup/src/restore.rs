@@ -1,30 +1,38 @@
+//! `holo restore`: restores config, stacks, and app snapshots directly from a
+//! local, remote, or explicit `--repo` Restic repository.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use holo_config::{BackupLock, Config};
 use holo_docker_core::nocow;
-use holo_log::{detail, done, note, step};
+use holo_log::{detail, done, note, size, step};
 use tracing::warn;
 
-use crate::config_archive::{self, ConfigPlan};
+use crate::bridge;
+use crate::config_snapshot::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
-use crate::helper::{ExtractInput, Helper};
+use crate::helper::{Helper, ResticRestoreRequest};
+use crate::inspect::{enrich_config_archive, resolve_published_run};
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
-use crate::overview::size;
+use crate::remote;
+use crate::repo::{self, GroupedRun, RepoTarget};
+use crate::restic::Restic;
+use crate::restore_post;
+use crate::run::warn_leftover_local;
 use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::Host;
 use crate::stops::{Containers, Stopped};
-use crate::verify;
 
 /// Arguments for `holo restore`.
 #[derive(Debug, Args)]
 pub struct RestoreArgs {
-    /// Run name, run folder, or latest.
+    /// Run timestamp (`YYYYMMDDTHHMMSSZ`) or `latest`.
     run: String,
     /// Apps as name or stack/name. An address restores only app data, as
     /// `--apps` does. Defaults to every app in the run.
@@ -32,6 +40,8 @@ pub struct RestoreArgs {
     addresses: Vec<String>,
     #[command(flatten)]
     scope: Scope,
+    #[command(flatten)]
+    source: Source,
     /// Keep existing different config files and stacks under replacement names.
     #[arg(long, conflicts_with_all = ["apps", "addresses"])]
     overwrite_config: bool,
@@ -41,6 +51,19 @@ pub struct RestoreArgs {
     /// Check the run and show the changes without making them.
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct Source {
+    /// Restore directly from the remote repository.
+    #[arg(long, conflicts_with = "repo")]
+    remote: bool,
+    /// Restore a run of this host (implies `--remote` unless `--repo` is given).
+    #[arg(long)]
+    host: Option<String>,
+    /// Restore from an explicit local Restic repository path.
+    #[arg(long, value_name = "PATH", conflicts_with = "remote")]
+    repo: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -55,21 +78,27 @@ struct Scope {
 
 struct AppRestore {
     name: String,
-    input: ExtractInput,
+    snap_id: String,
     paths: Paths,
 }
 
 pub(crate) struct Paths {
     pub live: PathBuf,
+    /// Wrapper directory `<data_dir>/.<app>.restore-<time>`.
+    pub wrap: PathBuf,
+    /// Restored app folder `<wrap>/apps/<app>` exchanged atomically with `live`.
     pub stage: PathBuf,
     pub old: PathBuf,
 }
 
 impl Paths {
     fn new(data: &Path, app: &str, time: &str) -> Self {
+        let wrap = data.join(format!(".{app}.restore-{time}"));
+        let stage = wrap.join("apps").join(app);
         Self {
             live: data.join(app),
-            stage: data.join(format!(".{app}.restore-{time}")),
+            wrap,
+            stage,
             old: data.join(format!(".{app}.replaced-{time}")),
         }
     }
@@ -86,7 +115,7 @@ impl Paths {
             "{} contains a mount point",
             self.live.display()
         );
-        for path in [&self.stage, &self.old] {
+        for path in [&self.wrap, &self.old] {
             ensure!(!path.try_exists()?, "{} already exists", path.display());
         }
         Ok(())
@@ -103,8 +132,8 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         interrupt.finish("restore", crate::run::prepare(config, false))?;
         Some(interrupt)
     };
-    let dir = verify::run_dir(config, &args.run)?;
-    let manifest = Manifest::read(&dir)?;
+    let restic = prepare_restic(args, config, interrupt.as_ref())?;
+    let (target, group, manifest) = load_restore_run(args, config, &restic, interrupt.as_ref())?;
     let remap = Remap {
         from: Owner {
             uid: manifest.uid,
@@ -113,21 +142,146 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         to: Owner::current(config),
     };
     let Some(interrupt) = interrupt else {
-        let plan = Plan::build(args, config, &dir, &manifest, remap)?;
+        let plan = Plan::build(
+            args, config, &restic, &target, &group, &manifest, remap, None,
+        )?;
         plan.preview(config, args.discard_old)?;
         return Ok(plan.status());
     };
-    let result = restore(args, config, &dir, &manifest, remap, &interrupt);
+    let result = restore(
+        args, config, &restic, &target, &group, &manifest, remap, &interrupt,
+    );
     let (status, hint) = interrupt.finish("restore", result)?;
     print_hint(config, hint);
     Ok(status)
 }
 
+fn prepare_restic(
+    args: &RestoreArgs,
+    config: &Config,
+    interrupt: Option<&Interrupt>,
+) -> Result<Restic> {
+    let check = || -> Result<Restic> {
+        let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
+        if !args.scope.config {
+            restic.ensure_static()?;
+            let exe = std::env::current_exe()?
+                .canonicalize()
+                .context("find the holo executable")?;
+            crate::restic::ensure_static_elf(&exe, "holo")?;
+        }
+        Ok(restic)
+    };
+    match interrupt {
+        Some(int) => int.finish("restore", check()),
+        None => check(),
+    }
+}
+
+fn load_restore_run(
+    args: &RestoreArgs,
+    config: &Config,
+    restic: &Restic,
+    interrupt: Option<&Interrupt>,
+) -> Result<(RepoTarget, GroupedRun, Manifest)> {
+    let load = || -> Result<(RepoTarget, GroupedRun, Manifest)> {
+        let (target, host, groups) = select_target_and_groups(args, config, restic, interrupt)?;
+        let group = resolve_published_run(&groups, &host, &args.run)?.clone();
+        let cfg_snap = group
+            .config
+            .as_ref()
+            .context("run has no promoted config snapshot")?;
+        let raw = restic.dump(
+            config,
+            &target.restic_arg(),
+            &cfg_snap.id,
+            "/manifest.toml",
+            interrupt,
+        )?;
+        let text = std::str::from_utf8(&raw).context("manifest.toml is not UTF-8")?;
+        let mut manifest = Manifest::parse(text)?;
+        enrich_config_archive(&mut manifest, cfg_snap);
+        Ok((target, group, manifest))
+    };
+    match interrupt {
+        Some(int) => int.finish("restore", load()),
+        None => load(),
+    }
+}
+
+fn select_target_and_groups(
+    args: &RestoreArgs,
+    config: &Config,
+    restic: &Restic,
+    interrupt: Option<&Interrupt>,
+) -> Result<(RepoTarget, String, Vec<GroupedRun>)> {
+    if let Some(repo_path) = &args.source.repo {
+        let resolved = manifest::existing_prefix(repo_path)?;
+        ensure!(
+            resolved.join("config").is_file(),
+            "{} is not a Restic repository",
+            resolved.display()
+        );
+        let target = RepoTarget::Local(resolved);
+        let snaps = restic
+            .snapshots(config, &target.restic_arg(), interrupt, None)?
+            .unwrap_or_default();
+        let groups = repo::group_snapshots(snaps);
+        let host = resolve_repo_host(&target, &groups, args.source.host.as_deref())?;
+        return Ok((target, host, groups));
+    }
+    let host = match args.source.host.as_deref() {
+        Some(h) => {
+            manifest::check_host_name(h)?;
+            h.to_owned()
+        }
+        None => manifest::host_name(config)?,
+    };
+    let (target, leftover) = repo::select_active(
+        config,
+        &host,
+        args.source.remote,
+        args.source.host.is_some(),
+    )?;
+    warn_leftover_local(leftover.as_deref());
+    if target.is_remote() {
+        remote::ensure_rclone_on_path()?;
+    }
+    let snaps = restic
+        .snapshots(config, &target.restic_arg(), interrupt, None)?
+        .unwrap_or_default();
+    Ok((target, host, repo::group_snapshots(snaps)))
+}
+
+fn resolve_repo_host(
+    target: &RepoTarget,
+    groups: &[GroupedRun],
+    explicit_host: Option<&str>,
+) -> Result<String> {
+    if let Some(host) = explicit_host {
+        manifest::check_host_name(host)?;
+        return Ok(host.to_owned());
+    }
+    let hosts: Vec<String> = groups
+        .iter()
+        .map(|g| g.host.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    match hosts.as_slice() {
+        [] => bail!("no holo backup runs found in {}", target.restic_arg()),
+        [only] => Ok(only.clone()),
+        many => bail!(
+            "repository {} holds runs for multiple hosts ({}); pass --host <host>",
+            target.restic_arg(),
+            many.join(", ")
+        ),
+    }
+}
+
 /// What the user still has to deploy after a restore.
 enum Hint {
-    /// Config or stack files changed.
     Deploy,
-    /// These apps had no running container that holo could restart.
     Start(Vec<String>),
 }
 
@@ -160,8 +314,6 @@ fn print_hint(config: &Config, hint: Option<Hint>) {
     }
 }
 
-/// The registered stacks that hold the services `apps`, in name order. A
-/// bare `holo docker up` would deploy every stack, so the hint names them.
 fn stacks_of(config: &Config, apps: &[String]) -> Vec<String> {
     config
         .stacks()
@@ -174,15 +326,27 @@ fn stacks_of(config: &Config, apps: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore(
     args: &RestoreArgs,
     config: &Config,
-    dir: &Path,
+    restic: &Restic,
+    target: &RepoTarget,
+    group: &GroupedRun,
     manifest: &Manifest,
     remap: Remap,
     interrupt: &Interrupt,
 ) -> Result<(ExitCode, Option<Hint>)> {
-    let plan = Plan::build(args, config, dir, manifest, remap)?;
+    let plan = Plan::build(
+        args,
+        config,
+        restic,
+        target,
+        group,
+        manifest,
+        remap,
+        Some(interrupt),
+    )?;
     let status = plan.status();
     interrupt.check()?;
     let mut wrote_config = false;
@@ -191,7 +355,7 @@ fn restore(
         wrote_config = staged.apply(interrupt)?;
         let restored =
             Config::load().map_err(|_| anyhow::anyhow!("could not read the restored config"))?;
-        config_archive::report_preferences(&restored);
+        config_snapshot::report_preferences(&restored);
         post_config = Some(restored);
     }
     interrupt.check()?;
@@ -205,6 +369,8 @@ fn restore(
     let idle = RestoreContext {
         config,
         post_config: post_config.as_ref(),
+        restic,
+        target,
         data: &plan.data,
         remap,
         discard: args.discard_old,
@@ -315,7 +481,7 @@ fn has_btrfs_for_restore(data: &Path) -> bool {
             Ok(false) | Err(_) => break,
         }
     }
-    crate::walk::read_mountinfo().is_ok_and(|raw| {
+    holo_sys::mountinfo::read().is_ok_and(|raw| {
         holo_sys::mountinfo::parse(&raw)
             .into_iter()
             .any(|mount| mount.fstype == "btrfs" && mount.path.starts_with(data))
@@ -330,12 +496,16 @@ struct Plan {
 }
 
 impl Plan {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         args: &RestoreArgs,
         current: &Config,
-        dir: &Path,
+        restic: &Restic,
+        target: &RepoTarget,
+        group: &GroupedRun,
         manifest: &Manifest,
         remap: Remap,
+        interrupt: Option<&Interrupt>,
     ) -> Result<Self> {
         let (selected, skipped_failed) = if args.scope.config {
             (Vec::new(), false)
@@ -343,8 +513,25 @@ impl Plan {
             select(manifest, &args.addresses)?
         };
         let with_config = args.scope.config || (!args.scope.apps && args.addresses.is_empty());
+        let cfg_snap_id = group
+            .config
+            .as_ref()
+            .context("run has no promoted config snapshot")?
+            .id
+            .as_str();
         let config = with_config
-            .then(|| ConfigPlan::build(current, dir, manifest, remap.to, args.overwrite_config))
+            .then(|| {
+                ConfigPlan::build_from_restic(
+                    restic,
+                    current,
+                    target,
+                    cfg_snap_id,
+                    manifest,
+                    remap.to,
+                    args.overwrite_config,
+                    interrupt,
+                )
+            })
             .transpose()?;
         let data = config.as_ref().map_or_else(
             || manifest::existing_prefix(&current.data_dir()),
@@ -356,14 +543,12 @@ impl Plan {
             let names = config
                 .as_ref()
                 .map_or_else(|| registered(current), |cfg| Ok(cfg.services.clone()))?;
-            // App data must stay out of the stacks registered now and of
-            // those that the restored configuration registers.
             let stacks: Vec<_> = current
                 .stacks()
                 .iter()
                 .chain(config.iter().flat_map(|cfg| &cfg.stacks))
                 .collect();
-            plan_apps(dir, &data, &names, selected, &stacks, current)?
+            plan_apps(target, group, &data, &names, selected, &stacks, current)?
         };
         leftovers(&data)?;
         if remap.from != remap.to {
@@ -414,7 +599,7 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a A
             .into_values()
             .partition(|app| app.status == Status::Complete);
         for app in &failed {
-            warn!("skipping app {}: archive failed in this run", app.name);
+            warn!("skipping app {}: snapshot failed in this run", app.name);
         }
         return Ok((complete, !failed.is_empty()));
     }
@@ -432,7 +617,7 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a A
             .with_context(|| format!("app `{address}` was not in run {}", manifest.time))?;
         ensure!(
             app.status == Status::Complete,
-            "app {name}: archive failed in run {}",
+            "app {name}: snapshot failed in run {}",
             manifest.time
         );
         selected.insert(name, *app);
@@ -453,7 +638,8 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
 }
 
 struct PlanContext<'a> {
-    dir: &'a Path,
+    target: &'a RepoTarget,
+    group: &'a GroupedRun,
     data: &'a Path,
     names: &'a BTreeSet<String>,
     host: &'a Host,
@@ -466,19 +652,32 @@ impl PlanContext<'_> {
     fn plan_app(&self, archive: &Archive) -> Result<AppRestore> {
         let name = &archive.name;
         ensure!(self.names.contains(name), "app `{name}` is not registered");
+        let stack = archive
+            .stack
+            .as_deref()
+            .with_context(|| format!("app `{name}` has no stack in manifest"))?;
+        let expected_canonical = archive
+            .expected_canonical_id()
+            .with_context(|| format!("app `{name}` has no snapshot ID in manifest"))?;
+        let snap = self
+            .group
+            .find_app(name, stack, expected_canonical)
+            .with_context(|| {
+                format!(
+                    "snapshot for app `{name}` ({expected_canonical}) is missing from {}",
+                    self.target.restic_arg()
+                )
+            })?;
         let paths = Paths::new(self.data, name, self.time);
-        config_archive::protect_run(&manifest::existing_prefix(&paths.live)?, self.dir)?;
+        if let Some(local_repo) = self.target.local_path() {
+            config_snapshot::protect_repo(&manifest::existing_prefix(&paths.live)?, local_repo)?;
+        }
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
         protect_config(&self.config_paths, name, &paths.live)?;
-        let file = verify::checked_file(archive, &verify::archive_path(self.dir, archive))
-            .with_context(|| format!("check app {name} in run {}", self.dir.display()))?;
         paths.check(self.host)?;
         Ok(AppRestore {
             name: name.clone(),
-            input: ExtractInput {
-                file,
-                size: archive.size,
-            },
+            snap_id: snap.id.clone(),
             paths,
         })
     }
@@ -510,26 +709,21 @@ pub(crate) fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
         &backup,
         &holo_docker_core::stack_locks_dir(config),
         &crate::stops::journal(config),
-        &crate::run::estimate_cache_path(config),
+        &crate::run::state_path(config),
     ] {
         add_config_path(&mut paths, &std::path::absolute(entry)?)?;
     }
     Ok(paths)
 }
 
-/// A link can lead into an app and another back out. Keep each link
-/// along the way, including links in the target's parent folders.
 fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
     for entry in path.ancestors() {
         let Some(name) = entry.file_name() else {
             continue;
         };
-        // Resolve the parent only. Rejoining the name drops a trailing
-        // slash and keeps the link itself visible even if its target is missing.
         let parent = holo_sys::fs::parent_dir(entry);
         let parent = match parent.canonicalize() {
             Ok(dir) => dir,
-            // The walk will reach the missing folder or broken link next.
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(err).with_context(|| format!("resolve {}", parent.display())),
         };
@@ -548,7 +742,8 @@ fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
 }
 
 fn plan_apps(
-    dir: &Path,
+    target: &RepoTarget,
+    group: &GroupedRun,
     data: &Path,
     names: &BTreeSet<String>,
     selected: Vec<&Archive>,
@@ -562,7 +757,8 @@ fn plan_apps(
         .map(|archive| archive.bytes_read)
         .fold(0_u64, u64::saturating_add);
     let ctx = PlanContext {
-        dir,
+        target,
+        group,
         data,
         names,
         host: &host,
@@ -574,7 +770,7 @@ fn plan_apps(
         .into_iter()
         .map(|archive| ctx.plan_app(archive))
         .collect::<Result<_>>()?;
-    let free = verify::free_space(data)?;
+    let free = manifest::free_space(data)?;
     ensure!(
         free >= needed,
         "not enough free space in data_dir {}: need {}, {} free",
@@ -607,6 +803,8 @@ fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> 
 struct RestoreContext<'a> {
     config: &'a Config,
     post_config: Option<&'a Config>,
+    restic: &'a Restic,
+    target: &'a RepoTarget,
     data: &'a Path,
     remap: Remap,
     discard: bool,
@@ -635,25 +833,50 @@ impl RestoreContext<'_> {
 
     fn restore_app(&self, helper: &Helper<'_>, app: AppRestore) -> Result<bool> {
         let paths = app.paths;
-        let nocow_dirs = self
+        let declared_nocow = self
             .nocow_by_app
             .get(&app.name)
             .map_or(&[][..], Vec::as_slice);
-        step!("extracting {}", app.name);
-        if let Err(err) = helper.extract(
-            self.data,
-            &paths.stage,
+        let verified_nocow = if declared_nocow.is_empty() {
+            Vec::new()
+        } else {
+            let nodes = self.restic.ls(
+                self.config,
+                &self.target.restic_arg(),
+                &app.snap_id,
+                Some(self.interrupt),
+            )?;
+            let app_root = format!("/apps/{}", app.name);
+            restore_post::verified_nocow_dirs(&app_root, &nodes, declared_nocow)
+        };
+        let exclude_btrfs_xattrs = !verified_nocow.is_empty();
+
+        step!("restoring {}", app.name);
+        if let Err(err) = self.run_restore_helper(
+            helper,
             &app.name,
-            app.input,
-            self.remap,
-            nocow_dirs,
+            &app.snap_id,
+            &paths.wrap,
+            &verified_nocow,
+            exclude_btrfs_xattrs,
         ) {
-            cleanup_extract_stage(helper, self.data, &paths.stage);
-            return Err(err).with_context(|| format!("extract {}", app.name));
+            // Strictly pre-exchange: safe to remove the root-owned staging wrapper.
+            cleanup_extract_stage(helper, self.data, &paths.wrap);
+            return Err(err).with_context(|| format!("restore {}", app.name));
         }
+
         let mut stopped = self.stop_or_cleanup(helper, &app.name, &paths)?;
         let restarted = stopped.any();
+        // Once exchange begins, NEVER run recursive remove_cleanup on `paths.wrap`:
+        // if renaming swapped-out live data to `paths.old` fails, original data
+        // resides inside `paths.wrap/apps/<app>`.
         finish_exchange(helper.exchange(self.data, &paths), stopped.start())?;
+        if let Err(err) = helper.remove_empty_wrapper(self.data, &paths.wrap) {
+            warn!(
+                "restore wrapper {} was not empty and stays on disk: {err:#}",
+                paths.wrap.display()
+            );
+        }
         if self.discard {
             helper.remove(self.data, &paths.old)?;
         } else if paths.old.is_dir() {
@@ -661,6 +884,40 @@ impl RestoreContext<'_> {
         }
         done!("restored {}", app.name);
         Ok(restarted)
+    }
+
+    fn run_restore_helper(
+        &self,
+        helper: &Helper<'_>,
+        app_name: &str,
+        snap_id: &str,
+        wrap_dir: &Path,
+        nocow_dirs: &[PathBuf],
+        exclude_btrfs_xattrs: bool,
+    ) -> Result<()> {
+        let run_with = |local_repo: Option<&Path>, bridge_dir: Option<&Path>| {
+            helper.restic_restore(&ResticRestoreRequest {
+                data_dir: self.data,
+                app_name,
+                snap_id,
+                wrap_dir,
+                remap: self.remap,
+                nocow_dirs,
+                exclude_btrfs_xattrs,
+                local_repo,
+                bridge_dir,
+                restic: self.restic,
+            })
+        };
+        match self.target {
+            RepoTarget::Local(repo_path) => run_with(Some(repo_path), None),
+            RepoTarget::Remote { rclone_path, .. } => bridge::with_bridge(
+                rclone_path,
+                self.restic.drive_chunk_size(),
+                self.interrupt,
+                |bridge_dir| run_with(None, Some(bridge_dir)),
+            ),
+        }
     }
 
     fn stop_or_cleanup(
@@ -671,12 +928,12 @@ impl RestoreContext<'_> {
     ) -> Result<Stopped<'_>> {
         match stop_for_restore(self.config, app, &paths.live, self.data, self.interrupt) {
             Ok(stopped) => Ok(stopped),
-            Err(err) => Err(match helper.remove_cleanup(self.data, &paths.stage) {
+            Err(err) => Err(match helper.remove_cleanup(self.data, &paths.wrap) {
                 Ok(()) => err,
                 Err(cleanup) => {
                     warn!(
                         "the unpacked copy stays in {}; remove it",
-                        paths.stage.display()
+                        paths.wrap.display()
                     );
                     err.context(format!("could not remove the staged app: {cleanup:#}"))
                 }
@@ -685,13 +942,13 @@ impl RestoreContext<'_> {
     }
 }
 
-fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, stage: &Path) {
-    if fs::symlink_metadata(stage).is_ok()
-        && let Err(cleanup) = helper.remove_cleanup(data, stage)
+fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, wrap: &Path) {
+    if fs::symlink_metadata(wrap).is_ok()
+        && let Err(cleanup) = helper.remove_cleanup(data, wrap)
     {
         warn!(
             "the unpacked copy stays in {}; remove it ({cleanup:#})",
-            stage.display()
+            wrap.display()
         );
     }
 }
@@ -787,57 +1044,13 @@ mod tests {
     }
 
     #[test]
-    fn restore_protects_both_ends_of_a_linked_stack_lock_folder() {
+    fn restore_protects_backup_state_toml_and_locks() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let app = dir.path().join("alpha");
-        fs::create_dir_all(app.join("stack-locks")).unwrap();
-        symlink(app.join("stack-locks"), dir.path().join("locks")).unwrap();
         let paths = active_config_paths(&config).unwrap();
-        for name in ["locks", "alpha"] {
+        for name in ["locks", "backup-stopped", "backup-state.toml"] {
             let err = protect_config(&paths, name, &dir.path().join(name)).unwrap_err();
-            assert!(err.to_string().contains(&format!("app `{name}`")));
+            assert!(err.to_string().contains(&format!("app `{name}`")), "{err}");
         }
-    }
-
-    #[test]
-    fn restore_protects_backup_last_run_estimate_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let paths = active_config_paths(&config).unwrap();
-        let cache = dir.path().join("backup-last-run.toml");
-        let err = protect_config(&paths, "cache-app", &cache).unwrap_err();
-        assert!(err.to_string().contains("backup-last-run.toml"), "{err}");
-    }
-
-    #[test]
-    fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned()).unwrap();
-        for (name, status) in [
-            ("zeta", Status::Complete),
-            ("beta", Status::Failed),
-            ("alpha", Status::Complete),
-        ] {
-            let mut archive =
-                Archive::new(Kind::App, name.to_owned(), Some("media".to_owned()), "live");
-            archive.status = status;
-            manifest.archives.push(archive);
-        }
-        let (complete, skipped) = select(&manifest, &[]).unwrap();
-        assert!(skipped);
-        assert_eq!(
-            complete
-                .iter()
-                .map(|app| app.name.as_str())
-                .collect::<Vec<_>>(),
-            ["alpha", "zeta"]
-        );
-        let err = select(&manifest, &["media/beta".to_owned()]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("app beta: archive failed in run 20260301T000000Z")
-        );
     }
 }

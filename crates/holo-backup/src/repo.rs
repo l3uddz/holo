@@ -23,7 +23,6 @@ pub(crate) const TAG_STATE_PENDING: &str = "state:pending";
 pub(crate) const TAG_STATE_COMPLETE: &str = "state:complete";
 
 /// Resolved Restic repository target.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RepoTarget {
     Local(PathBuf),
@@ -35,7 +34,6 @@ pub(crate) enum RepoTarget {
     },
 }
 
-#[allow(dead_code)]
 impl RepoTarget {
     pub(crate) fn restic_arg(&self) -> String {
         match self {
@@ -64,7 +62,6 @@ impl RepoTarget {
 }
 
 /// Returns `<backup_dir>/repo`.
-#[allow(dead_code)]
 pub(crate) fn local_repo_path(config: &Config) -> Result<PathBuf> {
     let dir = config.backup_dir().context(
         "backup_dir is not set. Set backup_dir with `holo config set backup_dir <path>`",
@@ -73,7 +70,6 @@ pub(crate) fn local_repo_path(config: &Config) -> Result<PathBuf> {
 }
 
 /// Returns `RepoTarget::Remote` for `<backup_remote>/<host>/repo`.
-#[allow(dead_code)]
 pub(crate) fn remote_repo(config: &Config, host: &str) -> Result<RepoTarget> {
     let remote = config.get(Key::BackupRemote).context(
         "backup_remote is not set. Set backup_remote with `holo config set backup_remote <remote>`",
@@ -88,7 +84,6 @@ pub(crate) fn remote_repo(config: &Config, host: &str) -> Result<RepoTarget> {
 
 /// Resolves Restic's cache directory (`RESTIC_CACHE_DIR` if non-empty, else
 /// `$XDG_CACHE_HOME/holo/restic`, else `$HOME/.cache/holo/restic`).
-#[allow(dead_code)]
 pub(crate) fn cache_dir() -> PathBuf {
     if let Some(custom) = env::var_os("RESTIC_CACHE_DIR").filter(|val| !val.is_empty()) {
         return PathBuf::from(custom);
@@ -101,7 +96,6 @@ pub(crate) fn cache_dir() -> PathBuf {
 
 /// Resolves host-owned disk temp directory for helper pack staging and
 /// `/var/tmp/holo/excludes` (`$XDG_CACHE_HOME/holo/restic-tmp`).
-#[allow(dead_code)]
 pub(crate) fn temp_dir() -> PathBuf {
     xdg::cache_home(|name| env::var_os(name))
         .unwrap_or_else(env::temp_dir)
@@ -115,7 +109,6 @@ pub(crate) fn temp_dir() -> PathBuf {
 ///
 /// Also returns a leftover `<backup_dir>/repo` path when `backup_keep_local == 0`
 /// and `<backup_dir>/repo` still exists on disk so callers can warn once.
-#[allow(dead_code)]
 pub(crate) fn select_active(
     config: &Config,
     host: &str,
@@ -140,7 +133,6 @@ pub(crate) fn select_active(
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn keep_local_count(config: &Config) -> Result<usize> {
     config
         .get(Key::BackupKeepLocal)
@@ -183,7 +175,6 @@ pub(crate) fn decode_app_tag(raw: &str) -> Option<String> {
     Some(out)
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_app_tags(run: &str, app: &str, stack: &str, mode: &str) -> Vec<String> {
     vec![
         TAG_HOLO.to_owned(),
@@ -195,7 +186,6 @@ pub(crate) fn build_app_tags(run: &str, app: &str, stack: &str, mode: &str) -> V
     ]
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_config_tags(
     run: &str,
     apps_total: usize,
@@ -221,7 +211,6 @@ pub(crate) fn build_config_tags(
 }
 
 /// Published state encoded in `kind:config` snapshot tags.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunState {
     Complete,
@@ -230,7 +219,6 @@ pub(crate) enum RunState {
 }
 
 impl RunState {
-    #[allow(dead_code)]
     pub(crate) const fn health(self) -> RunHealth {
         match self {
             Self::Complete => RunHealth::Healthy,
@@ -239,7 +227,6 @@ impl RunState {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn display(self) -> String {
         match self {
             Self::Complete => "complete".to_owned(),
@@ -250,7 +237,6 @@ impl RunState {
 }
 
 /// One `kind:app` snapshot inside a [`GroupedRun`].
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct AppSnapshot {
     pub app: String,
@@ -261,7 +247,6 @@ pub(crate) struct AppSnapshot {
 
 /// Summary tags parsed from a promoted `kind:config` snapshot for fast `ls`
 /// and TUI refreshes without running `restic dump`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigSummaryTags {
     pub state: RunState,
@@ -272,7 +257,6 @@ pub(crate) struct ConfigSummaryTags {
 }
 
 /// Snapshots belonging to one `(host, run_time)` pair inside one repository.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct GroupedRun {
     pub host: String,
@@ -288,7 +272,6 @@ pub(crate) struct GroupedRun {
     pub apps: Vec<AppSnapshot>,
 }
 
-#[allow(dead_code)]
 impl GroupedRun {
     /// Effective run state in this repository. A promoted `kind:config` counts
     /// as incomplete if fewer `kind:app` snapshots exist than `complete_apps`.
@@ -392,7 +375,6 @@ impl GroupedRun {
 /// Groups raw Restic snapshots tagged `holo` by `(hostname, run:<time>)`,
 /// preferring promoted `kind:config` snapshots over leftover `state:pending`
 /// siblings.
-#[allow(dead_code)]
 pub(crate) fn group_snapshots(snapshots: Vec<Snapshot>) -> Vec<GroupedRun> {
     let mut map: BTreeMap<(String, String), GroupedRun> = BTreeMap::new();
     for snap in snapshots {
@@ -475,7 +457,6 @@ fn parse_state_tag(snap: &Snapshot) -> Option<RunState> {
 
 /// Checks whether two promoted `kind:config` snapshots across repositories
 /// represent the exact same promoted config snapshot (`canonical_id` + tags).
-#[allow(dead_code)]
 pub(crate) fn config_matches(local: &Snapshot, remote: &Snapshot) -> bool {
     local.canonical_id() == remote.canonical_id()
         && local.hostname == remote.hostname
@@ -487,7 +468,6 @@ pub(crate) fn config_matches(local: &Snapshot, remote: &Snapshot) -> bool {
 
 /// Checks whether a local `AppSnapshot` is present in `remote_run` using
 /// canonical ID (`original.unwrap_or(id)`) plus host/run/app/stack tags.
-#[allow(dead_code)]
 pub(crate) fn app_present_in(local: &AppSnapshot, remote_run: &GroupedRun) -> bool {
     remote_run.host == local.snapshot.hostname
         && remote_run
@@ -496,7 +476,6 @@ pub(crate) fn app_present_in(local: &AppSnapshot, remote_run: &GroupedRun) -> bo
 }
 
 /// Upload status of a local run relative to the remote repository.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UploadPlace {
     LocalOnly,
@@ -507,7 +486,6 @@ pub(crate) enum UploadPlace {
 /// Determines whether `local` is completely mirrored in `remote` by matching
 /// the promoted `kind:config` AND every completed `kind:app` snapshot via
 /// canonical ID (`original.unwrap_or(id)`) and tags.
-#[allow(dead_code)]
 pub(crate) fn classify_upload(local: &GroupedRun, remote: Option<&GroupedRun>) -> UploadPlace {
     let Some(remote) = remote else {
         return UploadPlace::LocalOnly;
@@ -531,7 +509,6 @@ pub(crate) fn classify_upload(local: &GroupedRun, remote: Option<&GroupedRun>) -
 
 /// Returns the newest completed `kind:app` snapshot ID for `(host, app, stack)`
 /// to pass as `--parent` on the next backup of that app.
-#[allow(dead_code)]
 pub(crate) fn latest_app_parent(
     runs: &[GroupedRun],
     host: &str,
@@ -550,7 +527,6 @@ pub(crate) fn latest_app_parent(
 
 /// Refuses a non-empty local directory at `<backup_dir>/repo` that does not
 /// contain a Restic `config` file.
-#[allow(dead_code)]
 pub(crate) fn check_local_repo_dir(repo_dir: &Path) -> Result<bool> {
     if !repo_dir.exists() {
         return Ok(false);
@@ -578,7 +554,6 @@ pub(crate) fn check_local_repo_dir(repo_dir: &Path) -> Result<bool> {
 
 /// Ensures `target` is initialized, copying chunker parameters from
 /// `align_from` when that sibling repository already exists.
-#[allow(dead_code)]
 pub(crate) fn ensure_initialized(
     restic: &Restic,
     config: &Config,
@@ -627,12 +602,9 @@ mod tests {
     fn snap(id: &str, orig: Option<&str>, host: &str, tags: &[&str]) -> Snapshot {
         Snapshot {
             id: id.to_owned(),
-            short_id: id[..id.len().min(8)].to_owned(),
             original: orig.map(str::to_owned),
-            time: "2026-12-23T03:00:00Z".to_owned(),
             hostname: host.to_owned(),
             tags: tags.iter().map(|s| (*s).to_owned()).collect(),
-            paths: vec!["/apps/plex".to_owned()],
             summary: None,
         }
     }

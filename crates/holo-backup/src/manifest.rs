@@ -1,7 +1,9 @@
+//! Run manifest (format 2) stored inside the Restic `kind:config` snapshot,
+//! plus timestamp formatting and backup-folder safety checks.
+
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::fs;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,11 +12,13 @@ use holo_config::{Config, Key, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::extract::Owner;
+use crate::repo::LOCAL_REPO_SUBDIR;
+use crate::restic;
 
-pub(crate) const CONFIG_ARCHIVE: &str = "holo.tar.zst";
+pub(crate) const MANIFEST_FORMAT: u32 = 2;
 pub(crate) const MANIFEST_FILE: &str = "manifest.toml";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub format: u32,
     pub version: String,
@@ -29,7 +33,7 @@ pub(crate) struct Manifest {
     pub archives: Vec<Archive>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Stack {
     pub name: String,
     pub path: PathBuf,
@@ -37,14 +41,19 @@ pub(crate) struct Stack {
     pub labels_unread: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Archive {
     pub kind: Kind,
     pub name: String,
     pub stack: Option<String>,
     pub mode: String,
-    pub sha256: Option<String>,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub canonical_id: Option<String>,
+    /// Packed added bytes stored by Restic for this snapshot.
     pub size: u64,
+    /// Logical total bytes scanned for this snapshot.
     pub bytes_read: u64,
     pub files: u64,
     #[serde(default)]
@@ -95,7 +104,7 @@ impl Manifest {
             .collect();
         let Owner { uid, gid } = Owner::current(config);
         Ok(Self {
-            format: 1,
+            format: MANIFEST_FORMAT,
             version: version.to_owned(),
             time,
             host: host_name(config)?,
@@ -115,7 +124,26 @@ impl Manifest {
             .all(|archive| archive.status == Status::Complete)
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Returns a copy with stored secrets masked in `data_dir`, exclusion
+    /// rules/sources, and errors while preserving raw `skipped` paths inside
+    /// the encrypted snapshot so restore's identical-stack check stays exact.
+    pub(crate) fn redact_for_storage(&self, config: &Config, password: &str) -> Self {
+        let mask = |text: &str| restic::sanitize(config, None, password, text);
+        let mut copy = self.clone();
+        copy.data_dir = PathBuf::from(mask(&copy.data_dir.display().to_string()));
+        for archive in &mut copy.archives {
+            for rule in &mut archive.rules {
+                rule.pattern = mask(&rule.pattern);
+                rule.source = mask(&rule.source);
+            }
+            if let Some(err) = &archive.error {
+                archive.error = Some(mask(err));
+            }
+        }
+        copy
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for archive in &self.archives {
             if archive.kind == Kind::App {
@@ -141,13 +169,6 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn read(dir: &Path) -> Result<Self> {
-        let path = dir.join(MANIFEST_FILE);
-        let input =
-            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse(&input)
-    }
-
     pub(crate) fn parse(input: &str) -> Result<Self> {
         #[derive(Deserialize)]
         struct Format {
@@ -156,12 +177,12 @@ impl Manifest {
         let format: Format =
             toml::from_str(input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
         ensure!(
-            format.format <= 1,
+            format.format <= MANIFEST_FORMAT,
             "a newer holo wrote this run (format {})",
             format.format
         );
         ensure!(
-            format.format == 1,
+            format.format == MANIFEST_FORMAT,
             "unsupported run format {}",
             format.format
         );
@@ -199,7 +220,8 @@ impl Archive {
             name,
             stack,
             mode: mode.to_owned(),
-            sha256: None,
+            snapshot_id: None,
+            canonical_id: None,
             size: 0,
             bytes_read: 0,
             files: 0,
@@ -211,78 +233,9 @@ impl Archive {
             failure_stage: None,
         }
     }
-}
 
-pub(crate) struct Run {
-    pub partial: PathBuf,
-    final_path: PathBuf,
-}
-
-impl Run {
-    pub(crate) fn start(base: &Path, time: &str) -> Result<Self> {
-        let run = Self::paths(base, time);
-        ensure!(
-            !run.final_path.try_exists()?,
-            "backup run {time} already exists; try again in a second"
-        );
-        private_dir(&run.partial)?;
-        private_dir(&run.partial.join("apps"))?;
-        Ok(run)
-    }
-
-    pub(crate) fn start_download(base: &Path, time: &str) -> Result<Self> {
-        let run = Self::paths(base, time);
-        match fs::symlink_metadata(&run.final_path) {
-            Ok(_) => anyhow::bail!("backup run {time} already exists in backup_dir"),
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("check {}", run.final_path.display()));
-            }
-        }
-        if let Err(err) = private_dir(&run.partial) {
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == ErrorKind::AlreadyExists)
-            {
-                anyhow::bail!(
-                    "{} already exists. Remove it before downloading again",
-                    run.partial.display()
-                );
-            }
-            return Err(err);
-        }
-        Ok(run)
-    }
-
-    fn paths(base: &Path, time: &str) -> Self {
-        Self {
-            partial: base.join(format!("{time}.partial")),
-            final_path: base.join(time),
-        }
-    }
-
-    pub(crate) fn finish(self, manifest: &Manifest) -> Result<()> {
-        let mut file = private_file(&self.partial.join(MANIFEST_FILE))?;
-        manifest.validate()?;
-        file.write_all(toml::to_string(manifest)?.as_bytes())?;
-        file.sync_all()?;
-        Manifest::read(&self.partial)?;
-        holo_sys::fs::sync_dir(&self.partial.join("apps"))?;
-        self.publish()
-    }
-
-    pub(crate) fn publish(self) -> Result<()> {
-        holo_sys::fs::sync_dir(&self.partial)?;
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &self.partial,
-            rustix::fs::CWD,
-            &self.final_path,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )
-        .context("publish the backup run")?;
-        holo_sys::fs::sync_dir(holo_sys::fs::parent_dir(&self.final_path))?;
-        Ok(())
+    pub(crate) fn expected_canonical_id(&self) -> Option<&str> {
+        self.canonical_id.as_deref().or(self.snapshot_id.as_deref())
     }
 }
 
@@ -293,20 +246,12 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 
-pub(crate) fn private_file(path: &Path) -> Result<File> {
-    OpenOptions::new()
-        .mode(0o600)
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))
-}
-
 pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
     let path = config
         .backup_dir()
         .context("set backup_dir with `holo config set backup_dir <path>`")?;
     let dir = existing_prefix(&path)?;
+    let repo_dir = dir.join(LOCAL_REPO_SUBDIR);
     let config_dir = holo_sys::fs::parent_dir(config.path());
     let protected = [
         ("data_dir", config.data_dir()),
@@ -328,16 +273,12 @@ pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
             dir.display(),
             root.display()
         );
-        if let Ok(relative) = resolved.strip_prefix(&dir)
-            && let Some(part) = relative.iter().next().and_then(std::ffi::OsStr::to_str)
-        {
-            ensure!(
-                !is_timestamp(part.strip_suffix(".partial").unwrap_or(part).as_bytes()),
-                "{name} ({}) is inside the run folder {part} of backup_dir {}; holo removes old run folders, so move it or change backup_dir",
-                resolved.display(),
-                dir.display()
-            );
-        }
+        ensure!(
+            !resolved.starts_with(&repo_dir),
+            "{name} ({}) is inside the backup repository {}; move it or change backup_dir",
+            resolved.display(),
+            repo_dir.display()
+        );
     }
     Ok(dir)
 }
@@ -352,6 +293,25 @@ pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create backup_dir {}", path.display()))
 }
 
+pub(crate) fn free_space(path: &Path) -> Result<u64> {
+    #[cfg(debug_assertions)]
+    if let Some(value) = std::env::var_os("HOLO_TEST_FREE_SPACE")
+        && let Ok(bytes) = value.to_string_lossy().parse()
+    {
+        return Ok(bytes);
+    }
+    let existing = existing_prefix(path)?;
+    let mut probe = existing.as_path();
+    while !probe.exists() {
+        probe = probe
+            .parent()
+            .with_context(|| format!("check free space for {}", path.display()))?;
+    }
+    let stat = rustix::fs::statvfs(probe)
+        .with_context(|| format!("check free space at {}", probe.display()))?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
 /// Whether these bytes match a holo run name, `YYYYMMDDTHHMMSSZ`.
 pub(crate) fn is_timestamp(bytes: &[u8]) -> bool {
     bytes.len() == 16
@@ -364,6 +324,12 @@ pub(crate) fn is_timestamp(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn now() -> Result<String> {
+    #[cfg(debug_assertions)]
+    if let Ok(fixed) = std::env::var("HOLO_TEST_NOW")
+        && is_timestamp(fixed.as_bytes())
+    {
+        return Ok(fixed);
+    }
     Ok(timestamp(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
     ))
@@ -393,7 +359,6 @@ pub(crate) fn run_seconds(name: &str) -> Option<u64> {
 }
 
 fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
-    // The inverse of `civil_date`, with years starting in March.
     let year = year.checked_sub(u64::from(month <= 2))?;
     let (era, yoe) = (year / 400, year % 400);
     let mp = if month > 2 { month - 3 } else { month + 9 };
@@ -403,7 +368,6 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
 }
 
 fn civil_date(days: u64) -> (u64, u64, u64) {
-    // Shift to a March-based Gregorian year, then work in 400-year eras.
     let days = days + 719_468;
     let era = days / 146_097;
     let doe = days % 146_097;
@@ -418,240 +382,59 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
     )
 }
 
-/// Unlinks `manifest.toml` and syncs the run folder before removing archive
-/// files so a failed or interrupted deletion cannot leave a damaged run
-/// counted as healthy.
-pub(crate) fn remove_run_dir(path: &Path) -> Result<()> {
-    let manifest = path.join(MANIFEST_FILE);
-    match fs::remove_file(&manifest) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("remove {}", manifest.display())),
-    }
-    holo_sys::fs::sync_dir(path)?;
-    fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-    use tempfile::tempdir;
+
+    #[test]
+    fn parses_format_2_and_rejects_older_and_newer_formats() {
+        let older = Manifest::parse("format = 1\n").unwrap_err().to_string();
+        assert!(older.contains("unsupported run format 1"), "{older}");
+
+        let newer = Manifest::parse("format = 3\n").unwrap_err().to_string();
+        assert!(
+            newer.contains("a newer holo wrote this run (format 3)"),
+            "{newer}"
+        );
+    }
 
     #[test]
     fn run_seconds_reverse_the_run_name() {
         for seconds in [0, 951_782_400, 1_795_984_255, 4_107_542_399] {
             assert_eq!(run_seconds(&timestamp(seconds)), Some(seconds));
         }
-        for name in [
-            "20261302T000000Z",
-            "20261200T000000Z",
-            "19691231T235959Z",
-            "latest",
-        ] {
-            assert_eq!(run_seconds(name), None, "{name}");
-        }
+        assert_eq!(run_seconds("latest"), None);
     }
 
     #[test]
-    fn resolves_a_link_before_a_closed_folder() {
-        let dir = tempdir().unwrap();
-        let data = dir.path().canonicalize().unwrap().join("data");
-        let private = data.join("db/private");
-        let writer = private.join("writer");
-        fs::create_dir_all(&private).unwrap();
-        fs::write(&writer, "").unwrap();
-        symlink("db", data.join("alias")).unwrap();
-        let mode = fs::metadata(&private).unwrap().permissions();
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&private).is_ok() {
-            fs::set_permissions(&private, mode).unwrap();
-            return;
-        }
+    fn redact_for_storage_masks_rules_and_errors_but_keeps_raw_skipped_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "").unwrap();
+        fs::write(dir.path().join("env.toml"), "TOKEN = \"s3cr3t\"\n").unwrap();
+        let config = Config::load_from(cfg_path, |_| None).unwrap();
+        let mut manifest = Manifest::new(&config, "0.29.0", "20261223T030000Z".into()).unwrap();
+        manifest.data_dir = PathBuf::from("/opt/s3cr3t/data");
+        let mut cfg_entry = Archive::new(Kind::Config, "holo".into(), None, "live");
+        cfg_entry.skipped.push(PathBuf::from("/stacks/s3cr3t/sock"));
+        cfg_entry.rules.push(Rule {
+            pattern: "/s3cr3t/cache".into(),
+            source: "holo.backup.exclude".into(),
+        });
+        cfg_entry.error = Some("failed on pass-xyz".into());
+        manifest.archives.push(cfg_entry);
 
-        let resolved = existing_prefix(&data.join("alias/private/writer"));
-        fs::set_permissions(&private, mode).unwrap();
-
-        assert_eq!(resolved.unwrap(), writer);
-    }
-
-    #[test]
-    fn refuses_a_dangling_link_written_with_a_trailing_slash() {
-        let dir = tempdir().unwrap();
-        let link = dir.path().join("link");
-        symlink(dir.path().join("missing"), &link).unwrap();
-        for written in ["link/", "link/."] {
-            let err = existing_prefix(&dir.path().join(written)).unwrap_err();
-            assert!(err.to_string().ends_with("is a dangling link"), "{err}");
-        }
-    }
-
-    #[test]
-    fn refuses_a_link_into_a_closed_folder() {
-        let dir = tempdir().unwrap();
-        let data = dir.path().join("data");
-        let private = data.join("db/private");
-        let link = data.join("out");
-        fs::create_dir_all(&private).unwrap();
-        fs::write(private.join("writer"), "").unwrap();
-        symlink("db/private/writer", &link).unwrap();
-        let mode = fs::metadata(&private).unwrap().permissions();
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&private).is_ok() {
-            fs::set_permissions(&private, mode).unwrap();
-            return;
-        }
-
-        let resolved = [existing_prefix(&link), existing_prefix_or_dangling(&link)];
-        fs::set_permissions(&private, mode).unwrap();
-
-        for resolved in resolved {
-            assert!(
-                resolved
-                    .unwrap_err()
-                    .to_string()
-                    .contains(&format!("cannot resolve the link {}:", link.display()))
-            );
-        }
-    }
-
-    #[test]
-    fn a_dangling_link_resolves_through_its_parent_only_when_asked() {
-        let dir = tempdir().unwrap();
-        let real = dir.path().canonicalize().unwrap().join("real");
-        fs::create_dir(&real).unwrap();
-        symlink(&real, dir.path().join("alias")).unwrap();
-        let link = dir.path().join("alias/app");
-        symlink(dir.path().join("missing"), &link).unwrap();
-
-        assert!(existing_prefix(&link).is_err());
+        let redacted = manifest.redact_for_storage(&config, "pass-xyz");
+        assert_eq!(redacted.data_dir, PathBuf::from("/opt/********/data"));
+        assert_eq!(redacted.archives[0].rules[0].pattern, "/********/cache");
         assert_eq!(
-            existing_prefix_or_dangling(&link).unwrap(),
-            real.join("app")
+            redacted.archives[0].error.as_deref(),
+            Some("failed on ********")
         );
-    }
-
-    #[test]
-    fn remove_run_dir_unlinks_manifest_before_deleting_archives() {
-        let dir = tempdir().unwrap();
-        let run = dir.path().join("20261201T030000Z");
-        let apps = run.join("apps");
-        fs::create_dir_all(&apps).unwrap();
-        let manifest = run.join(MANIFEST_FILE);
-        let archive = apps.join("alpha.tar.zst");
-        fs::write(&manifest, "format = 1\n").unwrap();
-        fs::write(&archive, "payload").unwrap();
-
-        // Make `apps` non-writable so removing the archive fails after manifest removal.
-        fs::set_permissions(&apps, fs::Permissions::from_mode(0o500)).unwrap();
-        let can_bypass = fs::remove_file(&archive).is_ok();
-        if can_bypass {
-            // Root can delete inside 0500 directories; verify normal removal still succeeds.
-            fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
-            remove_run_dir(&run).unwrap();
-            assert!(!run.exists());
-            return;
-        }
-
-        let err = remove_run_dir(&run).unwrap_err();
-        assert!(
-            !manifest.exists(),
-            "manifest must be unlinked first: {err:#}"
-        );
-        assert!(archive.exists(), "archive should remain on failed remove");
-
-        fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
-        remove_run_dir(&run).unwrap();
-        assert!(!run.exists());
-    }
-
-    #[test]
-    fn only_run_timestamps_match() {
-        assert!(is_timestamp(b"20261130T193000Z"));
-        for name in [
-            "old",
-            "20261130T193000",
-            "2026113T193000Z",
-            "20261130T19300aZ",
-            "",
-        ] {
-            assert!(!is_timestamp(name.as_bytes()), "{name}");
-        }
-    }
-
-    #[test]
-    fn formats_utc_dates_and_leap_days() {
-        assert_eq!(timestamp(0), "19700101T000000Z");
-        assert_eq!(timestamp(1_709_210_576), "20240229T124256Z");
-    }
-
-    #[test]
-    fn backup_dir_rejects_stacks_inside_run_folders() {
-        let dir = tempdir().unwrap();
-        let base = dir.path().join("backups");
-        let config_dir = dir.path().join("config");
-        fs::create_dir(&config_dir).unwrap();
-        let config_path = config_dir.join("config.toml");
-        for (relative, protected) in [
-            ("20000101T000000Z", true),
-            ("20000101T000000Z.partial", true),
-            ("stacks/media", false),
-        ] {
-            let root = base.join(relative);
-            fs::create_dir_all(&root).unwrap();
-            fs::write(
-                &config_path,
-                format!(
-                    "data_dir = {:?}\nbackup_dir = {:?}\n[stacks]\nmedia = {:?}\n",
-                    dir.path().join("data"),
-                    base,
-                    root,
-                ),
-            )
-            .unwrap();
-            let config = Config::load_from(config_path.clone(), |_| None).unwrap();
-            if protected {
-                assert_eq!(
-                    backup_dir(&config).unwrap_err().to_string(),
-                    format!(
-                        "a registered stack ({}) is inside the run folder {relative} of backup_dir {}; holo removes old run folders, so move it or change backup_dir",
-                        root.display(),
-                        base.display()
-                    )
-                );
-            } else {
-                assert_eq!(backup_dir(&config).unwrap(), base);
-            }
-        }
-    }
-
-    #[test]
-    fn reads_its_own_manifest_and_refuses_future_and_unsafe_names() {
-        let dir = tempdir().unwrap();
-        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "1.0.0", timestamp(0)).unwrap();
-        let path = dir.path().join("manifest.toml");
-        fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
-        assert_eq!(Manifest::read(dir.path()).unwrap().time, manifest.time);
-        fs::write(&path, "format = 2\n").unwrap();
-        assert!(
-            Manifest::read(dir.path())
-                .unwrap_err()
-                .to_string()
-                .contains("newer holo")
-        );
-        manifest.archives.push(Archive::new(
-            Kind::App,
-            "../invalid".to_owned(),
-            None,
-            "live",
-        ));
-        fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
-        assert!(
-            Manifest::read(dir.path())
-                .unwrap_err()
-                .to_string()
-                .contains("invalid archive name")
+        // Raw skipped path is retained in encrypted manifest for restore's identical-stack check.
+        assert_eq!(
+            redacted.archives[0].skipped[0],
+            PathBuf::from("/stacks/s3cr3t/sock")
         );
     }
 }

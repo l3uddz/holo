@@ -1,0 +1,535 @@
+//! Post-backup remote sync (`restic copy`), two-phase unpublish-first expiry,
+//! and write-ahead deferred `restic prune --max-unused 5%`.
+
+use std::collections::BTreeSet;
+
+use anyhow::Result;
+use holo_config::{Config, Key};
+use holo_log::{detail, done, note, step};
+use tracing::warn;
+
+use super::state;
+use crate::notify::Summary;
+use crate::repo::{self, GroupedRun, RepoTarget, UploadPlace};
+use crate::restic::Restic;
+use crate::retention::{self, RemotePolicy, RepoRun};
+use crate::signals::Interrupt;
+
+pub(crate) const DEFAULT_MAX_UNUSED: &str = "5%";
+
+pub(super) struct MaintainParams<'a> {
+    pub config: &'a Config,
+    pub restic: &'a Restic,
+    pub host: &'a str,
+    pub target: &'a RepoTarget,
+    pub was_pending: bool,
+    pub had_failed_or_rewritten: bool,
+    pub interrupt: &'a Interrupt,
+}
+
+/// Runs post-backup remote mirroring (when `backup_keep_local >= 1` and
+/// `backup_remote` is set), two-phase unpublish-first expiry, and deferred
+/// pruning. Never runs `prune` while interrupted (exit 130).
+pub(super) fn maintain(
+    params: &MaintainParams<'_>,
+    mut summary: Option<&mut Summary>,
+) -> Result<bool> {
+    params.interrupt.check()?;
+    if params.target.is_remote() {
+        let failed = maintain_remote_only(params, summary.as_deref_mut())?;
+        return Ok(failed);
+    }
+    let local_path = params.target.restic_arg();
+    if params.config.get(Key::BackupRemote).is_some() {
+        let failed = maintain_local_and_remote(params, &local_path, summary.as_deref_mut())?;
+        return Ok(failed);
+    }
+    let failed = maintain_local_only(params, &local_path, summary)?;
+    Ok(failed)
+}
+
+fn maintain_remote_only(
+    params: &MaintainParams<'_>,
+    summary: Option<&mut Summary>,
+) -> Result<bool> {
+    let policy = RemotePolicy::from_config(params.config)?;
+    let tz = retention::load_timezone(params.config.get(Key::Timezone))?;
+    let repo_arg = params.target.restic_arg();
+    let snaps = params
+        .restic
+        .snapshots(params.config, &repo_arg, Some(params.interrupt), None)?
+        .unwrap_or_default();
+    let groups = repo::group_snapshots(snaps);
+    let runs: Vec<RepoRun> = groups.iter().map(GroupedRun::to_repo_run).collect();
+    let expired = retention::plan_remote_expiry(&runs, params.host, policy, &tz)?;
+    let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
+    let needs_prune = params.was_pending || !expired.is_empty() || params.had_failed_or_rewritten;
+    let failed = apply_expiry_and_prune(
+        params.restic,
+        params.config,
+        &repo_arg,
+        &groups,
+        &expired_set,
+        params.host,
+        needs_prune,
+        true,
+        params.interrupt,
+        summary,
+    )?;
+    if !failed {
+        state::clear_prune_pending(params.config, true)?;
+    }
+    Ok(failed)
+}
+
+fn maintain_local_only(
+    params: &MaintainParams<'_>,
+    local_arg: &str,
+    summary: Option<&mut Summary>,
+) -> Result<bool> {
+    let keep_local = repo::keep_local_count(params.config)?;
+    let snaps = params
+        .restic
+        .snapshots(params.config, local_arg, Some(params.interrupt), None)?
+        .unwrap_or_default();
+    let groups = repo::group_snapshots(snaps);
+    let runs: Vec<RepoRun> = groups.iter().map(GroupedRun::to_repo_run).collect();
+    let plan = retention::plan_local(&runs, params.host, keep_local, &BTreeSet::new());
+    note_other_hosts(&plan.other_hosts);
+    let expired_set: BTreeSet<String> = plan.expire.iter().cloned().collect();
+    let needs_prune =
+        params.was_pending || !plan.expire.is_empty() || params.had_failed_or_rewritten;
+    let failed = apply_expiry_and_prune(
+        params.restic,
+        params.config,
+        local_arg,
+        &groups,
+        &expired_set,
+        params.host,
+        needs_prune,
+        false,
+        params.interrupt,
+        summary,
+    )?;
+    if !failed {
+        state::clear_prune_pending(params.config, false)?;
+    }
+    Ok(failed)
+}
+
+fn maintain_local_and_remote(
+    params: &MaintainParams<'_>,
+    local_arg: &str,
+    mut summary: Option<&mut Summary>,
+) -> Result<bool> {
+    let sync = sync_local_to_remote(
+        params.restic,
+        params.config,
+        params.host,
+        params.target,
+        params.interrupt,
+        summary.as_deref_mut(),
+    )?;
+    let mut failed = sync.failed;
+    let Some(protected_local) = sync.protected_local else {
+        // Remote listing failed: forget NO local runs.
+        return Ok(true);
+    };
+    let keep_local = repo::keep_local_count(params.config)?;
+    let snaps = params
+        .restic
+        .snapshots(params.config, local_arg, Some(params.interrupt), None)?
+        .unwrap_or_default();
+    let groups = repo::group_snapshots(snaps);
+    let runs: Vec<RepoRun> = groups.iter().map(GroupedRun::to_repo_run).collect();
+    let plan = retention::plan_local(&runs, params.host, keep_local, &protected_local);
+    note_other_hosts(&plan.other_hosts);
+    if plan.kept_not_uploaded > 0 {
+        let noun = if plan.kept_not_uploaded == 1 {
+            "run"
+        } else {
+            "runs"
+        };
+        warn!(
+            "keeping {} finished local {noun} not yet on the remote; run `holo backup upload`",
+            plan.kept_not_uploaded
+        );
+    }
+    let expired_set: BTreeSet<String> = plan.expire.iter().cloned().collect();
+    let needs_prune =
+        params.was_pending || !plan.expire.is_empty() || params.had_failed_or_rewritten;
+    let local_failed = apply_expiry_and_prune(
+        params.restic,
+        params.config,
+        local_arg,
+        &groups,
+        &expired_set,
+        params.host,
+        needs_prune,
+        false,
+        params.interrupt,
+        summary,
+    )?;
+    if !local_failed {
+        state::clear_prune_pending(params.config, false)?;
+    }
+    failed |= local_failed;
+    Ok(failed)
+}
+
+pub(crate) struct SyncOutcome {
+    pub failed: bool,
+    pub uploaded_any: bool,
+    /// `None` when the remote repository could not be listed (local retention
+    /// must NOT delete anything in that case).
+    pub protected_local: Option<BTreeSet<String>>,
+}
+
+/// Copies missing finished local runs of `host` in the remote window oldest
+/// first via `restic copy`, then applies remote retention and deferred prune.
+pub(crate) fn sync_local_to_remote(
+    restic: &Restic,
+    config: &Config,
+    host: &str,
+    local_target: &RepoTarget,
+    interrupt: &Interrupt,
+    mut summary: Option<&mut Summary>,
+) -> Result<SyncOutcome> {
+    let policy = RemotePolicy::from_config(config)?;
+    let tz = retention::load_timezone(config.get(Key::Timezone))?;
+    let remote_target = repo::remote_repo(config, host)?;
+    let remote_arg = remote_target.restic_arg();
+    let local_arg = local_target.restic_arg();
+
+    let local_groups = repo::group_snapshots(
+        restic
+            .snapshots(config, &local_arg, Some(interrupt), None)?
+            .unwrap_or_default(),
+    );
+    let Some(mut remote_groups) =
+        prepare_remote_groups(restic, config, &remote_target, local_target, interrupt)?
+    else {
+        return Ok(SyncOutcome {
+            failed: true,
+            uploaded_any: false,
+            protected_local: None,
+        });
+    };
+
+    let local_runs: Vec<RepoRun> = local_groups.iter().map(GroupedRun::to_repo_run).collect();
+    let remote_runs: Vec<RepoRun> = remote_groups.iter().map(GroupedRun::to_repo_run).collect();
+    let sync_plan = retention::plan_remote_uploads(&local_runs, &remote_runs, host, policy, &tz)?;
+    let was_remote_pending = if sync_plan.uploads.is_empty() {
+        state::is_prune_pending(config, true)
+    } else {
+        state::mark_prune_pending(config, true)?
+    };
+
+    let (copy_failed, uploaded_any, protected_local) = copy_pending_runs(
+        restic,
+        config,
+        host,
+        &local_arg,
+        &remote_arg,
+        &local_groups,
+        &mut remote_groups,
+        &sync_plan,
+        interrupt,
+    )?;
+    record_sync_summary(
+        summary.as_deref_mut(),
+        &remote_groups,
+        host,
+        &sync_plan.uploads,
+    );
+
+    let confirmed_remote: Vec<RepoRun> =
+        remote_groups.iter().map(GroupedRun::to_repo_run).collect();
+    let expired = retention::plan_remote_expiry(&confirmed_remote, host, policy, &tz)?;
+    let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
+    let needs_remote_prune = was_remote_pending || !expired.is_empty() || copy_failed;
+    let expiry_failed = apply_expiry_and_prune(
+        restic,
+        config,
+        &remote_arg,
+        &remote_groups,
+        &expired_set,
+        host,
+        needs_remote_prune,
+        true,
+        interrupt,
+        summary,
+    )?;
+    if !expiry_failed && !copy_failed {
+        state::clear_prune_pending(config, true)?;
+    }
+
+    Ok(SyncOutcome {
+        failed: copy_failed || expiry_failed,
+        uploaded_any,
+        protected_local: Some(protected_local),
+    })
+}
+
+fn prepare_remote_groups(
+    restic: &Restic,
+    config: &Config,
+    remote_target: &RepoTarget,
+    local_target: &RepoTarget,
+    interrupt: &Interrupt,
+) -> Result<Option<Vec<GroupedRun>>> {
+    if let Err(err) =
+        repo::ensure_initialized(restic, config, remote_target, Some(local_target), interrupt)
+    {
+        interrupt.check()?;
+        warn!("remote repository unavailable: {err:#}");
+        return Ok(None);
+    }
+    let remote_arg = remote_target.restic_arg();
+    if let Err(err) = restic.preflight_locks(config, &remote_arg, interrupt) {
+        interrupt.check()?;
+        warn!("remote repository lock check failed: {err:#}");
+        return Ok(None);
+    }
+    match restic.snapshots(config, &remote_arg, Some(interrupt), None) {
+        Ok(snaps) => Ok(Some(repo::group_snapshots(snaps.unwrap_or_default()))),
+        Err(err) => {
+            interrupt.check()?;
+            warn!("cannot list remote repository: {err:#}");
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_pending_runs(
+    restic: &Restic,
+    config: &Config,
+    host: &str,
+    local_arg: &str,
+    remote_arg: &str,
+    local_groups: &[GroupedRun],
+    remote_groups: &mut Vec<GroupedRun>,
+    sync_plan: &retention::RemoteSyncPlan,
+    interrupt: &Interrupt,
+) -> Result<(bool, bool, BTreeSet<String>)> {
+    let mut copy_failed = false;
+    let mut uploaded_any = false;
+    let mut protected_local = sync_plan.protected_local.clone();
+    for run_time in &sync_plan.uploads {
+        interrupt.check()?;
+        let Some(local_run) = local_groups
+            .iter()
+            .find(|g| g.host == host && g.time == *run_time)
+        else {
+            continue;
+        };
+        let remote_run = remote_groups
+            .iter()
+            .find(|g| g.host == host && g.time == *run_time);
+        if repo::classify_upload(local_run, remote_run) == UploadPlace::Synced {
+            protected_local.remove(run_time);
+            continue;
+        }
+        step!("uploading {run_time}");
+        match copy_one_run(
+            restic, config, local_arg, remote_arg, local_run, remote_run, interrupt,
+        ) {
+            Ok(updated_groups) => {
+                *remote_groups = updated_groups;
+                protected_local.remove(run_time);
+                uploaded_any = true;
+                done!("uploaded {run_time}");
+            }
+            Err(err) => {
+                interrupt.check()?;
+                warn!("cannot upload run {run_time}: {err:#}");
+                copy_failed = true;
+            }
+        }
+    }
+    Ok((copy_failed, uploaded_any, protected_local))
+}
+
+fn record_sync_summary(
+    summary: Option<&mut Summary>,
+    remote_groups: &[GroupedRun],
+    host: &str,
+    uploads: &[String],
+) {
+    if let Some(summary) = summary {
+        let uploaded_times: BTreeSet<String> = remote_groups
+            .iter()
+            .filter(|g| g.host == host && g.is_published())
+            .map(|g| g.time.clone())
+            .collect();
+        summary.record_remote_sync(&uploaded_times, uploads);
+    }
+}
+
+/// Copies missing completed `kind:app` snapshots first (never invoking
+/// `restic copy` with an empty list), verifies them on the remote by
+/// `canonical_id` + tags, and copies the promoted `kind:config` snapshot last.
+fn copy_one_run(
+    restic: &Restic,
+    config: &Config,
+    local_arg: &str,
+    remote_arg: &str,
+    local_run: &GroupedRun,
+    remote_run: Option<&GroupedRun>,
+    interrupt: &Interrupt,
+) -> Result<Vec<GroupedRun>> {
+    let missing_apps: Vec<String> = local_run
+        .apps
+        .iter()
+        .filter(|app| remote_run.is_none_or(|rem| !repo::app_present_in(app, rem)))
+        .map(|app| app.snapshot.id.clone())
+        .collect();
+    if !missing_apps.is_empty() {
+        restic.copy(config, remote_arg, local_arg, &missing_apps, interrupt)?;
+    }
+    let after_apps = restic
+        .snapshots(config, remote_arg, Some(interrupt), None)?
+        .unwrap_or_default();
+    let after_groups = repo::group_snapshots(after_apps);
+    let verified_remote = after_groups
+        .iter()
+        .find(|g| g.host == local_run.host && g.time == local_run.time);
+    for app in &local_run.apps {
+        anyhow::ensure!(
+            verified_remote.is_some_and(|rem| repo::app_present_in(app, rem)),
+            "copied app snapshot {} was not confirmed on remote",
+            app.app
+        );
+    }
+    let cfg = local_run.config.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "local run {} has no promoted config snapshot",
+            local_run.time
+        )
+    })?;
+    let cfg_already = verified_remote
+        .and_then(|rem| rem.config.as_ref())
+        .is_some_and(|rem_cfg| repo::config_matches(cfg, rem_cfg));
+    if !cfg_already {
+        restic.copy(
+            config,
+            remote_arg,
+            local_arg,
+            std::slice::from_ref(&cfg.id),
+            interrupt,
+        )?;
+    }
+    let final_snaps = restic
+        .snapshots(config, remote_arg, Some(interrupt), None)?
+        .unwrap_or_default();
+    let final_groups = repo::group_snapshots(final_snaps);
+    let confirmed = final_groups
+        .iter()
+        .find(|g| g.host == local_run.host && g.time == local_run.time);
+    anyhow::ensure!(
+        repo::classify_upload(local_run, confirmed) == UploadPlace::Synced,
+        "copied run {} was not confirmed complete on remote",
+        local_run.time
+    );
+    Ok(final_groups)
+}
+
+/// Two-phase crash-safe expiry + optional `restic prune --max-unused 5%`.
+/// Phase 1 forgets `kind:config` snapshots first (unpublishing expired runs
+/// atomically); Phase 2 forgets remaining `kind:app` snapshots (and redundant
+/// `state:pending` siblings) and prunes when `needs_prune` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_expiry_and_prune(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    groups: &[GroupedRun],
+    expired: &BTreeSet<String>,
+    host: &str,
+    needs_prune: bool,
+    is_remote: bool,
+    interrupt: &Interrupt,
+    summary: Option<&mut Summary>,
+) -> Result<bool> {
+    let (config_ids, app_ids, expired_names) = collect_expiry_ids(groups, expired, host);
+    if !config_ids.is_empty()
+        && let Err(err) = restic.forget(config, repo_arg, &config_ids, None, interrupt)
+    {
+        interrupt.check()?;
+        warn!("cannot forget expired config snapshots: {err:#}");
+        return Ok(true);
+    }
+    if let Err(err) = finish_phase2(restic, config, repo_arg, &app_ids, needs_prune, interrupt) {
+        interrupt.check()?;
+        warn!("cannot prune expired snapshots: {err:#}");
+        return Ok(true);
+    }
+    log_expired_runs(&expired_names, is_remote, summary);
+    Ok(false)
+}
+
+fn collect_expiry_ids(
+    groups: &[GroupedRun],
+    expired: &BTreeSet<String>,
+    host: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut config_ids = Vec::new();
+    let mut app_ids = Vec::new();
+    let mut expired_names = Vec::new();
+    for group in groups.iter().filter(|g| g.host == host) {
+        if expired.contains(&group.time) {
+            config_ids.extend(group.config_snapshot_ids());
+            app_ids.extend(group.app_snapshot_ids());
+            expired_names.push(group.time.clone());
+        } else if group.config.is_some() && !group.pending_configs.is_empty() {
+            app_ids.extend(group.pending_configs.iter().map(|s| s.id.clone()));
+        }
+    }
+    expired_names.sort();
+    (config_ids, app_ids, expired_names)
+}
+
+fn finish_phase2(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    app_ids: &[String],
+    needs_prune: bool,
+    interrupt: &Interrupt,
+) -> Result<()> {
+    let prune_spec = needs_prune.then_some(DEFAULT_MAX_UNUSED);
+    if !app_ids.is_empty() {
+        restic
+            .forget(config, repo_arg, app_ids, prune_spec, interrupt)
+            .map(drop)
+    } else if let Some(max_unused) = prune_spec {
+        restic
+            .prune(config, repo_arg, max_unused, false, interrupt)
+            .map(drop)
+    } else {
+        Ok(())
+    }
+}
+
+fn log_expired_runs(expired_names: &[String], is_remote: bool, mut summary: Option<&mut Summary>) {
+    for name in expired_names {
+        if is_remote {
+            note!("removed run {name} from the remote");
+            if let Some(summary) = summary.as_deref_mut() {
+                summary.removed_remote += 1;
+            }
+        } else {
+            note!("removed run {name}");
+            if let Some(summary) = summary.as_deref_mut() {
+                summary.record_local_removal(name);
+            }
+        }
+    }
+}
+
+fn note_other_hosts(other_hosts: &[(String, String)]) {
+    for (time, host) in other_hosts {
+        detail!("keeping run {time}: it belongs to host {host}");
+    }
+}

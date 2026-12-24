@@ -12,7 +12,6 @@ use holo_sys::mountinfo::Mount;
 use tracing::{debug, warn};
 
 use crate::manifest::is_timestamp;
-use crate::walk;
 
 const PREFIX: &str = ".holo-snapshot-";
 
@@ -72,7 +71,7 @@ pub(crate) struct Host {
 impl Host {
     pub(crate) fn read(data: &Path) -> Result<Self> {
         let data = crate::manifest::existing_prefix(data)?;
-        let mounts = holo_sys::mountinfo::parse(&walk::read_mountinfo()?);
+        let mounts = holo_sys::mountinfo::parse(&holo_sys::mountinfo::read()?);
         let info = fs::metadata(&data);
         let device = info.as_ref().ok().map(MetadataExt::dev);
         let eligible = check(&data, &mounts, info.as_ref().ok()).map_err(|err| err.to_string());

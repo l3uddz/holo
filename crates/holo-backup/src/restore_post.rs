@@ -21,7 +21,6 @@ use crate::xattr;
 /// Filters declared `holo.btrfs.nocow` relative paths against the actual
 /// snapshot entries from `restic ls --no-lock --json`, keeping only paths that
 /// exist as real directories (`kind == "dir"`) under `app_root`.
-#[allow(dead_code)]
 pub(crate) fn verified_nocow_dirs(
     app_root: &str,
     nodes: &[LsNode],
@@ -52,7 +51,6 @@ pub(crate) fn verified_nocow_dirs(
 
 /// Pre-creates verified `holo.btrfs.nocow` directories under `<wrap>/apps/<app>`
 /// and marks them `+C` before `restic restore` extracts files into them.
-#[allow(dead_code)]
 pub(crate) fn prepare_nocow_dirs(
     wrap_dir: &Path,
     app_name: &str,
@@ -87,6 +85,52 @@ fn set_dir_nocow(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Propagates `+C` inheritance under the debug-only `HOLO_TEST_BTRFS_NOCOW`
+/// seam onto files created by external `restic restore` inside pre-marked
+/// directories. No-op in release builds and on real btrfs.
+pub(crate) fn note_restored_nocow_children(
+    app_root: &Path,
+    verified_rel_dirs: &[PathBuf],
+) -> Result<()> {
+    #[cfg(debug_assertions)]
+    {
+        if verified_rel_dirs.is_empty()
+            || std::env::var_os("HOLO_TEST_BTRFS_NOCOW").is_none_or(|v| v.is_empty())
+        {
+            return Ok(());
+        }
+        for rel in verified_rel_dirs {
+            let dir = if rel == Path::new(".") {
+                app_root.to_path_buf()
+            } else {
+                app_root.join(rel)
+            };
+            propagate_fake_nocow(&dir)?;
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (app_root, verified_rel_dirs);
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn propagate_fake_nocow(dir: &Path) -> Result<()> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let child = entry.path();
+        holo_sys::btrfs::note_created_at_path(dir, &child)?;
+        if entry.file_type()?.is_dir() {
+            propagate_fake_nocow(&child)?;
+        }
+    }
+    Ok(())
+}
+
 struct SavedDirTimes {
     path: PathBuf,
     atime: Timespec,
@@ -96,7 +140,6 @@ struct SavedDirTimes {
 /// Remaps recorded `from.uid -> to.uid` and `from.gid -> to.gid` across
 /// `app_root` (keeping root `0` and all other owners unchanged), preserving
 /// `security.capability`, setuid/setgid mode bits, and exact `atime`/`mtime`.
-#[allow(dead_code)]
 pub(crate) fn remap_owners(app_root: &Path, remap: Remap) -> Result<()> {
     if remap.from == remap.to {
         return Ok(());
@@ -205,7 +248,6 @@ fn apply_times(path: &Path, atime: Timespec, mtime: Timespec) -> Result<()> {
 /// Removes an empty restore wrapper (`<wrap>/apps` and `<wrap>`) strictly via
 /// non-recursive `rmdir`. If post-exchange renaming failed and original live
 /// data still lives inside `<wrap>/apps/<app>`, `rmdir` refuses to delete it.
-#[allow(dead_code)]
 pub(crate) fn remove_empty_wrapper(wrap_dir: &Path) -> Result<()> {
     let apps_dir = wrap_dir.join("apps");
     if apps_dir.exists() {

@@ -1,0 +1,314 @@
+//! Persistent `<config_dir>/backup-state.toml` (mode `0600`) storing:
+//! - non-secret last-healthy-run metadata per host for `backup_keep_local = 0`
+//! - write-ahead `local_prune_pending` / `remote_prune_pending` flags so even
+//!   an uncatchable `SIGKILL` mid-write triggers deferred pruning on the next
+//!   locked run without pruning on clean runs.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use holo_config::Config;
+use holo_sys::fs::{AtomicWrite, replace};
+use rustix::fs::{Mode, OFlags, open};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::apps::Resolved;
+use crate::manifest::is_timestamp;
+
+const STATE_LIMIT: u64 = 1024 * 1024;
+pub(crate) const STATE_FILE: &str = "backup-state.toml";
+
+/// Path of `<config_dir>/backup-state.toml` beside `config.toml`.
+pub(crate) fn state_path(config: &Config) -> PathBuf {
+    config.path().with_file_name(STATE_FILE)
+}
+
+fn collides_with_config(config: &Config, target: &Path) -> bool {
+    if config
+        .path()
+        .file_name()
+        .is_some_and(|name| name == STATE_FILE)
+        || target == config.path()
+    {
+        return true;
+    }
+    let (Ok(cfg), Ok(state)) = (fs::metadata(config.path()), fs::metadata(target)) else {
+        return false;
+    };
+    cfg.dev() == state.dev() && cfg.ino() == state.ino()
+}
+
+/// Refuses a configuration path that would be overwritten by `backup-state.toml`.
+pub(crate) fn check_state_path(config: &Config) -> Result<()> {
+    let path = state_path(config);
+    ensure!(
+        !collides_with_config(config, &path),
+        "the config file {} cannot be named or share a file with {STATE_FILE}; \
+         rename the config file",
+        config.path().display()
+    );
+    Ok(())
+}
+
+/// Persisted last-healthy-run metadata for one host (used under `backup_keep_local = 0`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HostState {
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub stacks: bool,
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+impl HostState {
+    pub(crate) fn check_app_data(&self, resolved: &Resolved, data: &Path) -> Result<()> {
+        if let Some(time) = &self.run
+            && resolved.apps.is_empty()
+            && resolved
+                .missing
+                .iter()
+                .any(|name| self.apps.iter().any(|recorded| recorded == name))
+        {
+            anyhow::bail!(
+                "no app has a data folder in data_dir {}, but run {time} holds app data; \
+                 if data_dir is on another filesystem, mount it; if the data is gone for good, \
+                 create the app folders again (holo docker up does it for enabled services)",
+                data.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct StateFile {
+    #[serde(default)]
+    local_prune_pending: bool,
+    #[serde(default)]
+    remote_prune_pending: bool,
+    #[serde(default)]
+    hosts: BTreeMap<String, HostState>,
+}
+
+/// Reads the persisted per-host state for `host` (ignoring corrupt or
+/// symlinked files with a warning).
+pub(crate) fn read_host(config: &Config, host: &str) -> HostState {
+    let path = state_path(config);
+    if collides_with_config(config, &path) {
+        return HostState::default();
+    }
+    let Some(mut file) = load_lenient(&path) else {
+        return HostState::default();
+    };
+    let Some(entry) = file.hosts.remove(host) else {
+        return HostState::default();
+    };
+    if entry
+        .run
+        .as_deref()
+        .is_some_and(|time| !is_timestamp(time.as_bytes()))
+    {
+        warn!(
+            "ignoring backup state cache {}: invalid run timestamp",
+            path.display()
+        );
+        return HostState::default();
+    }
+    entry
+}
+
+/// Reads whether a prior write left `prune_pending` set for the repository.
+pub(crate) fn is_prune_pending(config: &Config, remote: bool) -> bool {
+    let path = state_path(config);
+    if collides_with_config(config, &path) {
+        return false;
+    }
+    load_lenient(&path).is_some_and(|file| {
+        if remote {
+            file.remote_prune_pending
+        } else {
+            file.local_prune_pending
+        }
+    })
+}
+
+/// Write-ahead helper called BEFORE the first write to a repository:
+/// reads the existing persisted `prune_pending` flag (`was_pending`), then
+/// persists `true` so even an uncatchable `SIGKILL` mid-write guarantees
+/// deferred pruning on the next locked run.
+pub(crate) fn mark_prune_pending(config: &Config, remote: bool) -> Result<bool> {
+    check_state_path(config)?;
+    let path = state_path(config);
+    let mut state = load_lenient(&path).unwrap_or_default();
+    let flag = if remote {
+        &mut state.remote_prune_pending
+    } else {
+        &mut state.local_prune_pending
+    };
+    let was_pending = *flag;
+    if !was_pending {
+        *flag = true;
+        write_state(&path, &state)?;
+    }
+    Ok(was_pending)
+}
+
+/// Clears `prune_pending` for a repository after `restic prune` succeeds or
+/// after a clean run where `!was_pending` and no forgets/failures/rewrites occurred.
+pub(crate) fn clear_prune_pending(config: &Config, remote: bool) -> Result<()> {
+    check_state_path(config)?;
+    let path = state_path(config);
+    let Some(mut state) = load_lenient(&path) else {
+        return Ok(());
+    };
+    let flag = if remote {
+        &mut state.remote_prune_pending
+    } else {
+        &mut state.local_prune_pending
+    };
+    if *flag {
+        *flag = false;
+        write_state(&path, &state)?;
+    }
+    Ok(())
+}
+
+/// Saves non-secret last-healthy-run metadata for `host` (used when
+/// `backup_keep_local == 0`).
+pub(crate) fn save_host_healthy(
+    config: &Config,
+    host: &str,
+    run: String,
+    stacks: bool,
+    apps: Vec<String>,
+) {
+    if let Err(err) = check_state_path(config) {
+        warn!("{err:#}");
+        return;
+    }
+    let path = state_path(config);
+    let mut state = load_lenient(&path).unwrap_or_default();
+    state.hosts.insert(
+        host.to_owned(),
+        HostState {
+            run: Some(run),
+            stacks,
+            apps,
+        },
+    );
+    if let Err(err) = write_state(&path, &state) {
+        warn!("cannot save backup state {}: {err:#}", path.display());
+    }
+}
+
+fn load_lenient(path: &Path) -> Option<StateFile> {
+    match load_state_file(path) {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(
+                "ignoring unreadable backup state {}: {err:#}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn load_state_file(path: &Path) -> Result<Option<StateFile>> {
+    let fd = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => anyhow::bail!("refusing to follow symbolic link"),
+        Err(err) => return Err(err.into()),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "not a regular file");
+    ensure!(meta.len() <= STATE_LIMIT, "file is larger than 1 MiB");
+    let mut text = String::new();
+    file.take(STATE_LIMIT + 1).read_to_string(&mut text)?;
+    ensure!(
+        text.len() as u64 <= STATE_LIMIT,
+        "file is larger than 1 MiB"
+    );
+    let parsed: StateFile = toml::from_str(&text).context("invalid TOML")?;
+    Ok(Some(parsed))
+}
+
+fn write_state(path: &Path, state: &StateFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let rendered = toml::to_string(state).context("render backup state")?;
+    replace(path, rendered.as_bytes(), AtomicWrite::private())
+        .with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use super::*;
+
+    #[test]
+    fn refuses_config_path_colliding_with_backup_state_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("backup-state.toml");
+        fs::write(&cfg, "backup_keep_local = \"0\"\n").unwrap();
+        let config = Config::load_from(cfg, |_| None).unwrap();
+        let err = check_state_path(&config).unwrap_err().to_string();
+        assert!(err.contains("backup-state.toml"), "{err}");
+    }
+
+    #[test]
+    fn separates_prior_was_pending_from_current_write_ahead_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        // First clean run starts with was_pending = false, sets true write-ahead.
+        assert!(!mark_prune_pending(&config, false).unwrap());
+        assert!(is_prune_pending(&config, false));
+        // Clean finish with !was_pending clears it without pruning.
+        clear_prune_pending(&config, false).unwrap();
+        assert!(!is_prune_pending(&config, false));
+
+        // Simulate SIGKILL mid-write: flag remains true on disk.
+        assert!(!mark_prune_pending(&config, true).unwrap());
+        // Next run reads was_pending = true so maintenance prunes once and clears.
+        assert!(mark_prune_pending(&config, true).unwrap());
+        clear_prune_pending(&config, true).unwrap();
+        assert!(!is_prune_pending(&config, true));
+
+        let mode = fs::metadata(state_path(&config))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn corrupt_or_symlinked_state_file_is_ignored_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let path = state_path(&config);
+        fs::write(&path, "not valid toml [[[").unwrap();
+        assert_eq!(read_host(&config, "nuc"), HostState::default());
+
+        fs::remove_file(&path).unwrap();
+        let outside = dir.path().join("outside.toml");
+        fs::write(&outside, "local_prune_pending = true\n").unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(!is_prune_pending(&config, false));
+    }
+}

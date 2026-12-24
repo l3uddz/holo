@@ -61,7 +61,6 @@ pub(crate) const CONFLICTING_VARS: &[&str] = &[
 ];
 
 /// Validated `restic` runner ready for host-side repository operations.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct Restic {
     bin: PathBuf,
@@ -71,25 +70,18 @@ pub(crate) struct Restic {
 }
 
 /// Snapshot metadata returned by `restic snapshots --json`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Snapshot {
     pub id: String,
     #[serde(default)]
-    pub short_id: String,
-    #[serde(default)]
     pub original: Option<String>,
-    pub time: String,
     pub hostname: String,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
-    pub paths: Vec<String>,
-    #[serde(default)]
     pub summary: Option<SnapshotSummary>,
 }
 
-#[allow(dead_code)]
 impl Snapshot {
     /// Persistent snapshot identity preserved across `restic tag`, `rewrite`,
     /// and `copy`.
@@ -107,11 +99,8 @@ impl Snapshot {
 }
 
 /// Summary block embedded in `restic snapshots --json` and `restic backup --json`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct SnapshotSummary {
-    #[serde(default)]
-    pub data_added: u64,
     #[serde(default)]
     pub data_added_packed: u64,
     #[serde(default)]
@@ -121,7 +110,6 @@ pub(crate) struct SnapshotSummary {
 }
 
 /// Result of a `restic backup --json` invocation (exit code 0 or 3).
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct BackupResult {
     pub exit_code: i32,
@@ -131,7 +119,6 @@ pub(crate) struct BackupResult {
 }
 
 /// One `message_type: "error"` record emitted by `restic backup --json`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BackupErrorRecord {
     pub item: String,
@@ -139,7 +126,6 @@ pub(crate) struct BackupErrorRecord {
 }
 
 /// One node entry from `restic ls --json`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct LsNode {
     pub path: String,
@@ -153,12 +139,10 @@ struct RawStats {
 }
 
 /// RAII private directory (`0700`) holding ephemeral `0600` password files.
-#[allow(dead_code)]
 pub(crate) struct PasswordDir {
     dir: TempDir,
 }
 
-#[allow(dead_code)]
 impl PasswordDir {
     pub(crate) fn create() -> Result<Self> {
         let dir = runtime_temp_dir("holo-restic-pass-")?;
@@ -296,7 +280,7 @@ pub(crate) fn check_version(bin: &Path, cancel: Option<&CancelHandle>) -> Result
 /// program header) using pure zero-unsafe Rust.
 pub(crate) fn ensure_static_elf(path: &Path, label: &str) -> Result<()> {
     #[cfg(debug_assertions)]
-    if env::var_os("HOLO_TEST_ALLOW_SCRIPT_HELPER").is_some_and(|v| v == "1") && is_script(path) {
+    if env::var_os("HOLO_TEST_ALLOW_DYNAMIC_HELPER").is_some_and(|v| v == "1") {
         return Ok(());
     }
     let mut file = File::open(path).with_context(|| format!("open {label} {}", path.display()))?;
@@ -329,14 +313,6 @@ pub(crate) fn ensure_static_elf(path: &Path, label: &str) -> Result<()> {
         path.display()
     );
     Ok(())
-}
-
-#[cfg(debug_assertions)]
-fn is_script(path: &Path) -> bool {
-    let mut magic = [0u8; 2];
-    File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok_and(|()| &magic == b"#!")
 }
 
 fn elf_has_interp(file: &mut File, header: &[u8; 64], is_64: bool, little: bool) -> Result<bool> {
@@ -443,7 +419,6 @@ pub(crate) fn isolate_env(cmd: &mut Command, cache_dir: &Path, drive_chunk_size:
     cmd.env("RESTIC_FEATURES", HARDLINK_FEATURE);
 }
 
-#[allow(dead_code)]
 impl Restic {
     /// Prepares a validated `restic` runner (binary, `>= 0.18.0`, password,
     /// and cache directory). Does not require static linking unless helper
@@ -463,22 +438,6 @@ impl Restic {
             cache_dir,
             drive_chunk_size,
         })
-    }
-
-    /// Creates a runner from an already-validated binary and password (tests /
-    /// internal handoff).
-    pub(crate) fn from_parts(
-        bin: PathBuf,
-        password: String,
-        cache_dir: PathBuf,
-        drive_chunk_size: Option<&'static str>,
-    ) -> Self {
-        Self {
-            bin,
-            password,
-            cache_dir,
-            drive_chunk_size,
-        }
     }
 
     pub(crate) fn bin(&self) -> &Path {
@@ -920,7 +879,7 @@ impl Restic {
         snap_id: &str,
         target: &Path,
         no_lock: bool,
-        interrupt: &Interrupt,
+        interrupt: Option<&Interrupt>,
     ) -> Result<()> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
@@ -931,7 +890,7 @@ impl Restic {
         if no_lock {
             cmd.arg("--no-lock");
         }
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut cmd, interrupt, None)?;
         self.check_status(config, "restore", &output)
     }
 }
@@ -958,7 +917,6 @@ pub(crate) fn stream_backup_json(
 }
 
 /// Streams Restic `restore --json` stdout lines into `progress`.
-#[allow(dead_code)]
 pub(crate) fn stream_restore_json(reader: impl std::io::Read, progress: Option<&Progress>) {
     for line in BufReader::new(reader)
         .lines()
@@ -994,7 +952,6 @@ fn consume_backup_line(line: &str, progress: Option<&Progress>, state: &mut Back
         Some("summary") => {
             state.snapshot_id = val["snapshot_id"].as_str().map(str::to_owned);
             state.summary = SnapshotSummary {
-                data_added: val["data_added"].as_u64().unwrap_or(0),
                 data_added_packed: val["data_added_packed"].as_u64().unwrap_or(0),
                 total_files_processed: val["total_files_processed"].as_u64().unwrap_or(0),
                 total_bytes_processed: val["total_bytes_processed"].as_u64().unwrap_or(0),
@@ -1076,7 +1033,6 @@ fn parse_tag_promotion(stdout: &[u8], pending_id: &str) -> Result<String> {
 
 /// Checks whether every error from exit code 3 is a vanished file/dir strictly
 /// beneath `root` (matching holo's live-read tolerance).
-#[allow(dead_code)]
 pub(crate) fn only_vanished_below_root(errors: &[BackupErrorRecord], root: &str) -> bool {
     if errors.is_empty() {
         return false;
@@ -1157,7 +1113,6 @@ fn primary_error(config: &Config, password: &str, stderr: &[u8], stdout: &[u8]) 
 }
 
 /// Ensures `dir` exists with mode `0700` (creating parent directories if needed).
-#[allow(dead_code)]
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)

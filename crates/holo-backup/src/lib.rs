@@ -1,10 +1,8 @@
-//! Host backup and the container entry point that archives app data.
+//! Host backup and the container entry point that backs up and restores app data.
 
 mod apps;
-mod archive;
 mod bridge;
-mod combined;
-mod config_archive;
+mod config_snapshot;
 mod exclude_walk;
 mod extract;
 mod helper;
@@ -29,8 +27,6 @@ mod signals;
 mod snapshot;
 mod stops;
 mod table;
-mod verify;
-mod walk;
 mod xattr;
 
 use std::io::Write as _;
@@ -41,7 +37,6 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use holo_config::Config;
 
-use crate::extract::{Owner, Remap};
 pub use crate::nocow::{NocowRequest, run_nocow};
 pub use crate::restore::RestoreArgs;
 pub use crate::run::Skipped;
@@ -63,8 +58,8 @@ enum BackupCommand {
         /// List runs on the backup remote.
         #[arg(long, conflicts_with = "all")]
         remote: bool,
-        /// List the remote runs of this host.
-        #[arg(long, requires = "remote")]
+        /// List the remote runs of this host (implies `--remote`).
+        #[arg(long, conflicts_with = "all")]
         host: Option<String>,
         /// List local runs and the runs on the backup remote in one list.
         #[arg(long)]
@@ -73,40 +68,62 @@ enum BackupCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Upload missing runs and apply retention without writing a new run.
+    /// Copy missing local runs to the remote and apply retention.
     Upload,
-    /// Download and verify an uploaded run.
-    Download {
-        /// Run name or latest.
-        run: String,
-        /// Read runs from this host's folder on the remote.
-        #[arg(long)]
-        host: Option<String>,
-    },
     /// Set, remove or show the backup schedule.
     Schedule {
         #[command(subcommand)]
         command: schedule::ScheduleCommand,
     },
-    /// Check the hashes and compressed archives of a run.
+    /// Verify repository structure and optionally read pack data.
     Verify {
-        /// Run name, run folder, or latest.
-        #[arg(default_value = "latest")]
-        run: String,
+        /// Verify the remote repository.
+        #[arg(long)]
+        remote: bool,
+        /// Verify this host's remote repository (implies `--remote`).
+        #[arg(long)]
+        host: Option<String>,
+        /// Read and verify all pack data in the repository.
+        #[arg(long, conflicts_with = "read_data_subset")]
+        read_data: bool,
+        /// Read and verify a subset of pack data (e.g. `5%` or `1/10`).
+        #[arg(long, value_name = "SPEC")]
+        read_data_subset: Option<String>,
+    },
+    /// Reclaim unreferenced data in the active backup repository.
+    Prune {
+        /// Prune the remote repository.
+        #[arg(long)]
+        remote: bool,
+        /// Maximum unused data allowed before repacking (default `5%`).
+        #[arg(long, default_value = "5%", value_name = "SPEC")]
+        max_unused: String,
+        /// Show what pruning would do without modifying the repository.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show details of a backup run from its manifest.
     Show {
-        /// Run name, run folder, or latest.
+        /// Run timestamp (`YYYYMMDDTHHMMSSZ`) or `latest`.
         #[arg(default_value = "latest")]
         run: String,
+        /// Inspect a run in the remote repository.
+        #[arg(long)]
+        remote: bool,
+        /// Inspect a run of this host on the remote (implies `--remote`).
+        #[arg(long)]
+        host: Option<String>,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Remove a local backup run from `backup_dir`.
+    /// Remove a backup run from the active repository and prune unreferenced data.
     Rm {
-        /// Run name in `backup_dir` (`YYYYMMDDTHHMMSSZ` or `YYYYMMDDTHHMMSSZ.partial`).
+        /// Run timestamp (`YYYYMMDDTHHMMSSZ`).
         run: String,
+        /// Remove the run from the remote repository.
+        #[arg(long)]
+        remote: bool,
     },
 }
 
@@ -137,23 +154,6 @@ pub struct HelperArgs {
 
 #[derive(Debug, Subcommand)]
 enum HelperCommand {
-    Archive {
-        source: PathBuf,
-        workers: u32,
-        #[arg(long)]
-        snapshot: bool,
-        #[arg(long)]
-        exclude: Vec<String>,
-    },
-    Extract {
-        dest: PathBuf,
-        from_uid: u32,
-        from_gid: u32,
-        to_uid: u32,
-        to_gid: u32,
-        #[arg(long = "nocow-dir")]
-        nocow_dirs: Vec<PathBuf>,
-    },
     Exchange {
         stage: PathBuf,
         live: PathBuf,
@@ -199,21 +199,37 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
     match &args.command {
         BackupCommand::Create(args) => run::create(config, version, args),
         BackupCommand::Ls {
-            all: true, json, ..
-        } => remote::ls_all(config, *json),
-        BackupCommand::Ls {
-            remote: true,
+            remote,
+            host,
+            all,
+            json,
+        } => remote::ls_cmd(config, *remote, host.as_deref(), *all, *json),
+        BackupCommand::Upload => remote::upload(config),
+        BackupCommand::Schedule { command } => schedule::run(config, command),
+        BackupCommand::Verify {
+            remote,
+            host,
+            read_data,
+            read_data_subset,
+        } => remote::verify_cmd(
+            config,
+            *remote,
+            host.as_deref(),
+            *read_data,
+            read_data_subset.as_deref(),
+        ),
+        BackupCommand::Prune {
+            remote,
+            max_unused,
+            dry_run,
+        } => remote::prune_cmd(config, *remote, max_unused, *dry_run),
+        BackupCommand::Show {
+            run,
+            remote,
             host,
             json,
-            ..
-        } => remote::ls(config, host.as_deref(), *json),
-        BackupCommand::Ls { json, .. } => verify::ls(config, *json),
-        BackupCommand::Upload => remote::upload(config),
-        BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),
-        BackupCommand::Schedule { command } => schedule::run(config, command),
-        BackupCommand::Verify { run } => verify::verify(config, run),
-        BackupCommand::Show { run, json } => inspect::show(config, run, *json),
-        BackupCommand::Rm { run } => inspect::rm(config, run),
+        } => inspect::show(config, run, *remote, host.as_deref(), *json),
+        BackupCommand::Rm { run, remote } => inspect::rm(config, run, *remote),
     }
 }
 
@@ -221,7 +237,7 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
 ///
 /// # Errors
 ///
-/// Returns an error when the run, its archives, or a restore operation fails.
+/// Returns an error when the run, its snapshots, or a restore operation fails.
 pub fn run_restore(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     restore::run(args, config)
 }
@@ -233,41 +249,6 @@ pub fn run_restore(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
 /// Returns an error when the helper cannot finish its operation.
 pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
     match args.command {
-        HelperCommand::Archive {
-            source,
-            workers,
-            snapshot,
-            exclude,
-        } => {
-            let stats = archive::write(
-                &source,
-                workers,
-                snapshot,
-                &rules::matcher(exclude.iter().map(String::as_str))?,
-                std::io::stdout().lock(),
-            )?;
-            write_helper_result(&stats)?;
-        }
-        HelperCommand::Extract {
-            dest,
-            from_uid,
-            from_gid,
-            to_uid,
-            to_gid,
-            nocow_dirs,
-        } => {
-            let remap = Remap {
-                from: Owner {
-                    uid: from_uid,
-                    gid: from_gid,
-                },
-                to: Owner {
-                    uid: to_uid,
-                    gid: to_gid,
-                },
-            };
-            extract::unpack_with_nocow(std::io::stdin().lock(), &dest, remap, &nocow_dirs)?;
-        }
         HelperCommand::Exchange { stage, live, old } => extract::exchange(&stage, &live, &old)?,
         HelperCommand::Remove { path } => extract::remove(&path)?,
         HelperCommand::RemoveEmpty { path } => restore_post::remove_empty_wrapper(&path)?,

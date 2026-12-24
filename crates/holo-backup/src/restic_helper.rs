@@ -36,7 +36,6 @@ pub(crate) const CONTAINER_BRIDGE_DIR: &str = "/run/holo";
 pub(crate) const WALK_WARNINGS_PREFIX: &str = "holo-helper-walk-warnings ";
 
 /// JSON payload sent over stdin to `__helper restic-backup`.
-#[allow(dead_code)]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct BackupPayload {
     pub password: String,
@@ -53,7 +52,6 @@ pub(crate) struct BackupPayload {
 }
 
 /// JSON payload sent over stdin to `__helper restic-restore`.
-#[allow(dead_code)]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RestorePayload {
     pub password: String,
@@ -71,6 +69,88 @@ pub(crate) struct RestorePayload {
     pub exclude_btrfs_xattrs: bool,
 }
 
+/// Runtime paths inside `holo-helper` (always the fixed container paths in
+/// release builds and real Docker; mapped by fake Docker in debug tests).
+struct HelperPaths {
+    holo: PathBuf,
+    restic: PathBuf,
+    pass: PathBuf,
+    tmp: PathBuf,
+    excludes: PathBuf,
+    cache: PathBuf,
+    repo: PathBuf,
+    bridge_sock: PathBuf,
+    backup_cwd: Option<PathBuf>,
+    backup_target: String,
+    walk_root: PathBuf,
+    drop_privileges: bool,
+}
+
+impl HelperPaths {
+    fn container(app_root: &str) -> Self {
+        Self {
+            holo: PathBuf::from(CONTAINER_HOLO),
+            restic: PathBuf::from(CONTAINER_RESTIC),
+            pass: PathBuf::from(CONTAINER_PASS),
+            tmp: PathBuf::from(CONTAINER_TMP),
+            excludes: PathBuf::from(CONTAINER_EXCLUDES),
+            cache: PathBuf::from(CONTAINER_CACHE),
+            repo: PathBuf::from(CONTAINER_REPO),
+            bridge_sock: bridge::container_socket_path(),
+            backup_cwd: None,
+            backup_target: app_root.to_owned(),
+            walk_root: PathBuf::from(app_root),
+            drop_privileges: true,
+        }
+    }
+
+    fn resolve(app_root: &str) -> Self {
+        let paths = Self::container(app_root);
+        #[cfg(debug_assertions)]
+        if std::env::var_os("HOLO_TEST_FAKE_CONTAINER").is_some_and(|v| v == "1") {
+            return Self::from_test_env(paths);
+        }
+        paths
+    }
+
+    #[cfg(debug_assertions)]
+    fn from_test_env(mut paths: Self) -> Self {
+        let env_path = |key: &str| std::env::var_os(key).map(PathBuf::from);
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_HOLO") {
+            paths.holo = p;
+        }
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_RESTIC") {
+            paths.restic = p;
+        }
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_PASS_DIR") {
+            paths.pass = p.join("pass");
+        }
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_TMP") {
+            paths.excludes = p.join("excludes");
+            paths.tmp = p;
+        }
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_CACHE") {
+            paths.cache = p;
+        }
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_REPO") {
+            paths.repo = p;
+        }
+        if let Some(p) = env_path("HOLO_TEST_MOUNT_BRIDGE") {
+            paths.bridge_sock = p.join("rclone.sock");
+        }
+        if let (Some(cwd), Ok(rel)) = (
+            env_path("HOLO_TEST_MOUNT_APP_CWD"),
+            std::env::var("HOLO_TEST_MOUNT_APP_REL"),
+        ) {
+            paths.walk_root = cwd.join(&rel);
+            paths.backup_cwd = Some(cwd);
+            paths.backup_target = rel;
+        }
+        paths.drop_privileges = false;
+        paths
+    }
+}
+
 /// Runs inside `holo-helper` for app backup:
 /// 1. Reads JSON payload from stdin
 /// 2. Drops UID/GID and supplementary groups to `(host_uid, host_gid)` keeping
@@ -81,30 +161,51 @@ pub(crate) struct RestorePayload {
 /// 5. `exec`s `/usr/local/bin/restic` as PID 1 so `SIGINT` reaches Restic directly.
 pub(crate) fn run_backup() -> Result<ExitCode> {
     let payload: BackupPayload = read_stdin_json()?;
-    drop_to_host_user(payload.host_uid, payload.host_gid)?;
-    write_private_file(Path::new(CONTAINER_PASS), &payload.password)?;
+    let paths = HelperPaths::resolve(&payload.app_root);
+    if paths.drop_privileges {
+        drop_to_host_user(payload.host_uid, payload.host_gid)?;
+    }
+    write_private_file(&paths.pass, &payload.password)?;
 
     let matcher = rules::matcher(payload.excludes.iter().map(String::as_str))?;
     let mounts: HashSet<PathBuf> = holo_sys::mountinfo::parse(&holo_sys::mountinfo::read()?)
         .into_iter()
         .map(|m| m.path)
         .collect();
-    let walk = exclude_walk::walk_excludes(
-        Path::new(&payload.app_root),
-        payload.snapshot_mode,
-        &matcher,
-        &mounts,
-    )?;
-    write_exclude_file(Path::new(CONTAINER_EXCLUDES), &walk.patterns)?;
+    let walk =
+        exclude_walk::walk_excludes(&paths.walk_root, payload.snapshot_mode, &matcher, &mounts)?;
+    write_exclude_file(&paths.excludes, &walk.patterns)?;
     writeln!(
         io::stderr().lock(),
         "{WALK_WARNINGS_PREFIX}{}",
         walk.warnings
     )?;
+    inject_test_race_entry(&paths.walk_root)?;
 
-    let mut cmd = build_backup_command(&payload);
+    let mut cmd = build_backup_command_with(&payload, &paths);
     let err = cmd.exec();
     Err(anyhow::Error::new(err).context("exec restic inside backup helper"))
+}
+
+/// Debug-only hook to create a file strictly between pre-walk and `restic`
+/// scanning so mutable-source race tests are 100% deterministic.
+#[cfg(debug_assertions)]
+fn inject_test_race_entry(walk_root: &Path) -> Result<()> {
+    if let Ok(spec) = std::env::var("HOLO_TEST_RACE_FILE")
+        && let Some((rel, body)) = spec.split_once(':')
+    {
+        let target = walk_root.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, body)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+const fn inject_test_race_entry(_walk_root: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Runs inside `holo-helper` for app restore:
@@ -113,12 +214,14 @@ pub(crate) fn run_backup() -> Result<ExitCode> {
 /// into `<wrap_dir>`, and remaps owners preserving `security.capability`.
 pub(crate) fn run_restore() -> Result<ExitCode> {
     let payload: RestorePayload = read_stdin_json()?;
-    write_private_file(Path::new(CONTAINER_PASS), &payload.password)?;
+    let paths = HelperPaths::resolve("");
+    write_private_file(&paths.pass, &payload.password)?;
     manifest::private_dir(&payload.wrap_dir)?;
     extract::clear_inherited_acl(&payload.wrap_dir)?;
     restore_post::prepare_nocow_dirs(&payload.wrap_dir, &payload.app_name, &payload.nocow_dirs)?;
 
-    let status = spawn_restic_with_signal_forwarding(&mut build_restore_command(&payload))?;
+    let status =
+        spawn_restic_with_signal_forwarding(&mut build_restore_command_with(&payload, &paths))?;
     if !status.success() {
         return Ok(holo_sys::process::exit_code(status));
     }
@@ -129,6 +232,7 @@ pub(crate) fn run_restore() -> Result<ExitCode> {
         "restored snapshot did not contain {}",
         app_root.display()
     );
+    restore_post::note_restored_nocow_children(&app_root, &payload.nocow_dirs)?;
     let remap = Remap {
         from: Owner {
             uid: payload.from_uid,
@@ -188,22 +292,33 @@ fn drop_to_host_user(uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn build_backup_command(payload: &BackupPayload) -> Command {
-    let mut cmd = Command::new(CONTAINER_RESTIC);
-    cmd.env("TMPDIR", CONTAINER_TMP)
-        .env("RESTIC_CACHE_DIR", CONTAINER_CACHE)
+fn build_backup_command_with(payload: &BackupPayload, paths: &HelperPaths) -> Command {
+    let mut cmd = Command::new(&paths.restic);
+    if let Some(cwd) = &paths.backup_cwd {
+        cmd.current_dir(cwd);
+    }
+    let repo_arg = if payload.use_bridge {
+        payload.repo_arg.clone()
+    } else {
+        paths.repo.display().to_string()
+    };
+    cmd.env("TMPDIR", &paths.tmp)
+        .env("RESTIC_CACHE_DIR", &paths.cache)
         .env("RESTIC_FEATURES", HARDLINK_FEATURE)
-        .args(["-r", &payload.repo_arg, "--password-file", CONTAINER_PASS]);
+        .args(["-r", &repo_arg, "--password-file"])
+        .arg(&paths.pass);
     if payload.use_bridge {
-        add_bridge_options(&mut cmd);
+        add_bridge_options(&mut cmd, paths);
     }
     cmd.args([
         "backup",
-        &payload.app_root,
+        &paths.backup_target,
         "--host",
         &payload.host,
         "--exclude-file",
-        CONTAINER_EXCLUDES,
+    ])
+    .arg(&paths.excludes)
+    .args([
         "--with-atime",
         "--compression",
         COMPRESSION,
@@ -222,20 +337,21 @@ pub(crate) fn build_backup_command(payload: &BackupPayload) -> Command {
     cmd
 }
 
-pub(crate) fn build_restore_command(payload: &RestorePayload) -> Command {
-    let mut cmd = Command::new(CONTAINER_RESTIC);
-    cmd.args([
-        "-r",
-        &payload.repo_arg,
-        "--password-file",
-        CONTAINER_PASS,
-        "--no-cache",
-    ]);
+fn build_restore_command_with(payload: &RestorePayload, paths: &HelperPaths) -> Command {
+    let repo_arg = if payload.use_bridge {
+        payload.repo_arg.clone()
+    } else {
+        paths.repo.display().to_string()
+    };
+    let mut cmd = Command::new(&paths.restic);
+    cmd.args(["-r", &repo_arg, "--password-file"])
+        .arg(&paths.pass)
+        .arg("--no-cache");
     if payload.no_lock {
         cmd.arg("--no-lock");
     }
     if payload.use_bridge {
-        add_bridge_options(&mut cmd);
+        add_bridge_options(&mut cmd, paths);
     }
     cmd.args(["restore", &payload.snap_id, "--target"])
         .arg(&payload.wrap_dir)
@@ -254,13 +370,15 @@ pub(crate) fn build_restore_command(payload: &RestorePayload) -> Command {
     cmd
 }
 
-fn add_bridge_options(cmd: &mut Command) {
-    let sock = bridge::container_socket_path();
+fn add_bridge_options(cmd: &mut Command, paths: &HelperPaths) {
     cmd.args([
         "-o",
-        &format!("rclone.program={CONTAINER_HOLO}"),
+        &format!("rclone.program={}", paths.holo.display()),
         "-o",
-        &format!("rclone.args=__helper restic-bridge {}", sock.display()),
+        &format!(
+            "rclone.args=__helper restic-bridge {}",
+            paths.bridge_sock.display()
+        ),
     ]);
 }
 
@@ -299,7 +417,7 @@ mod tests {
             tags: vec!["holo".to_owned(), "kind:app".to_owned()],
             parent: Some("abc123".to_owned()),
         };
-        let cmd = build_backup_command(&payload);
+        let cmd = build_backup_command_with(&payload, &HelperPaths::container(&payload.app_root));
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -340,7 +458,7 @@ mod tests {
             nocow_dirs: vec![PathBuf::from("db")],
             exclude_btrfs_xattrs: true,
         };
-        let cmd = build_restore_command(&payload);
+        let cmd = build_restore_command_with(&payload, &HelperPaths::container(""));
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

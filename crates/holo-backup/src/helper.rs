@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
@@ -14,9 +13,9 @@ use sha2::{Digest as _, Sha256};
 use tracing::{debug, warn};
 
 use crate::apps::App;
-use crate::archive::Stats;
 use crate::extract::Remap;
 use crate::nocow::{CopyStats, ScanReport, SwapResult};
+use crate::proc;
 use crate::restic::{self, BackupResult, EXIT_INCOMPLETE_BACKUP, Restic};
 use crate::restic_helper::{
     BackupPayload, CONTAINER_BRIDGE_DIR, CONTAINER_CACHE, CONTAINER_HOLO, CONTAINER_REPO,
@@ -24,7 +23,6 @@ use crate::restic_helper::{
 };
 use crate::restore::Paths;
 use crate::signals::{Interrupt, Ticket};
-use crate::{manifest, proc};
 
 const IMAGE: &str = "holo-helper:empty";
 pub(crate) const RESULT_PREFIX: &str = "holo-helper-result ";
@@ -38,18 +36,7 @@ pub(crate) struct Helper<'a> {
     next_id: AtomicUsize,
 }
 
-pub(crate) struct Archived {
-    pub sha256: String,
-    pub stats: Stats,
-}
-
-pub(crate) struct ExtractInput {
-    pub file: File,
-    pub size: u64,
-}
-
 /// Options for backing up one app through `__helper restic-backup`.
-#[allow(dead_code)]
 pub(crate) struct ResticBackupRequest<'a> {
     pub app: &'a App,
     pub source: &'a Path,
@@ -64,14 +51,12 @@ pub(crate) struct ResticBackupRequest<'a> {
 }
 
 /// Output of one `__helper restic-backup` container run.
-#[allow(dead_code)]
 pub(crate) struct ResticBackupOutput {
     pub result: BackupResult,
     pub walk_warnings: u64,
 }
 
 /// Options for restoring one app through `__helper restic-restore`.
-#[allow(dead_code)]
 pub(crate) struct ResticRestoreRequest<'a> {
     pub data_dir: &'a Path,
     pub app_name: &'a str,
@@ -203,100 +188,6 @@ impl<'a> Helper<'a> {
             .arg(&self.exe)
             .args([IMAGE, "__helper"]);
         Ok(command)
-    }
-
-    /// Archives `source` into `path`. Errors name the app's live folder
-    /// in place of `source`, which may be inside a temporary snapshot.
-    pub(crate) fn archive(
-        &self,
-        app: &App,
-        source: &Path,
-        path: &Path,
-        workers: u32,
-        snapshot: bool,
-        total: Total,
-    ) -> Result<Archived> {
-        let file = manifest::private_file(path)?;
-        let name = self.next_name();
-        let mut command = self.command(source, &name, &["DAC_READ_SEARCH"], true)?;
-        command.arg("archive").arg(source).arg(workers.to_string());
-        if snapshot {
-            command.arg("--snapshot");
-        }
-        command
-            .args(
-                app.rules
-                    .exclude
-                    .iter()
-                    .map(|rule| format!("--exclude={}", rule.pattern)),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let (mut child, ticket) = self.spawn(&name, &mut command)?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("the backup helper stdout is missing")?;
-        let progress = Progress::start(&app.name, total);
-        let (output, (sha256, bytes)) = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                let result =
-                    save_stream(stdout, &file, |bytes| progress.set(bytes)).and_then(|result| {
-                        file.sync_all()?;
-                        Ok(result)
-                    });
-                if result.is_err() {
-                    let _ = proc::docker_output(self.config, ["kill", &name]);
-                }
-                result
-            });
-            let output = ticket.wait_with_output(child);
-            let received = writer
-                .join()
-                .map_err(|_| anyhow::anyhow!("archive writer failed"))??;
-            Ok::<_, anyhow::Error>((output?, received))
-        })?;
-        drop(progress);
-        self.interrupt.check()?;
-        let stats = result(&output, bytes).map_err(|err| shown_at(&err, source, &app.source))?;
-        Ok(Archived { sha256, stats })
-    }
-
-    pub(crate) fn extract(
-        &self,
-        data: &Path,
-        dest: &Path,
-        app: &str,
-        input: ExtractInput,
-        remap: Remap,
-        nocow_dirs: &[PathBuf],
-    ) -> Result<()> {
-        let name = self.next_name();
-        let mut command = self.command(
-            data,
-            &name,
-            &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
-            false,
-        )?;
-        command.arg("extract").arg(dest).args([
-            remap.from.uid.to_string(),
-            remap.from.gid.to_string(),
-            remap.to.uid.to_string(),
-            remap.to.gid.to_string(),
-        ]);
-        for dir in nocow_dirs {
-            let mut flag = OsString::from("--nocow-dir=");
-            flag.push(dir);
-            command.arg(flag);
-        }
-        command.stdin(Stdio::piped());
-        self.run_restore_helper(
-            &name,
-            &mut command,
-            "extract app archive",
-            Some((app, input)),
-        )
     }
 
     pub(crate) fn nocow_scan(
@@ -463,18 +354,17 @@ impl<'a> Helper<'a> {
             .arg("exchange")
             .args([&paths.stage, &paths.live, &paths.old])
             .stdin(Stdio::null());
-        self.run_restore_helper(&name, &mut command, "exchange app folders", None)
+        self.run_restore_helper(&name, &mut command, "exchange app folders")
     }
 
     pub(crate) fn remove(&self, data: &Path, path: &Path) -> Result<()> {
         let name = self.next_name();
         let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
         command.arg("remove").arg(path).stdin(Stdio::null());
-        self.run_restore_helper(&name, &mut command, "remove the old app folder", None)
+        self.run_restore_helper(&name, &mut command, "remove the old app folder")
     }
 
     /// Removes an empty post-exchange restore wrapper via non-recursive `rmdir`.
-    #[allow(dead_code)]
     pub(crate) fn remove_empty_wrapper(&self, data: &Path, wrap_dir: &Path) -> Result<()> {
         let name = self.next_name();
         let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
@@ -482,12 +372,11 @@ impl<'a> Helper<'a> {
             .arg("remove-empty")
             .arg(wrap_dir)
             .stdin(Stdio::null());
-        self.run_restore_helper(&name, &mut command, "remove empty restore wrapper", None)
+        self.run_restore_helper(&name, &mut command, "remove empty restore wrapper")
     }
 
     /// Runs `restic backup` inside a `--network none` helper container with
     /// dropped host UID/GID and ambient `CAP_DAC_READ_SEARCH`.
-    #[allow(dead_code)]
     pub(crate) fn restic_backup(
         &self,
         req: &ResticBackupRequest<'_>,
@@ -650,7 +539,6 @@ impl<'a> Helper<'a> {
 
     /// Runs `restic restore` inside a `--network none` helper container,
     /// restoring into `<wrap_dir>` and remapping owners/capabilities.
-    #[allow(dead_code)]
     pub(crate) fn restic_restore(&self, req: &ResticRestoreRequest<'_>) -> Result<()> {
         let name = self.next_name();
         let mut command = self.restic_restore_command(&name, req)?;
@@ -804,22 +692,11 @@ impl<'a> Helper<'a> {
         require_success(&output, "remove the staged app folder")
     }
 
-    fn run_restore_helper(
-        &self,
-        name: &str,
-        command: &mut Command,
-        operation: &str,
-        input: Option<(&str, ExtractInput)>,
-    ) -> Result<()> {
+    fn run_restore_helper(&self, name: &str, command: &mut Command, operation: &str) -> Result<()> {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let (child, ticket) = self.spawn(name, command)?;
-        let (output, sent) = match input {
-            Some((app, input)) => wait_extract(child, ticket, app, input),
-            None => (ticket.wait_with_output(child), Ok(())),
-        };
-        let output = output?;
+        let output = ticket.wait_with_output(child)?;
         self.interrupt.check()?;
-        sent?;
         require_success(&output, operation)
     }
 }
@@ -832,41 +709,6 @@ pub(crate) struct NocowCopyError {
 pub(crate) struct NocowSwapError {
     pub(crate) error: anyhow::Error,
     pub(crate) may_clean_stage: bool,
-}
-
-fn wait_extract(
-    mut child: Child,
-    ticket: Ticket<'_>,
-    app: &str,
-    input: ExtractInput,
-) -> (Result<Output>, Result<()>) {
-    let stdin = child.stdin.take();
-    let progress = Progress::start(app, Total::Exact(input.size));
-    std::thread::scope(|scope| {
-        let writer = std::thread::Builder::new().spawn_scoped(scope, || {
-            let stdin = stdin.context("the backup helper stdin is missing")?;
-            send_archive(input.file, stdin, &progress)
-        });
-        let output = ticket.wait_with_output(child);
-        let sent = writer
-            .context("start the restore writer")
-            .and_then(|writer| {
-                writer
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("restore writer failed"))?
-            });
-        (output, sent)
-    })
-}
-
-fn send_archive(file: File, stdin: ChildStdin, progress: &Progress) -> Result<()> {
-    match copy_blocks(file, stdin, |_, bytes| progress.set(bytes)) {
-        // The helper can exit before consuming the archive. Its exit status
-        // and stderr report what happened.
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(err).context("send the archive to the backup helper"),
-    }
 }
 
 fn mount(path: &Path, readonly: bool) -> Result<OsString> {
@@ -954,22 +796,6 @@ fn check_restic_helper_failure(
     anyhow::anyhow!("the backup helper failed ({}): {masked}", output.status)
 }
 
-fn save_stream(
-    input: impl io::Read,
-    file: &File,
-    copied: impl FnMut(u64),
-) -> Result<(String, u64)> {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("HOLO_TEST_ARCHIVE_ENOSPC").is_some_and(|value| value == "1") {
-        return hash_copy(
-            input,
-            File::options().write(true).open("/dev/full")?,
-            copied,
-        );
-    }
-    hash_copy(input, file, copied)
-}
-
 pub(crate) fn hash_copy(
     input: impl io::Read,
     output: impl io::Write,
@@ -1002,16 +828,6 @@ pub(crate) fn copy_blocks(
     }
 }
 
-fn result(output: &Output, bytes: u64) -> Result<Stats> {
-    let stats: Stats = parse_helper_json(output, "the backup helper")?;
-    ensure!(
-        stats.bytes == bytes,
-        "the backup helper reported {} bytes but sent {bytes}",
-        stats.bytes
-    );
-    Ok(stats)
-}
-
 fn parse_helper_json<T: DeserializeOwned>(output: &Output, operation: &str) -> Result<T> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     require_success(output, operation)?;
@@ -1032,17 +848,6 @@ fn read_progress(stdout: impl io::Read, progress: &Progress) {
         if let Ok(bytes) = line.trim().parse::<u64>() {
             progress.set(bytes);
         }
-    }
-}
-
-/// The helper's error with `source` replaced by the app folder `shown`.
-fn shown_at(err: &anyhow::Error, source: &Path, shown: &Path) -> anyhow::Error {
-    let message = format!("{err:#}");
-    match (source.to_str(), shown.to_str()) {
-        (Some(source), Some(shown)) if source != shown => {
-            anyhow::anyhow!(message.replace(source, shown))
-        }
-        _ => anyhow::anyhow!(message),
     }
 }
 
@@ -1147,16 +952,5 @@ mod tests {
             helper_message("✗ first\n! second\nplain\n".as_bytes()),
             "first\nsecond\nplain"
         );
-    }
-
-    #[test]
-    fn errors_name_the_app_folder() {
-        let err = anyhow::anyhow!("failed: /opt/.holo-snapshot-1/plex/cache is bad");
-        let shown = shown_at(
-            &err,
-            Path::new("/opt/.holo-snapshot-1/plex"),
-            Path::new("/opt/plex"),
-        );
-        assert_eq!(shown.to_string(), "failed: /opt/plex/cache is bad");
     }
 }

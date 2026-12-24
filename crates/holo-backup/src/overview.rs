@@ -1,28 +1,30 @@
-//! Read-only backup summaries for the command line and terminal UI.
+//! Read-only backup summaries for the command line and terminal UI, backed by
+//! `--no-lock` Restic snapshot summary tags.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use holo_config::{Config, Key};
 use holo_sys::process::CancelHandle;
 
-use crate::manifest::{self, Kind, Manifest, Status, is_timestamp};
-use crate::{rclone, remote, schedule};
+use crate::manifest;
+use crate::remote;
+use crate::repo::{self, GroupedRun, RunState};
+use crate::restic::Restic;
+use crate::schedule;
 
-/// The state of a run in the local backup folder.
+/// The state of a run in the local Restic repository.
 #[derive(Debug)]
 pub enum LocalRunState {
-    /// The run finished and every app archive succeeded.
+    /// The run finished and every app snapshot succeeded.
     Complete,
-    /// The run finished with this many failed app archives.
+    /// The run finished with this many failed app snapshots.
     Failed(usize),
-    /// The run folder still has its `.partial` suffix.
+    /// The run has app snapshots without a promoted `kind:config` snapshot.
     Incomplete,
-    /// The run's manifest could not be read or understood.
+    /// The run's summary tags could not be parsed.
     Unreadable(anyhow::Error),
 }
 
@@ -37,50 +39,49 @@ impl fmt::Display for LocalRunState {
     }
 }
 
-/// A run in `backup_dir`.
+/// A run in the local Restic repository (`<backup_dir>/repo`).
 #[derive(Debug)]
 pub struct LocalRun {
-    /// Run folder name, including `.partial` if present.
+    /// Run timestamp (`YYYYMMDDTHHMMSSZ`).
     pub name: String,
     /// State of the run.
     pub state: LocalRunState,
-    /// Number of app archives recorded in the manifest.
+    /// Number of apps recorded in the run.
     pub apps: usize,
-    /// Archive bytes from the manifest, or regular file bytes for a partial run.
+    /// Logical bytes recorded in the run's summary tags.
     pub bytes: u64,
     /// Comma-separated app backup modes.
     pub modes: String,
 }
 
 impl LocalRun {
-    /// Run name without a trailing `.partial` suffix.
+    /// Run timestamp name.
     #[must_use]
     pub fn base_name(&self) -> &str {
-        self.name.strip_suffix(".partial").unwrap_or(&self.name)
+        &self.name
     }
 
-    /// Whether this local folder is the unfinished `.partial` copy of `name`.
+    /// Whether this entry is an unfinished copy of `name`.
     #[must_use]
     pub fn is_partial_of(&self, name: &str) -> bool {
-        self.name.strip_suffix(".partial") == Some(name)
+        self.name == name && matches!(self.state, LocalRunState::Incomplete)
     }
 }
 
-/// Whether `local` holds an unfinished `<name>.partial` folder, which
-/// `holo backup download` refuses to replace.
+/// Whether `local` holds an incomplete run for `name`.
 #[must_use]
 pub fn has_partial_copy(local: &[LocalRun], name: &str) -> bool {
     local.iter().any(|run| run.is_partial_of(name))
 }
 
-/// A run in the host folder on the backup remote.
+/// A run in the host repository on the backup remote.
 #[derive(Debug)]
 pub struct RemoteRun {
-    /// Run folder name.
+    /// Run timestamp (`YYYYMMDDTHHMMSSZ`).
     pub name: String,
-    /// Whether the remote has a manifest for the run.
+    /// Whether the remote holds a published `kind:config` snapshot for the run.
     pub uploaded: bool,
-    /// Total bytes of the files in the run.
+    /// Logical bytes recorded for the run.
     pub bytes: u64,
 }
 
@@ -96,10 +97,10 @@ impl RemoteRun {
     }
 }
 
-/// A listing of the host folder on the backup remote.
+/// A listing of the host repository on the backup remote.
 #[derive(Debug)]
 pub struct RemoteList {
-    /// The full remote path, including the host folder.
+    /// The full remote repository path (`<backup_remote>/<host>/repo`).
     pub location: String,
     /// The runs, newest first.
     pub runs: Vec<RemoteRun>,
@@ -123,135 +124,106 @@ pub enum ScheduleStatus {
     },
 }
 
-/// Reads the local runs, newest first, without taking the backup lock.
+/// Whether local repository backups are enabled (`backup_keep_local >= 1`).
+#[must_use]
+pub fn local_enabled(config: &Config) -> bool {
+    repo::keep_local_count(config).unwrap_or(1) >= 1
+}
+
+/// Returns the modification time of `<backup_dir>/repo/snapshots` when
+/// available so periodic TUI ticks can skip redundant `restic snapshots` calls.
+#[must_use]
+pub fn repo_snapshots_mtime(config: &Config) -> Option<SystemTime> {
+    if !local_enabled(config) {
+        return None;
+    }
+    let dir = repo::local_repo_path(config).ok()?.join("snapshots");
+    fs::metadata(dir).ok()?.modified().ok()
+}
+
+/// Reads the local runs of this host, newest first, using `--no-lock` without
+/// taking the backup lock.
 ///
 /// # Errors
 ///
-/// Returns an error if `backup_dir` is unset or its folders cannot be listed.
-/// A run that cannot be read stays in the list with zero apps and bytes.
+/// Returns an error if `backup_dir` is unset or `restic snapshots` fails.
 pub fn local_runs(config: &Config) -> Result<Vec<LocalRun>> {
-    Ok(local_listing(&configured_dir(config)?)?.collect())
+    local_runs_with(config, None)
 }
 
-pub(crate) fn local_listing(base: &Path) -> Result<impl Iterator<Item = LocalRun> + use<>> {
-    Ok(run_folders(base)?
-        .into_iter()
-        .map(|(name, dir)| summarize_local(name, &dir)))
-}
-
-fn summarize_local(name: String, dir: &Path) -> LocalRun {
-    let read = if is_partial(dir) {
-        folder_size(dir).map(|bytes| (LocalRunState::Incomplete, bytes))
-    } else {
-        match Manifest::read(dir) {
-            Ok(manifest) => return summarize_manifest(name, &manifest),
-            Err(err) => Err(err),
-        }
-    };
-    let (state, bytes) = read
-        .with_context(|| format!("read run {name}"))
-        .unwrap_or_else(|err| (LocalRunState::Unreadable(err), 0));
-    LocalRun {
-        name,
-        state,
-        apps: 0,
-        bytes,
-        modes: String::new(),
-    }
-}
-
-fn summarize_manifest(name: String, manifest: &Manifest) -> LocalRun {
-    let apps = manifest
-        .archives
-        .iter()
-        .filter(|archive| archive.kind == Kind::App);
-    let failed = apps
-        .clone()
-        .filter(|archive| archive.status == Status::Failed)
-        .count();
-    let state = if failed == 0 {
-        LocalRunState::Complete
-    } else {
-        LocalRunState::Failed(failed)
-    };
-    let bytes = manifest
-        .archives
-        .iter()
-        .map(|archive| archive.size)
-        .fold(0, u64::saturating_add);
-    let modes: BTreeSet<_> = apps.clone().map(|archive| archive.mode.as_str()).collect();
-    LocalRun {
-        name,
-        state,
-        apps: apps.count(),
-        bytes,
-        modes: modes.into_iter().collect::<Vec<_>>().join(","),
-    }
-}
-
-fn folder_size(dir: &Path) -> Result<u64> {
-    let mut bytes = 0_u64;
-    for entry in ignore::WalkBuilder::new(dir)
-        .standard_filters(false)
-        .build()
-    {
-        let entry = entry.with_context(|| format!("read files in {}", dir.display()))?;
-        if entry.file_type().is_some_and(|kind| kind.is_file()) {
-            bytes = bytes.saturating_add(entry.metadata()?.len());
-        }
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn configured_dir(config: &Config) -> Result<PathBuf> {
-    config
-        .backup_dir()
-        .context("set backup_dir with `holo config set backup_dir <path>`")
-}
-
-pub(crate) fn run_folders(base: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let entries = match fs::read_dir(base) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", base.display())),
-    };
-    let mut runs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        if is_timestamp(name.strip_suffix(".partial").unwrap_or(&name).as_bytes())
-            && entry.file_type()?.is_dir()
-        {
-            runs.push((name, entry.path()));
-        }
-    }
-    runs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    Ok(runs)
-}
-
-pub(crate) fn is_partial(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "partial")
-}
-
-/// Lists the host's remote runs quietly, or returns `None` without a remote.
+/// Like [`local_runs`], running `restic` under `cancel` so a TUI exit or
+/// restart stops and reaps any in-flight local listing.
 ///
 /// # Errors
 ///
-/// Returns an error if the host path cannot be built, rclone fails, or its
-/// listing cannot be read.
+/// Returns an error if `backup_dir` is unset or `restic snapshots` fails.
+pub fn local_runs_cancellable(config: &Config, cancel: &CancelHandle) -> Result<Vec<LocalRun>> {
+    local_runs_with(config, Some(cancel))
+}
+
+fn local_runs_with(config: &Config, cancel: Option<&CancelHandle>) -> Result<Vec<LocalRun>> {
+    if !local_enabled(config) {
+        return Ok(Vec::new());
+    }
+    let local_path = repo::local_repo_path(config)?;
+    if !local_path.join("config").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let host = manifest::host_name(config)?;
+    let restic = Restic::prepare(config, repo::cache_dir(), None, cancel)?;
+    let snaps = restic
+        .snapshots(config, &local_path.display().to_string(), None, cancel)?
+        .unwrap_or_default();
+    Ok(groups_to_local(repo::group_snapshots(snaps), &host))
+}
+
+fn groups_to_local(groups: Vec<GroupedRun>, host: &str) -> Vec<LocalRun> {
+    groups
+        .into_iter()
+        .filter(|g| g.host == host)
+        .map(|g| {
+            let state = if g.has_unreadable_config() {
+                LocalRunState::Unreadable(anyhow::anyhow!(
+                    "read run {}: invalid summary metadata",
+                    g.time
+                ))
+            } else {
+                match g.state() {
+                    RunState::Complete => LocalRunState::Complete,
+                    RunState::Failed(count) => LocalRunState::Failed(count),
+                    RunState::Incomplete => LocalRunState::Incomplete,
+                }
+            };
+            let apps = g.app_count();
+            let bytes = g.logical_bytes();
+            let modes = g.modes().join(",");
+            LocalRun {
+                name: g.time,
+                state,
+                apps,
+                bytes,
+                modes,
+            }
+        })
+        .collect()
+}
+
+/// Lists the host's remote runs quietly using `--no-lock`, or returns `None`
+/// without a remote.
+///
+/// # Errors
+///
+/// Returns an error if the remote repository cannot be queried.
 pub fn remote_runs(config: &Config) -> Result<Option<RemoteList>> {
     remote_runs_with(config, None)
 }
 
-/// Like [`remote_runs`], running `rclone` under `cancel` so a TUI exit or
+/// Like [`remote_runs`], running `restic` under `cancel` so a TUI exit or
 /// restart stops and reaps any in-flight remote listing.
 ///
 /// # Errors
 ///
-/// Returns an error if the host path cannot be built, rclone fails, or its
-/// listing cannot be read.
+/// Returns an error if the remote repository cannot be queried.
 pub fn remote_runs_cancellable(
     config: &Config,
     cancel: &CancelHandle,
@@ -260,11 +232,26 @@ pub fn remote_runs_cancellable(
 }
 
 fn remote_runs_with(config: &Config, cancel: Option<&CancelHandle>) -> Result<Option<RemoteList>> {
-    let Some(address) = config.get(Key::BackupRemote) else {
+    if config.get(Key::BackupRemote).is_none() {
         return Ok(None);
-    };
-    let location = rclone::host_path(address, &manifest::host_name(config)?)?;
-    let runs = remote::quiet_runs(address, &location, cancel)?;
+    }
+    let host = manifest::host_name(config)?;
+    let remote_target = repo::remote_repo(config, &host)?;
+    remote::ensure_rclone_on_path()?;
+    let restic = Restic::prepare(config, repo::cache_dir(), None, cancel)?;
+    let snaps = restic
+        .snapshots(config, &remote_target.restic_arg(), None, cancel)?
+        .unwrap_or_default();
+    let runs = repo::group_snapshots(snaps)
+        .into_iter()
+        .filter(|g| g.host == host)
+        .map(|g| RemoteRun {
+            uploaded: g.is_published(),
+            bytes: g.logical_bytes(),
+            name: g.time,
+        })
+        .collect();
+    let location = remote_target.rclone_path().unwrap_or_default().to_owned();
     Ok(Some(RemoteList { location, runs }))
 }
 
@@ -288,78 +275,3 @@ pub fn schedule_cancellable(cancel: &CancelHandle) -> Result<ScheduleStatus> {
 }
 
 pub use holo_log::size;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unreadable_manifest_stays_in_the_local_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let name = "20261201T030000Z";
-        let run = dir.path().join(name);
-        fs::create_dir(&run).unwrap();
-        fs::write(run.join(manifest::MANIFEST_FILE), "invalid").unwrap();
-        let config = Config::load_from(dir.path().join("config.toml"), |key| {
-            (key == "HOLO_BACKUP_DIR").then(|| dir.path().display().to_string())
-        })
-        .unwrap();
-
-        let runs = local_runs(&config).unwrap();
-        let [run] = runs.as_slice() else {
-            panic!("expected one run, got {runs:?}");
-        };
-        assert_eq!(run.name, name);
-        assert_eq!(run.state.to_string(), "unreadable");
-        let LocalRunState::Unreadable(err) = &run.state else {
-            panic!("expected unreadable, got {:?}", run.state);
-        };
-        assert_eq!(
-            format!("{err:#}"),
-            format!("read run {name}: invalid run manifest")
-        );
-    }
-
-    #[test]
-    fn an_unreadable_partial_run_does_not_hide_the_others() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let healthy = "20261201T030000Z";
-        let partial = "20261202T030000Z.partial";
-        let config = Config::load_from(dir.path().join("config.toml"), |key| match key {
-            "HOLO_BACKUP_DIR" => Some(dir.path().display().to_string()),
-            "HOLO_HOSTNAME" => Some("test-host".to_owned()),
-            _ => None,
-        })
-        .unwrap();
-        let manifest = Manifest::new(&config, "1.0.0", healthy.to_owned()).unwrap();
-        manifest::Run::start(dir.path(), healthy)
-            .unwrap()
-            .finish(&manifest)
-            .unwrap();
-        let closed = dir.path().join(partial).join("closed");
-        fs::create_dir_all(closed.join("inner")).unwrap();
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&closed).is_ok() {
-            // Root can read the folder anyway.
-            fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
-            return;
-        }
-        let runs = local_runs(&config);
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
-        let names: Vec<_> = runs
-            .unwrap()
-            .into_iter()
-            .map(|run| (run.name, run.state.to_string()))
-            .collect();
-        assert!(
-            names.contains(&(partial.to_owned(), "unreadable".to_owned())),
-            "{names:?}"
-        );
-        assert!(
-            names.contains(&(healthy.to_owned(), "complete".to_owned())),
-            "{names:?}"
-        );
-    }
-}

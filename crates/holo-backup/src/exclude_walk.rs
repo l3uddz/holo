@@ -14,7 +14,6 @@ use tracing::warn;
 use crate::restic::LsNode;
 
 /// Result of collecting exact Restic `--exclude-file` patterns.
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(crate) struct ExcludeWalk {
     pub patterns: Vec<String>,
@@ -24,7 +23,6 @@ pub(crate) struct ExcludeWalk {
 /// Walks `root` (e.g. `/apps/<app>`) with `exclude` (`.gitignore` rules) and
 /// `mounts` (from `/proc/self/mountinfo`), producing exact Restic
 /// `--exclude-file` patterns with zero process-argument exposure.
-#[allow(dead_code)]
 pub(crate) fn walk_excludes(
     root: &Path,
     snapshot: bool,
@@ -221,7 +219,6 @@ fn emit_excluded(
 /// nodes against `exclude` and special file types, returning exact
 /// `--exclude-file` patterns to pass to `restic rewrite --forget` if any
 /// raced entry snuck in between the pre-walk and Restic's scan.
-#[allow(dead_code)]
 pub(crate) fn find_raced_excludes(
     app_root: &str,
     nodes: &[LsNode],
@@ -360,7 +357,6 @@ fn split_parent_name(path: &str) -> (&str, &str) {
 }
 
 /// Writes `patterns` into a mode-`0600` file for `restic --exclude-file`.
-#[allow(dead_code)]
 pub(crate) fn write_exclude_file(path: &Path, patterns: &[String]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)

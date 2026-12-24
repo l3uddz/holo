@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,6 @@ use ureq::Agent;
 use crate::apps::App;
 use crate::manifest::{self, Archive, Kind, Status};
 use crate::overview::size;
-use crate::retention::RemotePlan;
 use crate::{Interrupted, Skipped};
 
 const API: &str = "https://api.pushover.net";
@@ -326,14 +326,19 @@ impl Summary {
         }
     }
 
-    pub(crate) fn record_uploads(&mut self, plan: &RemotePlan<'_>) {
-        if plan.uploaded.contains_key(&self.name) {
+    pub(crate) fn record_remote_sync(
+        &mut self,
+        uploaded_times: &BTreeSet<String>,
+        planned_uploads: &[String],
+    ) {
+        if uploaded_times.contains(&self.name) {
             self.upload = Upload::Uploaded;
         }
-        self.older_pending = plan
-            .uploads
+        self.older_pending = planned_uploads
             .iter()
-            .filter(|run| run.name < self.name && !plan.uploaded.contains_key(&run.name))
+            .filter(|run| {
+                run.as_str() < self.name.as_str() && !uploaded_times.contains(run.as_str())
+            })
             .count();
     }
 

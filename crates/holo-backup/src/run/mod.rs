@@ -1,9 +1,9 @@
-//! Entry point, dry-run preview, size estimation, and free-space checks for
-//! `holo backup create`.
+//! Entry point, dry-run preview, pre-flight safeguards, and local free-space
+//! checks for `holo backup create`.
 
-mod archive_run;
-mod estimate;
-mod retention_run;
+mod backup_run;
+pub(crate) mod maintenance;
+pub(crate) mod state;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,28 +11,26 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
-use holo_log::{detail, note};
+use holo_log::{detail, note, size};
 use tracing::warn;
 
-use self::archive_run::{ArchiveRun, BackupMode, mode_for};
-use self::estimate::Estimate;
-use self::retention_run::{maintain, preview_retention};
+use self::backup_run::{BackupMode, BackupRun, mode_for};
+use self::maintenance::{MaintainParams, maintain};
+use self::state::HostState;
 use crate::CreateArgs;
 use crate::apps::Plan;
 use crate::helper;
 use crate::manifest::{self, Manifest, Status};
 use crate::notify::Notification;
-use crate::overview::size;
+use crate::rclone;
+use crate::repo::{self, GroupedRun, RepoTarget};
+use crate::restic::Restic;
+use crate::retention::{self, RemotePolicy};
 use crate::signals::Interrupt;
 use crate::snapshot::Host;
 use crate::stops::{self, Containers};
-use crate::verify;
 
-pub(crate) use self::estimate::{
-    cache_path as estimate_cache_path, check_cache_path as check_estimate_cache_path,
-    refresh_from_local as refresh_estimate_cache,
-};
-pub(crate) use self::retention_run::{delete_local_runs, keep_count, read_local_runs};
+pub(crate) use self::state::{check_state_path, state_path};
 
 pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Result<ExitCode> {
     let request = Create {
@@ -41,18 +39,7 @@ pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Resul
         args,
     };
     if args.dry_run {
-        request.check_zero_local_config()?;
-        if let Some(message) = request.missing_config_message()? {
-            warn!("the run would fail: {message}");
-            return Ok(ExitCode::SUCCESS);
-        }
-        let Prepared {
-            _lock,
-            base,
-            host,
-            plan,
-        } = request.prepare()?;
-        return preview(config, version, &base, plan, &host, args.live);
+        return request.run_dry_run();
     }
 
     let interrupt = Interrupt::new(config);
@@ -77,66 +64,67 @@ struct Create<'a> {
     args: &'a CreateArgs,
 }
 
-struct Prepared {
-    _lock: BackupLock,
-    base: PathBuf,
-    host: Host,
-    plan: Plan,
-}
-
 impl Create<'_> {
-    fn missing_config_message(&self) -> Result<Option<String>> {
-        // Taking the backup lock can create the missing config folder.
-        let path = self.config.path();
-        if path
-            .try_exists()
-            .with_context(|| format!("check the config file {}", path.display()))?
-        {
-            return Ok(None);
-        }
-        let base = manifest::backup_dir(self.config)?;
-        let host = manifest::host_name(self.config)?;
-        let estimate = Estimate::read_local(&base, &host)?.unwrap_or_default();
-        let Some(time) = estimate.run.filter(|_| estimate.stacks) else {
-            return Ok(None);
-        };
-        Ok(Some(format!(
-            "the config file {} is missing, but run {time} recorded registered stacks; if its folder is on another filesystem, mount it; to put it back, run holo restore {time} --config; if you removed it on purpose, run holo config set or holo stack add first, which writes a new one",
-            path.display()
-        )))
-    }
-
-    fn prepare(&self) -> Result<Prepared> {
-        let lock = BackupLock::take(self.config.path())?;
-        self.prepare_with_lock(lock)
-    }
-
-    fn check_zero_local_config(&self) -> Result<()> {
-        if keep_count(self.config, Key::BackupKeepLocal)? == 0 {
+    fn validate_policy(&self) -> Result<()> {
+        let keep_local = repo::keep_local_count(self.config)?;
+        if keep_local == 0 {
             ensure!(
                 self.config.get(Key::BackupRemote).is_some(),
                 "backup_keep_local is 0, which requires backup_remote to be set. Set backup_remote, or raise backup_keep_local to at least 1"
             );
-            check_estimate_cache_path(self.config)?;
+            check_state_path(self.config)?;
+        }
+        if self.config.get(Key::BackupRemote).is_some() {
+            let policy = RemotePolicy::from_config(self.config)?;
+            if policy.daily > 0 || policy.weekly > 0 || policy.monthly > 0 {
+                let _ = retention::load_timezone(self.config.get(Key::Timezone))?;
+            }
         }
         Ok(())
     }
 
-    fn prepare_with_lock(&self, lock: BackupLock) -> Result<Prepared> {
-        let host = prepare(self.config, self.args.dry_run)?;
-        let base = manifest::backup_dir(self.config)?;
+    fn run_dry_run(&self) -> Result<ExitCode> {
+        self.validate_policy()?;
+        let restic = Restic::prepare(self.config, repo::cache_dir(), None, None)?;
+        restic.ensure_static()?;
+        let host_name = manifest::host_name(self.config)?;
+        let (target, leftover) = repo::select_active(self.config, &host_name, false, false)?;
+        warn_leftover_local(leftover.as_deref());
+        let local_groups = read_local_groups_if_present(&restic, self.config, &target, None)?;
+        if let Some(msg) = missing_config_message(
+            &restic,
+            self.config,
+            &target,
+            &local_groups,
+            &host_name,
+            None,
+        )? {
+            warn!("the run would fail: {msg}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let _lock = BackupLock::take(self.config.path())?;
+        let host = prepare(self.config, true)?;
+        let base = if target.is_remote() {
+            None
+        } else {
+            Some(manifest::backup_dir(self.config)?)
+        };
         let plan = Plan::load(
             self.config,
             host.data(),
             &self.args.addresses,
             &self.args.exclude,
         )?;
-        Ok(Prepared {
-            _lock: lock,
-            base,
-            host,
+        preview(
+            self.config,
+            self.version,
+            &target,
+            base.as_deref(),
+            &local_groups,
             plan,
-        })
+            &host,
+            self.args.live,
+        )
     }
 
     fn run_backup(
@@ -144,45 +132,263 @@ impl Create<'_> {
         interrupt: &Interrupt,
         mut notification: Option<&mut Notification>,
     ) -> Result<ExitCode> {
-        let lock = if stops::pending(self.config) {
-            let lock = BackupLock::take(self.config.path())?;
-            interrupt.finish("backup", stops::recover(self.config))?;
-            Some(lock)
-        } else {
-            None
+        let setup = self.prepare_backup_setup(interrupt)?;
+        let runner = BackupRun {
+            config: self.config,
+            host: &setup.host,
+            target: &setup.target,
+            restic: &setup.restic,
+            existing_runs: &setup.existing_runs,
+            temp_dir: &setup.temp_dir,
+            live: self.args.live,
+            interrupt,
         };
-        interrupt.finish("backup", self.check_zero_local_config())?;
-        if let Some(message) = interrupt.finish("backup", self.missing_config_message())? {
-            anyhow::bail!("{message}");
-        }
+        let outcome = runner.execute(setup.manifest, &setup.resolved, notification.as_deref_mut());
+        self.finish_backup_outcome(
+            &setup.target,
+            &setup.restic,
+            setup.base.as_deref(),
+            setup.was_pending,
+            outcome,
+            interrupt,
+            notification,
+        )
+    }
+
+    fn prepare_backup_setup(&self, interrupt: &Interrupt) -> Result<BackupSetup> {
+        let lock = self.recover_pending_stops(interrupt)?;
+        interrupt.finish("backup", self.validate_policy())?;
+        let host_name = interrupt.finish("backup", manifest::host_name(self.config))?;
+        let (target, leftover) = interrupt.finish(
+            "backup",
+            repo::select_active(self.config, &host_name, false, false),
+        )?;
+        warn_leftover_local(leftover.as_deref());
+        let restic = self.prepare_backup_restic(&target, interrupt)?;
+        let local_groups = self.check_missing_config(&restic, &target, &host_name, interrupt)?;
         let lock = match lock {
             Some(lock) => lock,
             None => BackupLock::take(self.config.path())?,
         };
-        let Prepared {
-            _lock,
-            base,
+        let (host, base, manifest, resolved) =
+            self.load_and_verify_plan(&target, &local_groups, interrupt)?;
+        let existing_runs =
+            self.prepare_target_repo(&restic, &target, &host_name, &manifest.time, interrupt)?;
+        crate::restic::ensure_private_dir(restic.cache_dir())?;
+        let temp_dir = interrupt.finish("backup", backup_run::prepare_temp_root())?;
+        let was_pending = interrupt.finish(
+            "backup",
+            state::mark_prune_pending(self.config, target.is_remote()),
+        )?;
+        Ok(BackupSetup {
+            _lock: lock,
             host,
-            plan,
-        } = interrupt.finish("backup", self.prepare_with_lock(lock))?;
-        let archive = ArchiveRun {
+            base,
+            target,
+            restic,
+            manifest,
+            resolved,
+            existing_runs,
+            temp_dir,
+            was_pending,
+        })
+    }
+
+    fn recover_pending_stops(&self, interrupt: &Interrupt) -> Result<Option<BackupLock>> {
+        if !stops::pending(self.config) {
+            return Ok(None);
+        }
+        let lock = BackupLock::take(self.config.path())?;
+        interrupt.finish("backup", stops::recover(self.config))?;
+        Ok(Some(lock))
+    }
+
+    fn prepare_backup_restic(&self, target: &RepoTarget, interrupt: &Interrupt) -> Result<Restic> {
+        if target.is_remote() {
+            interrupt.finish("backup", crate::remote::ensure_rclone_on_path())?;
+        }
+        let chunk_size = if self.config.get(Key::BackupRemote).is_some() {
+            interrupt.finish("backup", rclone::drive_chunk_size(interrupt))?
+        } else {
+            None
+        };
+        let restic = interrupt.finish(
+            "backup",
+            Restic::prepare(self.config, repo::cache_dir(), chunk_size, None),
+        )?;
+        interrupt.finish("backup", restic.ensure_static())?;
+        let exe = interrupt.finish("backup", current_holo_exe())?;
+        interrupt.finish("backup", crate::restic::ensure_static_elf(&exe, "holo"))?;
+        Ok(restic)
+    }
+
+    fn check_missing_config(
+        &self,
+        restic: &Restic,
+        target: &RepoTarget,
+        host_name: &str,
+        interrupt: &Interrupt,
+    ) -> Result<Vec<GroupedRun>> {
+        let local_groups = interrupt.finish(
+            "backup",
+            read_local_groups_if_present(restic, self.config, target, Some(interrupt)),
+        )?;
+        if let Some(msg) = interrupt.finish(
+            "backup",
+            missing_config_message(
+                restic,
+                self.config,
+                target,
+                &local_groups,
+                host_name,
+                Some(interrupt),
+            ),
+        )? {
+            anyhow::bail!("{msg}");
+        }
+        Ok(local_groups)
+    }
+
+    fn load_and_verify_plan(
+        &self,
+        target: &RepoTarget,
+        local_groups: &[GroupedRun],
+        interrupt: &Interrupt,
+    ) -> Result<(Host, Option<PathBuf>, Manifest, crate::apps::Resolved)> {
+        let host = interrupt.finish("backup", prepare(self.config, false))?;
+        let base = if target.is_remote() {
+            None
+        } else {
+            Some(interrupt.finish("backup", manifest::backup_dir(self.config))?)
+        };
+        let plan = interrupt.finish(
+            "backup",
+            Plan::load(
+                self.config,
+                host.data(),
+                &self.args.addresses,
+                &self.args.exclude,
+            ),
+        )?;
+        let time = interrupt.finish("backup", manifest::now())?;
+        let mut manifest =
+            interrupt.finish("backup", Manifest::new(self.config, self.version, time))?;
+        let resolved = interrupt.finish("backup", plan.resolve(self.config, &mut manifest))?;
+        let prior = prior_host_state(self.config, target, local_groups, &manifest.host);
+        interrupt.finish(
+            "backup",
+            prior.check_app_data(&resolved, &manifest.data_dir),
+        )?;
+        if let Some(base) = base.as_deref() {
+            interrupt.finish("backup", check_local_free_space(self.config, base))?;
+            if !base.exists() {
+                interrupt.finish("backup", manifest::create_backup_dir(base))?;
+            }
+        }
+        Ok((host, base, manifest, resolved))
+    }
+
+    fn prepare_target_repo(
+        &self,
+        restic: &Restic,
+        target: &RepoTarget,
+        host_name: &str,
+        time: &str,
+        interrupt: &Interrupt,
+    ) -> Result<Vec<GroupedRun>> {
+        let align_from = if !target.is_remote() && self.config.get(Key::BackupRemote).is_some() {
+            repo::remote_repo(self.config, host_name).ok()
+        } else {
+            None
+        };
+        interrupt.finish(
+            "backup",
+            repo::ensure_initialized(restic, self.config, target, align_from.as_ref(), interrupt),
+        )?;
+        interrupt.finish(
+            "backup",
+            restic.preflight_locks(self.config, &target.restic_arg(), interrupt),
+        )?;
+        let existing_runs = interrupt.finish(
+            "backup",
+            restic
+                .snapshots(self.config, &target.restic_arg(), Some(interrupt), None)
+                .map(|s| repo::group_snapshots(s.unwrap_or_default())),
+        )?;
+        interrupt.finish(
+            "backup",
+            ensure_unique_run_time(&existing_runs, host_name, time),
+        )?;
+        Ok(existing_runs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_backup_outcome(
+        &self,
+        target: &RepoTarget,
+        restic: &Restic,
+        base: Option<&Path>,
+        was_pending: bool,
+        outcome: Result<backup_run::RunOutcome>,
+        interrupt: &Interrupt,
+        notification: Option<&mut Notification>,
+    ) -> Result<ExitCode> {
+        let done = match outcome {
+            Ok(done) => done,
+            Err(err) => return interrupt.finish("backup", Err(err)),
+        };
+        if target.is_remote() && done.manifest.healthy() {
+            let apps: Vec<String> = done
+                .manifest
+                .archives
+                .iter()
+                .filter(|a| a.kind == manifest::Kind::App)
+                .map(|a| a.name.clone())
+                .collect();
+            state::save_host_healthy(
+                self.config,
+                &done.manifest.host,
+                done.manifest.time.clone(),
+                !done.manifest.stacks.is_empty(),
+                apps,
+            );
+        }
+        let params = MaintainParams {
             config: self.config,
-            base: &base,
-            host: &host,
-            live: self.args.live,
+            restic,
+            host: &done.manifest.host,
+            target,
+            was_pending,
+            had_failed_or_rewritten: done.had_failed_or_rewritten,
             interrupt,
         };
-        let archived = archive.write(self.version, plan, notification.as_deref_mut());
-        let summary = notification.map(|notification| &mut notification.summary);
-        match archived {
-            Ok((manifest, failed)) => {
-                maintain(self.config, &base, &manifest.host, interrupt, summary).map(
-                    |maintenance_failed| ExitCode::from(u8::from(failed || maintenance_failed)),
-                )
-            }
-            Err(err) => interrupt.finish("backup", Err(err)),
+        let mut summary = notification.map(|n| &mut n.summary);
+        let maint = maintain(&params, summary.as_deref_mut());
+        if let Some(base) = base
+            && let Some(sum) = summary
+        {
+            sum.free = manifest::free_space(base).ok();
         }
+        let maint_failed = if target.is_remote() || self.config.get(Key::BackupRemote).is_some() {
+            interrupt.finish_upload(maint)?
+        } else {
+            interrupt.finish("backup", maint)?
+        };
+        Ok(ExitCode::from(u8::from(done.app_failed || maint_failed)))
     }
+}
+
+struct BackupSetup {
+    _lock: BackupLock,
+    host: Host,
+    base: Option<PathBuf>,
+    target: RepoTarget,
+    restic: Restic,
+    manifest: Manifest,
+    resolved: crate::apps::Resolved,
+    existing_runs: Vec<GroupedRun>,
+    temp_dir: PathBuf,
+    was_pending: bool,
 }
 
 pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
@@ -195,25 +401,168 @@ pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
     Ok(host)
 }
 
+fn current_holo_exe() -> Result<PathBuf> {
+    std::env::current_exe()?
+        .canonicalize()
+        .context("find the holo executable")
+}
+
+pub(crate) fn warn_leftover_local(leftover: Option<&Path>) {
+    if let Some(path) = leftover {
+        warn!(
+            "backup_keep_local is 0 so the remote repository is active, but a leftover local \
+             repository still exists at {}; inspect it with `--repo` or remove it when no longer needed",
+            path.display()
+        );
+    }
+}
+
+fn read_local_groups_if_present(
+    restic: &Restic,
+    config: &Config,
+    target: &RepoTarget,
+    interrupt: Option<&Interrupt>,
+) -> Result<Vec<GroupedRun>> {
+    let Some(local_path) = target.local_path() else {
+        return Ok(Vec::new());
+    };
+    let config_file = local_path.join("config");
+    let exists = config_file
+        .try_exists()
+        .with_context(|| format!("inspect backup repository {}", local_path.display()))?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let snaps = restic
+        .snapshots(config, &target.restic_arg(), interrupt, None)?
+        .unwrap_or_default();
+    Ok(repo::group_snapshots(snaps))
+}
+
+fn missing_config_message(
+    restic: &Restic,
+    config: &Config,
+    target: &RepoTarget,
+    local_groups: &[GroupedRun],
+    host: &str,
+    interrupt: Option<&Interrupt>,
+) -> Result<Option<String>> {
+    let path = config.path();
+    if path
+        .try_exists()
+        .with_context(|| format!("check the config file {}", path.display()))?
+    {
+        return Ok(None);
+    }
+    let prior_run = if target.is_remote() {
+        let cached = state::read_host(config, host);
+        cached.run.filter(|_| cached.stacks)
+    } else {
+        local_groups
+            .iter()
+            .find(|g| g.host == host && g.state() == repo::RunState::Complete)
+            .filter(|g| run_recorded_stacks(restic, config, target, g, interrupt))
+            .map(|g| g.time.clone())
+    };
+    let Some(time) = prior_run else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "the config file {} is missing, but run {time} recorded registered stacks; \
+         if its folder is on another filesystem, mount it; to put it back, run \
+         `holo restore {time} --config`; if you removed it on purpose, run \
+         `holo config set` or `holo stack add` first, which writes a new one",
+        path.display()
+    )))
+}
+
+fn run_recorded_stacks(
+    restic: &Restic,
+    config: &Config,
+    target: &RepoTarget,
+    group: &GroupedRun,
+    interrupt: Option<&Interrupt>,
+) -> bool {
+    if let Some(cfg_snap) = &group.config
+        && let Ok(bytes) = restic.dump(
+            config,
+            &target.restic_arg(),
+            &cfg_snap.id,
+            "/manifest.toml",
+            interrupt,
+        )
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(parsed) = Manifest::parse(text)
+    {
+        return !parsed.stacks.is_empty();
+    }
+    group.app_count() > 0
+}
+
+fn prior_host_state(
+    config: &Config,
+    target: &RepoTarget,
+    local_groups: &[GroupedRun],
+    host: &str,
+) -> HostState {
+    if target.is_remote() {
+        return state::read_host(config, host);
+    }
+    let Some(newest) = local_groups
+        .iter()
+        .find(|g| g.host == host && g.state() == repo::RunState::Complete)
+    else {
+        return HostState::default();
+    };
+    HostState {
+        run: Some(newest.time.clone()),
+        stacks: !newest.apps.is_empty(),
+        apps: newest.apps.iter().map(|a| a.app.clone()).collect(),
+    }
+}
+
+fn ensure_unique_run_time(existing: &[GroupedRun], host: &str, time: &str) -> Result<()> {
+    ensure!(
+        !existing.iter().any(|g| g.host == host && g.time == time),
+        "backup run {time} already exists for host {host}; try again in a second"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn preview(
     config: &Config,
     version: &str,
-    base: &Path,
+    target: &RepoTarget,
+    base: Option<&Path>,
+    local_groups: &[GroupedRun],
     plan: Plan,
     host: &Host,
     live: bool,
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let resolved = plan.resolve(config, &mut manifest)?;
-    let estimate = Estimate::read(base, config, &manifest.host)?;
-    if let Err(err) = estimate.check_app_data(&resolved, &manifest.data_dir) {
+    let prior = prior_host_state(config, target, local_groups, &manifest.host);
+    if let Err(err) = prior.check_app_data(&resolved, &manifest.data_dir) {
         warn!("the run would fail: {err}");
         return Ok(preview_status(&manifest));
     }
-    let apps = resolved.apps;
-    if preview_space(config, base, estimate.run_size(&apps))? {
+    if target.is_remote() {
+        note!(
+            "would stream snapshots directly to {} (no local repository)",
+            target.rclone_path().unwrap_or_default()
+        );
+    } else if let Some(base) = base
+        && preview_local_space(config, base)?
+    {
         return Ok(preview_status(&manifest));
     }
+    preview_apps(config, &resolved.apps, host, live)?;
+    preview_retention(config, target, local_groups, &manifest)?;
+    Ok(preview_status(&manifest))
+}
+
+fn preview_apps(config: &Config, apps: &[crate::apps::App], host: &Host, live: bool) -> Result<()> {
     let snapshot = !apps.is_empty() && preview_mode(host, live);
     let jobs = apps
         .iter()
@@ -243,20 +592,67 @@ fn preview(
         }
         if let Some(containers) = containers.as_ref().filter(|_| mode.stops()) {
             let selection = containers.for_backup(&app.source, host.data(), &mut warned)?;
-            for target in selection.stop.iter().rev() {
-                detail!("stop container {}", target.name);
+            for item in selection.stop.iter().rev() {
+                detail!("stop container {}", item.name);
             }
             report_kept(&selection.kept);
         }
     }
-    preview_retention(config, base, &manifest)?;
-    Ok(preview_status(&manifest))
+    Ok(())
 }
 
-/// A run that would leave less than the configured free-space minimum.
+fn preview_retention(
+    config: &Config,
+    target: &RepoTarget,
+    local_groups: &[GroupedRun],
+    manifest: &Manifest,
+) -> Result<()> {
+    if target.is_remote() {
+        return Ok(());
+    }
+    if let Some(remote) = config.get(Key::BackupRemote) {
+        let path = format!(
+            "{}/{}",
+            rclone::host_path(remote, &manifest.host)?,
+            repo::LOCAL_REPO_SUBDIR
+        );
+        note!("would copy snapshots to remote repository {path}");
+    }
+    if !manifest.healthy() {
+        return Ok(());
+    }
+    let keep_local = repo::keep_local_count(config)?;
+    let mut runs: Vec<retention::RepoRun> =
+        local_groups.iter().map(GroupedRun::to_repo_run).collect();
+    if !runs
+        .iter()
+        .any(|r| r.host == manifest.host && r.time == manifest.time)
+    {
+        runs.push(retention::RepoRun {
+            time: manifest.time.clone(),
+            host: manifest.host.clone(),
+            health: retention::RunHealth::Healthy,
+        });
+    }
+    let plan = retention::plan_local(&runs, &manifest.host, keep_local, &BTreeSet::new());
+    for (time, other) in &plan.other_hosts {
+        note!("keeping run {time}: it belongs to host {other}");
+    }
+    let cond = if config.get(Key::BackupRemote).is_some() {
+        " locally if the remote copy succeeds"
+    } else {
+        ""
+    };
+    for time in plan.expire {
+        note!("would remove run {time}{cond}");
+    }
+    Ok(())
+}
+
+/// A run skipped because local `backup_dir` has less than `backup_min_free` free.
 #[derive(Debug)]
 pub struct Skipped {
-    space: FreeSpace,
+    free: u64,
     minimum: u64,
 }
 
@@ -264,124 +660,46 @@ impl std::fmt::Display for Skipped {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             out,
-            "skipped the backup: {}. Free space, or lower backup_min_free",
-            self.space.shortfall(self.minimum)
+            "skipped the backup: backup_dir has {} free, less than backup_min_free {}. \
+             Free space, or lower backup_min_free",
+            size(self.free),
+            size(self.minimum)
         )
     }
 }
 
 impl std::error::Error for Skipped {}
 
-#[derive(Debug, Clone, Copy)]
-struct FreeSpace {
-    free: u64,
-    estimate: Option<u64>,
-}
-
-impl FreeSpace {
-    fn read(base: &Path, estimate: Option<u64>) -> Result<Self> {
-        Ok(Self {
-            free: verify::free_space(base)?,
-            estimate,
-        })
-    }
-
-    fn after(self) -> Option<u64> {
-        self.free.checked_sub(self.estimate.unwrap_or_default())
-    }
-
-    fn skipped(self, minimum: u64) -> Option<Skipped> {
-        self.after().filter(|&after| after < minimum)?;
-        Some(Skipped {
-            space: self,
-            minimum,
-        })
-    }
-
-    fn shortfall(self, minimum: u64) -> String {
-        let Some(estimate) = self.estimate else {
-            return format!(
-                "backup_dir has {} free, less than backup_min_free {}",
-                size(self.free),
-                size(minimum)
-            );
-        };
-        format!(
-            "backup_dir has {} free, the new run needs about {}, which would leave {}, less than backup_min_free {}",
-            size(self.free),
-            size(estimate),
-            size(self.free.saturating_sub(estimate)),
-            size(minimum)
-        )
-    }
-}
-
-pub(super) fn check_free_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<()> {
+fn check_local_free_space(config: &Config, base: &Path) -> Result<()> {
     let minimum = config.backup_min_free();
-    if estimate.is_none() {
-        note!("no earlier run to estimate the size of this run");
-        if minimum == 0 {
-            return Ok(());
-        }
+    if minimum == 0 {
+        return Ok(());
     }
-    let space = FreeSpace::read(base, estimate)?;
-    ensure!(
-        space.after().is_some(),
-        "{}. Free space or set backup_dir to a larger disk",
-        insufficient_space(space.free, estimate.unwrap_or_default())
-    );
-    if let Some(skip) = space.skipped(minimum) {
-        return Err(skip.into());
+    let free = manifest::free_space(base)?;
+    if free < minimum {
+        return Err(Skipped { free, minimum }.into());
     }
     Ok(())
 }
 
-fn preview_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<bool> {
-    let space = FreeSpace::read(base, estimate)?;
+fn preview_local_space(config: &Config, base: &Path) -> Result<bool> {
+    let free = manifest::free_space(base)?;
     let minimum = config.backup_min_free();
-    let after = space.after();
     let created = if base.exists() {
         ""
     } else {
         " (the run creates it)"
     };
-    let estimated = estimate.map_or_else(String::new, |bytes| {
-        format!(", estimated run size {}", size(bytes))
-    });
-    let remaining = after
-        .filter(|_| estimate.is_some() && minimum > 0)
-        .map_or_else(String::new, |bytes| {
-            format!(", {} left after the run", size(bytes))
-        });
-    note!(
-        "{} free at {}{created}{estimated}{remaining}",
-        size(space.free),
-        base.display()
-    );
-    match estimate {
-        Some(estimate) if after.is_none() => {
-            warn!(
-                "the run would fail: {}",
-                insufficient_space(space.free, estimate)
-            );
-            return Ok(true);
-        }
-        None => note!("no earlier run to estimate the size of this run"),
-        Some(_) => {}
-    }
-    if space.skipped(minimum).is_some() {
-        warn!("the run would be skipped: {}", space.shortfall(minimum));
+    note!("{} free at {}{created}", size(free), base.display());
+    if minimum > 0 && free < minimum {
+        warn!(
+            "the run would be skipped: backup_dir has {} free, less than backup_min_free {}",
+            size(free),
+            size(minimum)
+        );
         return Ok(true);
     }
     Ok(false)
-}
-
-fn insufficient_space(free: u64, estimate: u64) -> String {
-    format!(
-        "backup_dir has {} free, and the new run needs about {}",
-        size(free),
-        size(estimate)
-    )
 }
 
 pub(super) fn report_kept(names: &[String]) {
