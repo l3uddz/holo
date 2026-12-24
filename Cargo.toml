@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -19,20 +19,20 @@ clap_complete = "4.6.12"
 crossterm = { version = "0.29.0", default-features = false, features = ["events", "use-dev-tty"] }
 dotenvy = "0.15.7"
 flate2 = "1.1.11"
-holo-agent = { path = "crates/holo-agent", version = "0.29.0" }
-holo-backup = { path = "crates/holo-backup", version = "0.29.0" }
-holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.29.0" }
-holo-config = { path = "crates/holo-config", version = "0.29.0" }
-holo-docker = { path = "crates/holo-docker", version = "0.29.0" }
-holo-docker-core = { path = "crates/holo-docker-core", version = "0.29.0" }
-holo-http = { path = "crates/holo-http", version = "0.29.0" }
-holo-log = { path = "crates/holo-log", version = "0.29.0" }
-holo-release = { path = "crates/holo-release", version = "0.29.0" }
-holo-sys = { path = "crates/holo-sys", version = "0.29.0" }
-holo-system = { path = "crates/holo-system", version = "0.29.0" }
-holo-templates = { path = "crates/holo-templates", version = "0.29.0" }
-holo-tui = { path = "crates/holo-tui", version = "0.29.0" }
-holo-update = { path = "crates/holo-update", version = "0.29.0" }
+holo-agent = { path = "crates/holo-agent", version = "0.30.0" }
+holo-backup = { path = "crates/holo-backup", version = "0.30.0" }
+holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.30.0" }
+holo-config = { path = "crates/holo-config", version = "0.30.0" }
+holo-docker = { path = "crates/holo-docker", version = "0.30.0" }
+holo-docker-core = { path = "crates/holo-docker-core", version = "0.30.0" }
+holo-http = { path = "crates/holo-http", version = "0.30.0" }
+holo-log = { path = "crates/holo-log", version = "0.30.0" }
+holo-release = { path = "crates/holo-release", version = "0.30.0" }
+holo-sys = { path = "crates/holo-sys", version = "0.30.0" }
+holo-system = { path = "crates/holo-system", version = "0.30.0" }
+holo-templates = { path = "crates/holo-templates", version = "0.30.0" }
+holo-tui = { path = "crates/holo-tui", version = "0.30.0" }
+holo-update = { path = "crates/holo-update", version = "0.30.0" }
 ignore = "0.4.25"
 jiff = { version = "1.1.1", default-features = false, features = [
     "std",
