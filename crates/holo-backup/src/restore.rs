@@ -123,7 +123,12 @@ impl Paths {
 }
 
 pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
-    if args.source.repo.is_none() && std::env::var_os(repo::EXPECTED_TARGET_ENV).is_some() {
+    if repo::parse_expected_target_env()?.is_some() {
+        ensure!(
+            args.source.repo.is_none(),
+            "cannot combine --repo with {}; action cancelled",
+            repo::EXPECTED_TARGET_ENV
+        );
         let host = match args.source.host.as_deref() {
             Some(h) => {
                 manifest::check_host_name(h)?;

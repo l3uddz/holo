@@ -5987,6 +5987,135 @@ fn expected_backup_target_env_cancels_child_commands_on_mismatch() {
 }
 
 #[test]
+fn expected_backup_target_cancels_restore_before_prepare() {
+    use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
+
+    // Leave a pending `backup-stopped` journal so any call to `prepare` would
+    // run `stops::recover` (logging "recovering containers" and calling `docker`).
+    // Both a mismatched `--remote` restore (non-dry-run) and an explicit `--repo`
+    // restore must cancel BEFORE `prepare` or any Restic/Docker invocation.
+    let fx = stop_fixture();
+    fx.create_at(FIRST_RUN)
+        .env("FAKE_STOP_FAIL", "aa")
+        .env("FAKE_START_FAIL", "bb")
+        .assert()
+        .code(1);
+    assert!(fx.path("config/backup-stopped").is_file());
+
+    let probe_log = fx.path("probe-calls.log");
+    for (name, target_bin) in [
+        ("restic", restic_bin().to_path_buf()),
+        ("docker", fake_bin().join("docker")),
+    ] {
+        common::write_executable(
+            &fx.path(&format!("bin/{name}")),
+            format!(
+                "#!/bin/sh\necho \"{name} $*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+                probe_log.display(),
+                target_bin.display()
+            ),
+        );
+    }
+
+    let wrong_remote = ExpectedBackupTarget::Remote(Some("copy:other/host/repo".into()))
+        .encode()
+        .unwrap();
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &wrong_remote)
+        .args(["restore", "--remote", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("backup repository changed")
+                .and(predicate::str::contains("recovering containers").not()),
+        );
+    assert!(fx.path("config/backup-stopped").is_file());
+    assert!(
+        !probe_log.exists(),
+        "restore mismatch ran subprocesses before cancelling: {:?}",
+        fs::read_to_string(&probe_log).ok()
+    );
+
+    fx.holo()
+        .env(EXPECTED_TARGET_ENV, &wrong_remote)
+        .args([
+            "restore",
+            "--repo",
+            &fx.local_repo().display().to_string(),
+            FIRST_RUN,
+        ])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("cannot combine --repo with HOLO_EXPECTED_BACKUP_TARGET")
+                .and(predicate::str::contains("recovering containers").not()),
+        );
+    assert!(fx.path("config/backup-stopped").is_file());
+    assert!(
+        !probe_log.exists(),
+        "restore --repo with expected target ran subprocesses before cancelling: {:?}",
+        fs::read_to_string(&probe_log).ok()
+    );
+}
+
+#[test]
+fn expected_backup_target_env_never_leaks_to_subprocesses() {
+    use holo_backup::overview::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.remote_create_at(FIRST_RUN).assert().success();
+    let leak_log = fx.path("env-leaks.log");
+    let seen_log = fx.path("seen-bins.log");
+    let matching_remote = ExpectedBackupTarget::Remote(Some("copy:servers/host/repo".into()))
+        .encode()
+        .unwrap();
+    for (name, target_bin) in [
+        ("restic", restic_bin().to_path_buf()),
+        ("rclone", rclone_bin().to_path_buf()),
+        ("docker", fake_bin().join("docker")),
+    ] {
+        common::write_executable(
+            &fx.path(&format!("bin/{name}")),
+            format!(
+                "#!/bin/sh\n\
+                 echo \"{name}\" >> \"{}\"\n\
+                 if [ -n \"${{{EXPECTED_TARGET_ENV}+x}}\" ]; then\n\
+                   echo \"{name} $*\" >> \"{}\"\n\
+                 fi\n\
+                 exec \"{}\" \"$@\"\n",
+                seen_log.display(),
+                leak_log.display(),
+                target_bin.display()
+            ),
+        );
+    }
+
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["restore", "--remote", "--dry-run", FIRST_RUN])
+        .assert()
+        .success();
+    fx.remote()
+        .env(EXPECTED_TARGET_ENV, &matching_remote)
+        .args(["backup", "rm", "--remote", FIRST_RUN])
+        .assert()
+        .success();
+    let seen = fs::read_to_string(&seen_log).unwrap();
+    for name in ["restic", "rclone", "docker"] {
+        assert!(
+            seen.lines().any(|line| line == name),
+            "expected `{name}` to be exercised during bound actions:\n{seen}"
+        );
+    }
+    assert!(
+        !leak_log.exists(),
+        "{EXPECTED_TARGET_ENV} leaked to subprocesses: {:?}",
+        fs::read_to_string(&leak_log).ok()
+    );
+}
+
+#[test]
 fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
     let fx = stop_fixture();
     fx.app("beta");

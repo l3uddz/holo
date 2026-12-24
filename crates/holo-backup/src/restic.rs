@@ -252,6 +252,7 @@ fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
     }
     let mut cmd = Command::new("mise");
     cmd.args(["which", "restic"])
+        .env_remove(crate::repo::EXPECTED_TARGET_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -295,7 +296,9 @@ pub fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
 /// Runs `<bin> version` and checks that it meets [`MIN_VERSION`].
 pub(crate) fn check_version(bin: &Path, cancel: Option<&CancelHandle>) -> Result<(u32, u32, u32)> {
     let mut cmd = Command::new(bin);
-    cmd.arg("version").stdin(Stdio::null());
+    cmd.arg("version")
+        .env_remove(crate::repo::EXPECTED_TARGET_ENV)
+        .stdin(Stdio::null());
     for var in CONFLICTING_VARS {
         cmd.env_remove(var);
     }

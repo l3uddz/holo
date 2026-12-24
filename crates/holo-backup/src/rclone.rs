@@ -90,6 +90,7 @@ pub(crate) fn apply_env(command: &mut Command, chunk_size: Option<&str>) {
     for name in FILTERS {
         command.env_remove(name);
     }
+    command.env_remove(crate::repo::EXPECTED_TARGET_ENV);
     if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
         command.env(DRIVE_UPLOAD_LIMIT, value);
     }
@@ -346,7 +347,9 @@ mod tests {
             .get_envs()
             .filter_map(|(name, value)| value.is_none().then_some(name.to_str().unwrap()))
             .collect();
-        assert_eq!(removed, FILTERS.iter().copied().collect());
+        let mut expected: std::collections::BTreeSet<_> = FILTERS.iter().copied().collect();
+        expected.insert(crate::repo::EXPECTED_TARGET_ENV);
+        assert_eq!(removed, expected);
         for var in [
             "RCLONE_DUMP",
             "RCLONE_DUMP_HEADERS",

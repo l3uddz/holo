@@ -130,6 +130,23 @@ impl ExpectedBackupTarget {
     }
 }
 
+/// Parses [`EXPECTED_TARGET_ENV`] when set, failing closed on invalid values.
+pub(crate) fn parse_expected_target_env() -> Result<Option<ExpectedBackupTarget>> {
+    parse_target_env(env::var_os(EXPECTED_TARGET_ENV).as_deref())
+}
+
+fn parse_target_env(raw: Option<&OsStr>) -> Result<Option<ExpectedBackupTarget>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .context("invalid HOLO_EXPECTED_BACKUP_TARGET; refusing to select backup repository")?;
+    let expected = ExpectedBackupTarget::decode(text)
+        .context("invalid HOLO_EXPECTED_BACKUP_TARGET; refusing to select backup repository")?;
+    Ok(Some(expected))
+}
+
 /// Validates [`EXPECTED_TARGET_ENV`] (when present) against the repository
 /// selected by the child process, failing closed on any mismatch or malformed
 /// value.
@@ -138,14 +155,9 @@ pub(crate) fn verify_env_matches(target: &RepoTarget, host: &str) -> Result<()> 
 }
 
 fn verify_target_env(raw: Option<&OsStr>, target: &RepoTarget, host: &str) -> Result<()> {
-    let Some(raw) = raw else {
+    let Some(expected) = parse_target_env(raw)? else {
         return Ok(());
     };
-    let text = raw
-        .to_str()
-        .context("invalid HOLO_EXPECTED_BACKUP_TARGET; refusing to select backup repository")?;
-    let expected = ExpectedBackupTarget::decode(text)
-        .context("invalid HOLO_EXPECTED_BACKUP_TARGET; refusing to select backup repository")?;
     ensure!(
         expected.matches_selected(target, host),
         "backup repository changed before the command started; action cancelled"
