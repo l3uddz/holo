@@ -242,10 +242,13 @@ pub(crate) fn prune_cmd(
         None
     };
     let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
-    step!(
-        "pruning backup repository {}",
-        crate::restic::sanitize(config, None, restic.password(), &target.restic_arg())
-    );
+    let display_repo =
+        crate::restic::sanitize(config, None, restic.password(), &target.restic_arg());
+    if dry_run {
+        step!("checking prune plan for backup repository {display_repo}");
+    } else {
+        step!("pruning backup repository {display_repo}");
+    }
     let output = interrupt.finish(
         "prune",
         repo::validate_existing(&restic, config, &target, &interrupt).and_then(|exists| {
@@ -269,12 +272,11 @@ pub(crate) fn prune_cmd(
 }
 
 fn report_prune_result(output: &str, dry_run: bool) {
-    if let Some(summary_line) = extract_prune_summary(output) {
-        done!("pruned repository: {summary_line}");
-    } else if dry_run {
-        done!("prune dry run finished");
-    } else {
-        done!("pruned repository");
+    match (dry_run, extract_prune_summary(output)) {
+        (true, Some(summary_line)) => done!("prune dry run: {summary_line}"),
+        (true, None) => done!("prune dry run finished"),
+        (false, Some(summary_line)) => done!("pruned repository: {summary_line}"),
+        (false, None) => done!("pruned repository"),
     }
 }
 

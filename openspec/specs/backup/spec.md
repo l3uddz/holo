@@ -782,6 +782,12 @@ After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>` (with `1 
 - **WHEN** the user runs `holo backup prune --remote --max-unused 0`
 - **THEN** holo runs `restic prune --max-unused 0` against the remote repository and reports the outcome
 
+#### Scenario: Prune dry run
+
+- **GIVEN** an existing backup repository
+- **WHEN** the user runs `holo backup prune --dry-run`
+- **THEN** holo runs `restic prune --dry-run` without setting `prune_pending` and reports the result as a dry run rather than a completed prune
+
 #### Scenario: Automatic prune after forgetting expired runs
 
 - **GIVEN** retention forgets snapshots of 2 expired runs
@@ -1087,7 +1093,7 @@ When `backup_keep_local >= 1` and `backup_min_free > 0`, holo SHALL skip `holo b
 
 - **GIVEN** `backup_keep_local` is `1` and `<backup_dir>/repo` holds snapshots for run `20261223T030000Z`
 - **WHEN** the user runs `holo backup rm 20261223T030000Z`
-- **THEN** holo forgets `kind:config` first, then the app snapshots, prunes `<backup_dir>/repo`, and logs the removal
+- **THEN** holo forgets `kind:config` first, then the app snapshots, prunes `<backup_dir>/repo`, and logs a single completion message naming the run and repository
 
 #### Scenario: Remove a remote run explicitly
 

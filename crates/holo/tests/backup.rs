@@ -1207,14 +1207,7 @@ fn verify_prune_rm_and_show_work_for_local_and_remote_and_mask_rotated_secrets()
         .success();
 
     // prune (--dry-run and real).
-    fx.holo()
-        .args(["backup", "prune", "--dry-run"])
-        .assert()
-        .success();
-    fx.remote()
-        .args(["backup", "prune", "--remote", "--max-unused", "0"])
-        .assert()
-        .success();
+    assert_prune_output_phrasing(&fx);
 
     // rm refuses `latest` before taking backup.lock.
     let lock = fs::File::create(fx.path("config/backup.lock")).unwrap();
@@ -1232,11 +1225,8 @@ fn verify_prune_rm_and_show_work_for_local_and_remote_and_mask_rotated_secrets()
         .stderr(predicate::str::contains("backup"));
     drop(lock);
 
-    // rm removes local run without touching remote.
-    fx.holo()
-        .args(["backup", "rm", FIRST_RUN])
-        .assert()
-        .success();
+    // rm removes local run without touching remote and logs a single completion line.
+    assert_rm_single_completion_line(&fx, false);
     fx.holo()
         .args(["backup", "ls"])
         .assert()
@@ -1247,6 +1237,62 @@ fn verify_prune_rm_and_show_work_for_local_and_remote_and_mask_rotated_secrets()
         .assert()
         .success()
         .stdout(predicate::str::contains(FIRST_RUN));
+
+    // Remote rm also emits only its single completion line (no duplicate expiry note).
+    assert_rm_single_completion_line(&fx, true);
+}
+
+fn assert_prune_output_phrasing(fx: &Fixture) {
+    let dry_prune = fx
+        .holo()
+        .args(["backup", "prune", "--dry-run"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry_prune.stderr);
+    assert!(dry_prune.status.success(), "{dry_err}");
+    assert!(
+        dry_err.contains("checking prune plan for backup repository")
+            && dry_err.contains("prune dry run:")
+            && !dry_err.contains("pruning backup repository")
+            && !dry_err.contains("pruned repository"),
+        "prune --dry-run must report dry-run phrasing, not mutating wording:\n{dry_err}"
+    );
+
+    let real_prune = fx
+        .remote()
+        .args(["backup", "prune", "--remote", "--max-unused", "0"])
+        .output()
+        .unwrap();
+    let real_err = String::from_utf8_lossy(&real_prune.stderr);
+    assert!(real_prune.status.success(), "{real_err}");
+    assert!(
+        real_err.contains("pruning backup repository")
+            && real_err.contains("pruned repository")
+            && !real_err.contains("prune dry run"),
+        "real prune must report pruning/pruned wording:\n{real_err}"
+    );
+}
+
+fn assert_rm_single_completion_line(fx: &Fixture, remote: bool) {
+    let mut cmd = if remote { fx.remote() } else { fx.holo() };
+    cmd.args(["backup", "rm", FIRST_RUN]);
+    if remote {
+        cmd.arg("--remote");
+    }
+    let out = cmd.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let expected = if remote {
+        format!("removed run {FIRST_RUN} from rclone:")
+    } else {
+        format!("removed run {FIRST_RUN} from ")
+    };
+    assert!(err.contains(&expected), "missing `{expected}`:\n{err}");
+    assert_eq!(
+        err.matches(&format!("removed run {FIRST_RUN}")).count(),
+        1,
+        "backup rm must not print a duplicate removed-run line:\n{err}"
+    );
 }
 
 #[test]
@@ -6157,6 +6203,92 @@ fn stop_failure_leaving_pending_journal_aborts_without_publishing() {
         ls["runs"].as_array().unwrap().len(),
         0,
         "aborted run must not publish kind:config or back up beta: {ls}"
+    );
+}
+
+#[test]
+fn restore_start_hint_omits_disabled_services_and_disabled_stacks() {
+    let fx = Fixture::new();
+    let root = fx.0.root().display();
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{root}/apps\"\n\
+             backup_dir = \"{root}/backups\"\n\
+             [stacks]\n\
+             media = \"{root}/stack\"\n\
+             paused = \"{root}/paused\"\n"
+        ),
+    );
+    fx.app("alpha");
+    fx.app("beta");
+    fx.write("stack/beta/.disabled", "");
+    fx.write("paused/.holo-stack", "");
+    fx.write("paused/.disabled", "");
+    fx.write("paused/gamma/compose.yml", "services: {}\n");
+    fx.write("apps/gamma/data.txt", "gamma data\n");
+
+    fx.create_at(FIRST_RUN).assert().success();
+
+    // Restoring only a disabled service prints no `holo docker up` hint.
+    let out_disabled_svc = fx
+        .holo()
+        .args(["restore", "latest", "beta", "--apps", "--discard-old"])
+        .output()
+        .unwrap();
+    let err_disabled_svc = String::from_utf8_lossy(&out_disabled_svc.stderr);
+    assert!(out_disabled_svc.status.success(), "{err_disabled_svc}");
+    assert!(
+        !err_disabled_svc.contains("holo docker up"),
+        "disabled service must not produce a start hint:\n{err_disabled_svc}"
+    );
+
+    // Restoring a service in a disabled stack prints no `holo docker up` hint.
+    let out_disabled_stack = fx
+        .holo()
+        .args(["restore", "latest", "gamma", "--apps", "--discard-old"])
+        .output()
+        .unwrap();
+    let err_disabled_stack = String::from_utf8_lossy(&out_disabled_stack.stderr);
+    assert!(out_disabled_stack.status.success(), "{err_disabled_stack}");
+    assert!(
+        !err_disabled_stack.contains("holo docker up"),
+        "service in disabled stack must not produce a start hint:\n{err_disabled_stack}"
+    );
+
+    // Restoring mixed enabled + disabled apps hints only the enabled stack/app.
+    let out_mixed = fx
+        .holo()
+        .args([
+            "restore",
+            "latest",
+            "alpha",
+            "beta",
+            "gamma",
+            "--apps",
+            "--discard-old",
+        ])
+        .output()
+        .unwrap();
+    let err_mixed = String::from_utf8_lossy(&out_mixed.stderr);
+    assert!(out_mixed.status.success(), "{err_mixed}");
+    let hint_lines: Vec<&str> = err_mixed
+        .lines()
+        .filter(|line| line.contains("holo docker up"))
+        .collect();
+    assert_eq!(
+        hint_lines.len(),
+        1,
+        "expected exactly one start hint line:\n{err_mixed}"
+    );
+    assert!(
+        hint_lines[0].contains("run `holo docker up media` to start alpha")
+            && !hint_lines[0].contains("paused")
+            && !hint_lines[0].contains("beta")
+            && !hint_lines[0].contains("gamma"),
+        "start hint must name only enabled stacks/apps:\n{}",
+        hint_lines[0]
     );
 }
 

@@ -309,6 +309,9 @@ acl = private
 no_check_bucket = true
 ```
 
+Keep `no_check_bucket = true` if you use a bucket-scoped R2 API token, because
+scoped tokens reject `ListBuckets` with `403 AccessDenied`.
+
 Then point holo at the bucket (and optional prefix):
 
 ```sh

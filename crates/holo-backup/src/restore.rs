@@ -350,27 +350,46 @@ fn print_hint(config: &Config, hint: Option<Hint>) {
             note!("run `holo docker up` when ready to deploy the restored stacks");
         }
         Some(Hint::Start(apps)) => {
-            let stacks = stacks_of(config, &apps);
-            note!(
-                "run `holo docker up {}` to start {}",
-                stacks.join(" "),
-                apps.join(", ")
-            );
+            let (stacks, startable) = startable_stacks_and_apps(config, &apps);
+            if !stacks.is_empty() && !startable.is_empty() {
+                note!(
+                    "run `holo docker up {}` to start {}",
+                    stacks.join(" "),
+                    startable.join(", ")
+                );
+            }
         }
         None => {}
     }
 }
 
-fn stacks_of(config: &Config, apps: &[String]) -> Vec<String> {
-    config
-        .stacks()
+fn startable_stacks_and_apps(config: &Config, apps: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut stacks = Vec::new();
+    let mut startable = BTreeSet::new();
+    for (name, root) in config.stacks() {
+        if !holo_docker_core::target::is_enabled(root) {
+            continue;
+        }
+        let Ok(services) = holo_docker_core::view::backup_services(root) else {
+            continue;
+        };
+        let mut matched = false;
+        for service in services {
+            if service.enabled && apps.iter().any(|app| app == &service.name) {
+                startable.insert(service.name);
+                matched = true;
+            }
+        }
+        if matched {
+            stacks.push(name.clone());
+        }
+    }
+    let ordered_apps = apps
         .iter()
-        .filter(|(_, root)| {
-            holo_docker_core::view::backup_services(root)
-                .is_ok_and(|services| services.iter().any(|s| apps.contains(&s.name)))
-        })
-        .map(|(name, _)| name.clone())
-        .collect()
+        .filter(|app| startable.contains(app.as_str()))
+        .cloned()
+        .collect();
+    (stacks, ordered_apps)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,5 +1127,50 @@ mod tests {
             let err = protect_config(&paths, name, &dir.path().join(name)).unwrap_err();
             assert!(err.to_string().contains(&format!("app `{name}`")), "{err}");
         }
+    }
+
+    #[test]
+    fn startable_hint_omits_disabled_services_and_disabled_stacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_stack = dir.path().join("apps");
+        let disabled_stack = dir.path().join("paused");
+        for svc in [
+            active_stack.join("alpha"),
+            active_stack.join("beta"),
+            disabled_stack.join("gamma"),
+        ] {
+            fs::create_dir_all(&svc).unwrap();
+            fs::write(svc.join("compose.yml"), "services: {}\n").unwrap();
+        }
+        fs::write(active_stack.join("beta/.disabled"), "").unwrap();
+        fs::write(disabled_stack.join(".disabled"), "").unwrap();
+
+        let config_path = dir.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[stacks]\napps = {:?}\npaused = {:?}\n",
+                active_stack.display().to_string(),
+                disabled_stack.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load_from(config_path, |_| None).unwrap();
+
+        assert_eq!(
+            startable_stacks_and_apps(&config, &["beta".to_owned()]),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            startable_stacks_and_apps(&config, &["gamma".to_owned()]),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            startable_stacks_and_apps(
+                &config,
+                &["gamma".to_owned(), "alpha".to_owned(), "beta".to_owned()]
+            ),
+            (vec!["apps".to_owned()], vec!["alpha".to_owned()])
+        );
     }
 }

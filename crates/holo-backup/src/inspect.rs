@@ -1,6 +1,5 @@
 //! Inspecting and removing Restic backup runs: `holo backup show` and `holo backup rm`.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::process::ExitCode;
 
@@ -107,19 +106,15 @@ fn run_rm(
         groups.iter().any(|g| g.host == host && g.time == run),
         "no backup run `{run}` for host {host} in {repo_arg}"
     );
-    let expired = BTreeSet::from([run.to_owned()]);
-    let failed = maintenance::apply_expiry_and_prune(
-        &restic,
+    let failed = maintenance::remove_run_and_prune(&maintenance::RemoveRun {
+        restic: &restic,
         config,
-        &repo_arg,
-        &groups,
-        &expired,
-        &host,
-        true,
-        target.is_remote(),
+        target: &target,
+        groups: &groups,
+        run,
+        host: &host,
         interrupt,
-        None,
-    )?;
+    })?;
     if failed {
         bail!("could not remove run {run} from {repo_arg}");
     }

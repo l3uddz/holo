@@ -308,11 +308,11 @@ With `--dry-run`, `holo restore` SHALL run every check, then print what it would
 
 ### Requirement: Deploy hint
 
-`holo restore` SHALL end with a hint to run `holo docker up` only when it is needed:
-- when it wrote any config or stack file, the hint SHALL be to deploy the restored stacks;
-- otherwise, when a restored app had no running container to restart, the hint SHALL name those apps and the registered stacks that hold them, as `holo docker up <stack>…`.
+`holo restore` SHALL end with a `holo docker up` hint only when needed:
+- when it wrote config or stack files, hint `holo docker up` to deploy them;
+- otherwise, when restored enabled apps in enabled stacks had no running container to restart, hint `holo docker up <stack>…` for those enabled apps and stacks (omitting disabled services and stacks).
 
-Otherwise it SHALL print no hint. A dry run or an interrupted restore SHALL print no hint.
+Dry runs and interrupted restores SHALL print no hint.
 
 #### Scenario: New host
 
@@ -327,9 +327,15 @@ Otherwise it SHALL print no hint. A dry run or an interrupted restore SHALL prin
 
 #### Scenario: App without a container
 
-- **GIVEN** no container binds `/opt/plex`, a service of the registered stack `media`
+- **GIVEN** no container binds `/opt/plex`, an enabled service of the enabled registered stack `media`
 - **WHEN** the user runs `holo restore latest plex`
 - **THEN** holo ends with a hint to run `holo docker up media` to start `plex`
+
+#### Scenario: Disabled service without a container
+
+- **GIVEN** no container binds `/opt/plex`, and `media/plex` or stack `media` is marked `.disabled`
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo prints no `holo docker up` hint
 
 ### Requirement: Free space in restore errors
 
