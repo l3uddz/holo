@@ -125,11 +125,7 @@ impl Config {
     pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let env_path = env::path_for(&path)?;
         let file::Contents { values, stacks } = file::read(&path)?;
-        debug!(
-            "loaded {} preference(s) from {}",
-            values.len(),
-            path.display()
-        );
+        let pref_count = values.len();
         let mut overrides = BTreeMap::new();
         for key in Key::ALL {
             let var = key.env_var();
@@ -143,7 +139,7 @@ impl Config {
         let home = env("HOME");
         let stacks_default = home_default(home.as_deref(), Key::StacksDir, "holo");
         let backup_default = home_default(home.as_deref(), Key::BackupDir, "holo-backups");
-        let variables = env::Store::load(env_path)?;
+        let variables = env::Store::read_quiet(env_path)?;
         let variable_overrides = variables
             .iter()
             .filter_map(|(name, _)| {
@@ -152,7 +148,8 @@ impl Config {
                 Some((name.to_owned(), value))
             })
             .collect();
-        Ok(Self {
+        let restic_pass = env("RESTIC_PASSWORD").filter(|value| !value.is_empty());
+        let config = Self {
             path,
             values,
             overrides,
@@ -161,7 +158,22 @@ impl Config {
             backup_default,
             variables,
             variable_overrides,
-        })
+        };
+        let mut secrets = config.secret_values();
+        if let Some(pw) = restic_pass.as_deref() {
+            secrets.push(pw);
+        }
+        env::warn_if_readable(config.env_path(), &secrets);
+        debug!(
+            "loaded {} variable(s) from {}",
+            config.variables.len(),
+            mask_in_text(&config.env_path().display().to_string(), &secrets)
+        );
+        debug!(
+            "loaded {pref_count} preference(s) from {}",
+            mask_in_text(&config.path.display().to_string(), &secrets)
+        );
+        Ok(config)
     }
 
     /// File the configuration is loaded from and saved to.

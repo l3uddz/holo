@@ -439,8 +439,6 @@ pub(crate) fn resolve_password(config: &Config) -> Result<String> {
     )
 }
 
-/// Masks `RESTIC_PASSWORD` (both explicit and process-environment) and every
-/// stored `holo env` secret in `text`.
 /// Masks all stored/overridden `holo env` secrets (from `config` and optional
 /// `extra_mask`), `password`, and any `RESTIC_PASSWORD` in one union-interval
 /// pass so overlapping secrets never leave exposed fragments.
@@ -461,7 +459,7 @@ pub(crate) fn sanitize(
     if !env_pass.is_empty() {
         secrets.push(&env_pass);
     }
-    holo_config::mask_in_text(text, &secrets)
+    holo_log::mask_text_with(text, &secrets)
 }
 
 /// Removes conflicting `RESTIC_*` variables and applies sanitized `rclone`

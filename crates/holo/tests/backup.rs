@@ -3200,6 +3200,8 @@ fn assert_complete_run_with_extra_orphan_uses_manifest_fallback() {
 fn container_logs_rotated_show_and_restore_mask_all_secrets() {
     assert_secret_named_container_and_override_masked_in_backup();
     assert_rotated_secrets_masked_in_show_and_restore();
+    assert_overlapping_rotated_secret_and_failed_upload_mask_secrets();
+    assert_config_load_masks_secret_bearing_dir_and_env_warning();
 }
 
 fn assert_secret_named_container_and_override_masked_in_backup() {
@@ -3223,7 +3225,7 @@ fn assert_secret_named_container_and_override_masked_in_backup() {
         ],
         [
             "bb1122334455",
-            format!("/broad-{stored}"),
+            format!("/broad-{override_val}"),
             [{"Type": "bind", "Source": fx.path("apps"), "RW": true}],
             "bridge",
             null,
@@ -3334,6 +3336,89 @@ fn assert_rotated_secrets_masked_in_show_and_restore() {
         old_tok,
         0,
     );
+}
+
+fn assert_overlapping_rotated_secret_and_failed_upload_mask_secrets() {
+    let fx = Fixture::new();
+    let old_tok = "rotated-private-777";
+    let new_tok = "rotated";
+    let app_name = format!("svc-{old_tok}");
+    fx.app(&app_name);
+    fx.write(
+        "config/env.toml",
+        &format!("TOKEN = \"{old_tok}\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    );
+    fx.create_at(FIRST_RUN).assert().success();
+
+    // Rotate TOKEN to a strict prefix of the archived secret.
+    fx.write(
+        "config/env.toml",
+        &format!("TOKEN = \"{new_tok}\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    );
+    for args in [
+        &["restore", FIRST_RUN, "--apps", "--dry-run"][..],
+        &["restore", FIRST_RUN, "--dry-run", "--overwrite-config"][..],
+    ] {
+        assert_overlapping_secret_masked(&fx.holo().args(args).output().unwrap(), old_tok, 0);
+    }
+
+    // Replace the archived app snapshot with an equal-count orphan and attempt upload:
+    // the upload warning must redact the full old rotated secret.
+    forget_run_app_snapshot(&fx, &fx.local_repo(), FIRST_RUN, &format!("app:{app_name}"));
+    inject_orphan_gamma(&fx, &fx.local_repo(), FIRST_RUN);
+    let upload = fx.remote().args(["backup", "upload"]).output().unwrap();
+    assert_overlapping_secret_masked(&upload, old_tok, 1);
+}
+
+fn assert_overlapping_secret_masked(out: &std::process::Output, old_tok: &str, expected_code: i32) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(expected_code), "{stderr}");
+    assert!(!stderr.contains(old_tok), "{stderr}");
+    assert!(!stderr.contains("private-777"), "{stderr}");
+    assert!(stderr.contains("svc-********"), "{stderr}");
+}
+
+fn assert_config_load_masks_secret_bearing_dir_and_env_warning() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let secret = "cfgload-secret-999";
+    let xdg_cfg = fx.path(&format!("xdg-{secret}"));
+    let holo_cfg = xdg_cfg.join("holo");
+    fs::create_dir_all(&holo_cfg).unwrap();
+    fs::write(
+        holo_cfg.join("config.toml"),
+        format!(
+            "hostname = \"host\"\n\
+             data_dir = \"{}\"\n\
+             backup_dir = \"{}\"\n\
+             [stacks]\n\
+             media = \"{}\"\n",
+            fx.path("apps").display(),
+            fx.path("backups").display(),
+            fx.path("stack").display(),
+        ),
+    )
+    .unwrap();
+    let env_file = holo_cfg.join("env.toml");
+    fs::write(
+        &env_file,
+        format!("TOKEN = \"{secret}\"\nRESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&env_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = fx
+        .holo()
+        .env("HOLO_CONFIG", holo_cfg.join("config.toml"))
+        .args(["-v", "backup", "create", "--dry-run"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("chmod 600"), "{stderr}");
+    assert!(stderr.contains("loaded "), "{stderr}");
+    assert!(stderr.contains("********"), "{stderr}");
+    assert!(!stderr.contains(secret), "{stderr}");
 }
 
 fn assert_rotated_secret_not_in_cmd(
@@ -3464,12 +3549,41 @@ fn forget_app_snapshot(fx: &Fixture, repo: &Path, app_tag: &str) {
     fx.restic_raw(repo, &["forget", &id]);
 }
 
+fn forget_run_app_snapshot(fx: &Fixture, repo: &Path, run_time: &str, app_tag: &str) {
+    let run_tag = format!("run:{run_time}");
+    let snaps: serde_json::Value =
+        serde_json::from_str(&fx.restic_raw(repo, &["snapshots", "--json"])).unwrap();
+    let id = snaps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            let tags = s["tags"].as_array().unwrap();
+            tags.iter().any(|t| t == &run_tag) && tags.iter().any(|t| t == app_tag)
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.restic_raw(repo, &["forget", &id]);
+}
+
 fn inject_orphan_gamma(fx: &Fixture, repo: &Path, run_time: &str) {
+    let source = if fx.path("apps/alpha").exists() {
+        fx.path("apps/alpha")
+    } else {
+        fs::read_dir(fx.path("apps"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    };
     fx.restic_raw(
         repo,
         &[
             "backup",
-            &fx.path("apps/alpha").display().to_string(),
+            &source.display().to_string(),
             "--host",
             "host",
             "--tag",
@@ -3486,6 +3600,202 @@ fn inject_orphan_gamma(fx: &Fixture, repo: &Path, run_time: &str) {
             "mode:stopped",
         ],
     );
+}
+
+fn seed_two_mirrored_two_app_runs() -> Fixture {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.remote_create_at(FIRST_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx.remote_create_at(SECOND_RUN)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
+    fx
+}
+
+#[test]
+fn damaged_newer_remote_with_failed_copy_keeps_intact_older_run() {
+    let fx = seed_two_mirrored_two_app_runs();
+    forget_run_app_snapshot(&fx, &fx.remote_repo("host"), SECOND_RUN, "app:beta");
+    inject_orphan_gamma(&fx, &fx.remote_repo("host"), SECOND_RUN);
+
+    let wrapper = fx.path("bin/restic");
+    common::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = copy ]; then echo 'simulated copy error' >&2; exit 1; fi\n\
+             done\n\
+             exec \"{}\" \"$@\"\n",
+            restic_bin().display()
+        ),
+    );
+
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    fs::remove_file(&wrapper).unwrap();
+    assert_eq!(up.status.code(), Some(1));
+    fx.remote()
+        .args(["restore", "latest", "--remote", "--apps", "--dry-run"])
+        .assert()
+        .success();
+    let shown: serde_json::Value = serde_json::from_slice(
+        &fx.remote()
+            .args(["backup", "show", "latest", "--remote", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(shown["run"], FIRST_RUN);
+}
+
+#[test]
+fn damaged_newer_run_without_local_orphan_keeps_older_run_in_both_repos() {
+    let fx = seed_two_mirrored_two_app_runs();
+    forget_run_app_snapshot(&fx, &fx.local_repo(), SECOND_RUN, "app:beta");
+    forget_run_app_snapshot(&fx, &fx.remote_repo("host"), SECOND_RUN, "app:beta");
+    inject_orphan_gamma(&fx, &fx.remote_repo("host"), SECOND_RUN);
+
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert_eq!(up.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("every run is on the remote"), "{stderr}");
+    assert!(
+        !stderr.contains(&format!("removed run {FIRST_RUN}")),
+        "{stderr}"
+    );
+    fx.remote()
+        .args(["restore", "latest", "--apps", "--dry-run"])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["restore", "latest", "--remote", "--apps", "--dry-run"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn damaged_newer_run_with_orphans_keeps_older_run_and_blocks_show_restore() {
+    let fx = seed_two_mirrored_two_app_runs();
+    forget_run_app_snapshot(&fx, &fx.local_repo(), SECOND_RUN, "app:beta");
+    inject_orphan_gamma(&fx, &fx.local_repo(), SECOND_RUN);
+    forget_run_app_snapshot(&fx, &fx.remote_repo("host"), SECOND_RUN, "app:beta");
+    inject_orphan_gamma(&fx, &fx.remote_repo("host"), SECOND_RUN);
+
+    let up = fx
+        .remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert_eq!(up.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("every run is on the remote"), "{stderr}");
+    assert!(
+        !stderr.contains(&format!("removed run {FIRST_RUN}")),
+        "{stderr}"
+    );
+
+    // Direct-to-remote (`keep_local = 0`) retention must also preserve FIRST_RUN.
+    fx.remote()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .args(["backup", "upload"])
+        .assert()
+        .success();
+
+    // `show` and `restore` must reject damaged SECOND_RUN and fall back to intact FIRST_RUN for `latest`.
+    for args in [
+        vec!["backup", "show", SECOND_RUN, "--json"],
+        vec!["backup", "show", SECOND_RUN, "--remote", "--json"],
+        vec![
+            "restore",
+            SECOND_RUN,
+            "--config",
+            "--dry-run",
+            "--overwrite-config",
+        ],
+    ] {
+        fx.remote()
+            .args(&args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("incomplete"));
+    }
+    for extra in [&[][..], &["--remote"][..]] {
+        let mut show_args = vec!["backup", "show", "latest", "--json"];
+        show_args.extend_from_slice(extra);
+        let out = fx.remote().args(&show_args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{show_args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["run"], FIRST_RUN);
+    }
+    fx.remote()
+        .args([
+            "restore",
+            "latest",
+            "--config",
+            "--dry-run",
+            "--overwrite-config",
+        ])
+        .assert()
+        .success();
+    fx.remote()
+        .args(["restore", "latest", "--remote", "--apps", "--dry-run"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn failed_run_with_orphan_replacing_complete_app_reports_incomplete() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.remote_create_at(FIRST_RUN)
+        .env("FAKE_FAILED_APP", "beta")
+        .assert()
+        .code(1);
+
+    // Replace the one completed app `alpha` with orphan `gamma` locally and remotely.
+    forget_run_app_snapshot(&fx, &fx.local_repo(), FIRST_RUN, "app:alpha");
+    inject_orphan_gamma(&fx, &fx.local_repo(), FIRST_RUN);
+    let ls_local = ls_all_json(&fx);
+    assert_eq!(ls_local["runs"][0]["state"], "incomplete");
+    assert_eq!(ls_local["runs"][0]["place"], "local+remote");
+
+    forget_run_app_snapshot(&fx, &fx.remote_repo("host"), FIRST_RUN, "app:alpha");
+    inject_orphan_gamma(&fx, &fx.remote_repo("host"), FIRST_RUN);
+    let ls_both = ls_all_json(&fx);
+    assert_eq!(ls_both["runs"][0]["state"], "incomplete");
+    assert_eq!(ls_both["runs"][0]["place"], "local+remote(incomplete)");
+
+    // Remote-only view in `ls --all` also detects the equal-count orphan.
+    fs::remove_dir_all(fx.local_repo()).unwrap();
+    let ls_remote = ls_all_json(&fx);
+    assert_eq!(ls_remote["runs"][0]["state"], "incomplete");
+    assert_eq!(ls_remote["runs"][0]["place"], "remote");
 }
 
 fn ls_all_json(fx: &Fixture) -> serde_json::Value {

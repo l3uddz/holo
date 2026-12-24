@@ -293,7 +293,7 @@ fn collect_mask_secrets(config: &Config) -> Vec<String> {
 
 fn mask_secrets(secrets: &[String], text: &str) -> String {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    holo_config::mask_in_text(text, &refs)
+    holo_log::mask_text_with(text, &refs)
 }
 
 impl Container {

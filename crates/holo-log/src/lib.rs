@@ -92,16 +92,24 @@ pub fn mask_in_text(text: &str, secrets: &[&str]) -> String {
 /// Redacts every currently registered secret in `text`.
 #[must_use]
 pub fn mask_text(text: &str) -> String {
+    mask_text_with(text, &[])
+}
+
+/// Redacts every currently registered secret together with `extra` in one
+/// union-interval pass, so overlapping secrets never fragment one another.
+#[must_use]
+pub fn mask_text_with(text: &str, extra: &[&str]) -> String {
     let Ok(scopes) = SECRET_SCOPES.lock() else {
-        return text.to_owned();
+        return mask_in_text(text, extra);
     };
     if scopes.is_empty() {
-        return text.to_owned();
+        return mask_in_text(text, extra);
     }
-    let secrets: Vec<&str> = scopes
+    let mut secrets: Vec<&str> = scopes
         .iter()
         .flat_map(|(_, values)| values.iter().map(String::as_str))
         .collect();
+    secrets.extend_from_slice(extra);
     mask_in_text(text, &secrets)
 }
 
@@ -554,6 +562,7 @@ mod tests {
         {
             let _guard = mask_secrets([token.to_owned(), super_secret.to_owned()]);
             assert_eq!(mask_text(&sample), "path/********/x");
+            assert_eq!(mask_text_with(&sample, &["prefix"]), "path/********/x");
             assert!(error_line(&sample).contains("path/********/x"));
             assert!(!error_line(&sample).contains("prefix"));
             assert!(!error_line(&sample).contains("suffix"));

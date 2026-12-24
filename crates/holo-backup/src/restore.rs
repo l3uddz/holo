@@ -18,7 +18,7 @@ use crate::bridge;
 use crate::config_snapshot::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
 use crate::helper::{Helper, ResticRestoreRequest};
-use crate::inspect::{enrich_config_archive, resolve_published_run};
+use crate::inspect::load_published_run;
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::remote;
 use crate::repo::{self, GroupedRun, RepoTarget};
@@ -223,22 +223,11 @@ fn load_restore_run(
 ) -> Result<(RepoTarget, GroupedRun, Manifest)> {
     let load = || -> Result<(RepoTarget, GroupedRun, Manifest)> {
         let (target, host, groups) = select_target_and_groups(args, config, restic, interrupt)?;
-        let group = resolve_published_run(&groups, &host, &args.run)?.clone();
-        let cfg_snap = group
-            .config
-            .as_ref()
-            .context("run has no promoted config snapshot")?;
-        let raw = restic.dump(
-            config,
-            &target.restic_arg(),
-            &cfg_snap.id,
-            "/manifest.toml",
-            interrupt,
+        let repo_arg = target.restic_arg();
+        let (group, manifest) = load_published_run(
+            restic, config, &repo_arg, &groups, &host, &args.run, interrupt,
         )?;
-        let text = std::str::from_utf8(&raw).context("manifest.toml is not UTF-8")?;
-        let mut manifest = Manifest::parse(text)?;
-        enrich_config_archive(&mut manifest, cfg_snap);
-        Ok((target, group, manifest))
+        Ok((target, group.clone(), manifest))
     };
     match interrupt {
         Some(int) => int.finish("restore", load()),
@@ -587,7 +576,7 @@ impl Plan {
                 .collect();
             plan_apps(target, group, &data, &names, selected, &stacks, current)?
         };
-        leftovers(current, &data)?;
+        leftovers(&data)?;
         if remap.from != remap.to {
             note!(
                 "remap UID {} to {}, GID {} to {}",
@@ -818,36 +807,20 @@ fn plan_apps(
     Ok(apps)
 }
 
-fn mask_restore_msg(config: &Config, post: Option<&Config>, password: &str, text: &str) -> String {
-    crate::restic::sanitize(config, post, password, text)
-}
-
-fn mask_restore_env(config: &Config, text: &str) -> String {
-    let pw = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
-    crate::restic::sanitize(config, None, &pw, text)
-}
-
 fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
     let containers = Containers::read(config)?;
     for app in apps {
         let paths = &app.paths;
-        note!(
-            "restore {} to {}",
-            mask_restore_env(config, &app.name),
-            mask_restore_env(config, &paths.live.display().to_string())
-        );
+        note!("restore {} to {}", app.name, paths.live.display());
         if extract::directory(&paths.live)? {
             if discard {
                 detail!("discard the old app folder after containers restart");
             } else {
-                detail!(
-                    "move the old app folder to {}",
-                    mask_restore_env(config, &paths.old.display().to_string())
-                );
+                detail!("move the old app folder to {}", paths.old.display());
             }
         }
         for target in containers.for_restore(&paths.live, data)?.iter().rev() {
-            detail!("stop container {}", mask_restore_env(config, &target.name));
+            detail!("stop container {}", target.name);
         }
     }
     Ok(())
@@ -904,10 +877,7 @@ impl RestoreContext<'_> {
         };
         let exclude_btrfs_xattrs = !verified_nocow.is_empty();
 
-        let mask = |text: &str| {
-            mask_restore_msg(self.config, self.post_config, self.restic.password(), text)
-        };
-        step!("restoring {}", mask(&app.name));
+        step!("restoring {}", app.name);
         if let Err(err) = self.run_restore_helper(
             helper,
             &app.name,
@@ -917,7 +887,7 @@ impl RestoreContext<'_> {
             exclude_btrfs_xattrs,
         ) {
             // Strictly pre-exchange: safe to remove the root-owned staging wrapper.
-            cleanup_extract_stage(helper, self.data, &paths.wrap, &mask);
+            cleanup_extract_stage(helper, self.data, &paths.wrap);
             return Err(err).with_context(|| format!("restore {}", app.name));
         }
 
@@ -926,20 +896,19 @@ impl RestoreContext<'_> {
         // Once exchange begins, NEVER run recursive remove_cleanup on `paths.wrap`:
         // if renaming swapped-out live data to `paths.old` fails, original data
         // resides inside `paths.wrap/apps/<app>`.
-        finish_exchange(helper.exchange(self.data, &paths), stopped.start(), &mask)?;
+        finish_exchange(helper.exchange(self.data, &paths), stopped.start())?;
         if let Err(err) = helper.remove_empty_wrapper(self.data, &paths.wrap) {
             warn!(
-                "restore wrapper {} was not empty and stays on disk: {}",
-                mask(&paths.wrap.display().to_string()),
-                mask(&format!("{err:#}"))
+                "restore wrapper {} was not empty and stays on disk: {err:#}",
+                paths.wrap.display()
             );
         }
         if self.discard {
             helper.remove(self.data, &paths.old)?;
         } else if paths.old.is_dir() {
-            note!("old data is in {}", mask(&paths.old.display().to_string()));
+            note!("old data is in {}", paths.old.display());
         }
-        done!("restored {}", mask(&app.name));
+        done!("restored {}", app.name);
         Ok(restarted)
     }
 
@@ -996,13 +965,10 @@ impl RestoreContext<'_> {
             Err(err) => Err(match helper.remove_cleanup(self.data, &paths.wrap) {
                 Ok(()) => err,
                 Err(cleanup) => {
-                    let masked_wrap = mask_restore_msg(
-                        self.config,
-                        self.post_config,
-                        self.restic.password(),
-                        &paths.wrap.display().to_string(),
+                    warn!(
+                        "the unpacked copy stays in {}; remove it",
+                        paths.wrap.display()
                     );
-                    warn!("the unpacked copy stays in {masked_wrap}; remove it");
                     err.context(format!("could not remove the staged app: {cleanup:#}"))
                 }
             }),
@@ -1010,36 +976,23 @@ impl RestoreContext<'_> {
     }
 }
 
-fn cleanup_extract_stage(
-    helper: &Helper<'_>,
-    data: &Path,
-    wrap: &Path,
-    mask: &impl Fn(&str) -> String,
-) {
+fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, wrap: &Path) {
     if fs::symlink_metadata(wrap).is_ok()
         && let Err(cleanup) = helper.remove_cleanup(data, wrap)
     {
         warn!(
-            "the unpacked copy stays in {}; remove it ({})",
-            mask(&wrap.display().to_string()),
-            mask(&format!("{cleanup:#}"))
+            "the unpacked copy stays in {}; remove it ({cleanup:#})",
+            wrap.display()
         );
     }
 }
 
-fn finish_exchange(
-    exchanged: Result<()>,
-    started: Result<()>,
-    mask: &impl Fn(&str) -> String,
-) -> Result<()> {
+fn finish_exchange(exchanged: Result<()>, started: Result<()>) -> Result<()> {
     if let Err(start_err) = started {
         if let Err(exchange_err) = exchanged
             && !exchange_err.is::<Cancelled>()
         {
-            warn!(
-                "exchange app folders failed: {}",
-                mask(&format!("{exchange_err:#}"))
-            );
+            warn!("exchange app folders failed: {exchange_err:#}");
         }
         return Err(start_err);
     }
@@ -1066,7 +1019,7 @@ fn stop_for_restore<'a>(
     Stopped::stop(config, app, targets, interrupt)
 }
 
-fn leftovers(config: &Config, data: &Path) -> Result<()> {
+fn leftovers(data: &Path) -> Result<()> {
     let entries = match fs::read_dir(data) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1080,10 +1033,7 @@ fn leftovers(config: &Config, data: &Path) -> Result<()> {
             continue;
         }
         if let Some(message) = leftover_note(&name) {
-            note!(
-                "{} {message}",
-                mask_restore_env(config, &entry.path().display().to_string())
-            );
+            note!("{} {message}", entry.path().display());
         }
     }
     Ok(())

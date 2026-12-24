@@ -15,9 +15,10 @@ use crate::manifest;
 use crate::rclone;
 use crate::repo::{self, GroupedRun, RepoTarget, UploadPlace};
 use crate::restic::Restic;
-use crate::retention::{self, RemotePolicy, RepoRun};
+use crate::retention::{self, RemotePolicy};
 use crate::run::maintenance::{
-    apply_expiry_and_prune, inspect_upload_status, sync_local_to_remote,
+    apply_expiry_and_prune, inspect_remote_only_completeness, inspect_upload_status,
+    sync_local_to_remote, verified_repo_runs,
 };
 use crate::run::{state, warn_leftover_local};
 use crate::signals::Interrupt;
@@ -54,7 +55,14 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
         };
         restic.preflight_locks(config, &remote_arg, interrupt)?;
         let groups = repo::group_snapshots(snaps);
-        let runs: Vec<RepoRun> = groups.iter().map(GroupedRun::to_repo_run).collect();
+        let runs = verified_repo_runs(
+            &restic,
+            config,
+            &remote_arg,
+            &groups,
+            &host,
+            Some(interrupt),
+        )?;
         let expired = retention::plan_remote_expiry(&runs, &host, policy, &tz)?;
         let expired_set: BTreeSet<String> = expired.iter().cloned().collect();
         let needs_prune = state::is_prune_pending(config, true) || !expired.is_empty();
@@ -83,17 +91,28 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let sync = sync_local_to_remote(&restic, config, &host, &local_target, interrupt, None)?;
-    if !sync.uploaded_any && !sync.failed {
+    let has_incomplete = !sync.unconfirmed_remote.is_empty() || !sync.damaged_local.is_empty();
+    for time in &sync.unconfirmed_remote {
+        warn!("remote run {time} is incomplete and could not be verified");
+    }
+    if !sync.uploaded_any && !sync.failed && !has_incomplete {
         note!("every run is on the remote");
     }
-    let mut failed = sync.failed;
+    let mut failed = sync.failed || has_incomplete;
     if let Some(protected) = sync.protected_local {
         let local_arg = local_target.restic_arg();
         let local_snaps = restic
             .snapshots(config, &local_arg, Some(interrupt), None)?
             .unwrap_or_default();
         let local_groups = repo::group_snapshots(local_snaps);
-        let local_runs: Vec<RepoRun> = local_groups.iter().map(GroupedRun::to_repo_run).collect();
+        let local_runs = verified_repo_runs(
+            &restic,
+            config,
+            &local_arg,
+            &local_groups,
+            &host,
+            Some(interrupt),
+        )?;
         let plan = retention::plan_local(&local_runs, &host, keep_local, &protected);
         let expired_set: BTreeSet<String> = plan.expire.iter().cloned().collect();
         let needs_prune = state::is_prune_pending(config, false) || !plan.expire.is_empty();
@@ -326,12 +345,25 @@ fn ls_all(config: &Config, host: &str, json: bool) -> Result<ExitCode> {
                     UploadPlace::RemoteIncomplete => "local+remote(incomplete)",
                 };
                 let mut row = LsRow::from_group(local, place);
-                if !local_complete && row.state == "complete" {
+                if !local_complete {
                     "incomplete".clone_into(&mut row.state);
                 }
                 rows.push(row);
             }
-            (None, Some(remote)) => rows.push(LsRow::from_group(remote, "remote")),
+            (None, Some(remote)) => {
+                let mut row = LsRow::from_group(remote, "remote");
+                if inspect_remote_only_completeness(
+                    &restic,
+                    config,
+                    Some(&remote_arg),
+                    remote,
+                    None,
+                )? != UploadPlace::Synced
+                {
+                    "incomplete".clone_into(&mut row.state);
+                }
+                rows.push(row);
+            }
             (None, None) => {}
         }
     }

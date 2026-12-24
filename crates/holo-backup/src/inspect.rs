@@ -47,16 +47,12 @@ pub(crate) fn show(
         .snapshots(config, &repo_arg, None, None)?
         .unwrap_or_default();
     let groups = repo::group_snapshots(snaps);
-    let group = resolve_published_run(&groups, &target_host, run)?;
+    let (group, manifest) =
+        load_published_run(&restic, config, &repo_arg, &groups, &target_host, run, None)?;
     let cfg_snap = group
         .config
         .as_ref()
         .context("run has no promoted config snapshot")?;
-    let manifest_bytes = restic.dump(config, &repo_arg, &cfg_snap.id, "/manifest.toml", None)?;
-    let manifest_text =
-        std::str::from_utf8(&manifest_bytes).context("manifest.toml is not UTF-8")?;
-    let mut manifest = Manifest::parse(manifest_text)?;
-    enrich_config_archive(&mut manifest, cfg_snap);
     let extra_secrets =
         config_snapshot::snapshot_env_secrets(&restic, config, &repo_arg, &cfg_snap.id, None)?;
     let _archived_mask = holo_log::mask_secrets(extra_secrets.clone());
@@ -135,16 +131,27 @@ fn run_rm(
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn resolve_published_run<'a>(
+/// Resolves `run` (`"latest"` or a timestamp) for `host` and validates its
+/// `/manifest.toml` completed apps against the snapshots actually present in
+/// the repository so equal-count orphan replacements cannot pass as finished.
+pub(crate) fn load_published_run<'a>(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
     groups: &'a [GroupedRun],
     host: &str,
     run: &str,
-) -> Result<&'a GroupedRun> {
+    interrupt: Option<&Interrupt>,
+) -> Result<(&'a GroupedRun, Manifest)> {
     if run == "latest" {
-        return groups
-            .iter()
-            .find(|g| g.host == host && g.is_published())
-            .with_context(|| format!("no finished backup runs for host {host}"));
+        for candidate in groups.iter().filter(|g| g.host == host && g.is_published()) {
+            if let Some(manifest) =
+                verify_group_manifest(restic, config, repo_arg, candidate, interrupt)?
+            {
+                return Ok((candidate, manifest));
+            }
+        }
+        bail!("no finished backup runs for host {host}");
     }
     ensure!(
         is_timestamp(run.as_bytes()),
@@ -158,7 +165,37 @@ pub(crate) fn resolve_published_run<'a>(
         group.is_published(),
         "backup run `{run}` is incomplete and cannot be inspected or restored"
     );
-    Ok(group)
+    let manifest = verify_group_manifest(restic, config, repo_arg, group, interrupt)?
+        .with_context(|| {
+            format!("backup run `{run}` is incomplete and cannot be inspected or restored")
+        })?;
+    Ok((group, manifest))
+}
+
+fn verify_group_manifest(
+    restic: &Restic,
+    config: &Config,
+    repo_arg: &str,
+    group: &GroupedRun,
+    interrupt: Option<&Interrupt>,
+) -> Result<Option<Manifest>> {
+    let Some(cfg_snap) = group.config.as_ref() else {
+        return Ok(None);
+    };
+    let manifest_bytes =
+        restic.dump(config, repo_arg, &cfg_snap.id, "/manifest.toml", interrupt)?;
+    let manifest_text =
+        std::str::from_utf8(&manifest_bytes).context("manifest.toml is not UTF-8")?;
+    let mut manifest = Manifest::parse(manifest_text)?;
+    let expected = group
+        .config_tags
+        .as_ref()
+        .map_or(0, |tags| tags.complete_apps);
+    if expected > 0 && !maintenance::run_matches_manifest_apps(group, &manifest, expected) {
+        return Ok(None);
+    }
+    enrich_config_archive(&mut manifest, cfg_snap);
+    Ok(Some(manifest))
 }
 
 pub(crate) fn enrich_config_archive(manifest: &mut Manifest, cfg_snap: &Snapshot) {
