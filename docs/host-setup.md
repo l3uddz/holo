@@ -295,7 +295,8 @@ sudo btrfs balance start -dusage=50 /opt
 
 Raise the host socket buffer limits, the TCP auto-tuning limits, and the
 receive backlog for WAN TCP streams and QUIC (UDP). cloudflared uses QUIC,
-and Caddy also uses QUIC if you enable its `http3` option:
+and Caddy also uses QUIC if you enable its `http3` option. Silo direct
+connections use the same UDP limits:
 
 ```sh
 sudo tee /etc/sysctl.d/95-network-buffers.conf > /dev/null <<'EOF'

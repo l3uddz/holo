@@ -106,5 +106,12 @@ https://l3uddz.github.io/holo/dockflare.html#turn-the-ui-route-off
   `cubic`, TCP streams can stutter for clients on lossy links.
   Tell the user, and never change host settings or restart Caddy yourself.
   Steps: https://l3uddz.github.io/holo/host-setup.html#use-bbr-congestion-control
+- If a service publishes a UDP port for media or QUIC, such as Silo with
+  `direct_connections` or Caddy with `http3=true`, check the host's socket
+  buffer limits: `sysctl net.core.rmem_max net.core.wmem_max`. Both should be
+  at least 7500000 bytes (Silo asks for 7340032). Many hosts default to
+  212992, which can slow these connections.
+  Tell the user, and never change host settings yourself.
+  Steps: https://l3uddz.github.io/holo/host-setup.html#network-buffers-for-tcp-and-quic
 
 Details: https://l3uddz.github.io/holo/routes.html
