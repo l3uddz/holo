@@ -36,6 +36,10 @@ pub enum Key {
     BackupMinFree,
     /// Notification service for scheduled backups.
     BackupNotify,
+    /// Minimum calendar days between automatic scheduled repository checks.
+    BackupVerifyDays,
+    /// Amount of pack data read during automatic scheduled repository checks.
+    BackupVerifyData,
     /// Prefix for each stack's default Docker network (`<prefix>_<stack>`).
     DockerNetwork,
     /// Public DNS domain for service hostnames.
@@ -72,7 +76,7 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::DataDir,
         Self::StacksDir,
         Self::BackupDir,
@@ -84,6 +88,8 @@ impl Key {
         Self::BackupKeepMonthly,
         Self::BackupMinFree,
         Self::BackupNotify,
+        Self::BackupVerifyDays,
+        Self::BackupVerifyData,
         Self::DockerNetwork,
         Self::PublicDomain,
         Self::PublicIp,
@@ -117,6 +123,8 @@ impl Key {
             Self::BackupKeepMonthly => "backup_keep_monthly",
             Self::BackupMinFree => "backup_min_free",
             Self::BackupNotify => "backup_notify",
+            Self::BackupVerifyDays => "backup_verify_days",
+            Self::BackupVerifyData => "backup_verify_data",
             Self::DockerNetwork => "docker_network",
             Self::PublicDomain => "public_domain",
             Self::PublicIp => "public_ip",
@@ -151,6 +159,12 @@ impl Key {
             }
             Self::BackupMinFree => "Minimum free space to leave after a backup",
             Self::BackupNotify => "Notification service for scheduled backups",
+            Self::BackupVerifyDays => {
+                "Minimum calendar days between automatic scheduled repository checks"
+            }
+            Self::BackupVerifyData => {
+                "Amount of pack data read during automatic scheduled repository checks"
+            }
             Self::DockerNetwork => "Prefix for each stack's default Docker network",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
@@ -183,6 +197,8 @@ impl Key {
             Self::DataDir => Some("/opt"),
             Self::BackupKeepLocal => Some("1"),
             Self::BackupKeepRemote => Some("14"),
+            Self::BackupVerifyDays => Some("7"),
+            Self::BackupVerifyData => Some("rotate/20"),
             Self::DockerNetwork => Some("holo"),
             Self::TunnelNetwork => Some("holo_tunnel"),
             Self::DirectNetwork => Some("holo_direct"),
@@ -220,6 +236,8 @@ impl Key {
                 | Self::BackupKeepMonthly
                 | Self::BackupMinFree
                 | Self::BackupNotify
+                | Self::BackupVerifyDays
+                | Self::BackupVerifyData
         ) {
             ensure!(!value.is_empty(), "{name} cannot be empty");
             ensure!(
@@ -241,6 +259,8 @@ impl Key {
                  (optionally followed by iB), within the 64-bit byte range"
             ),
             Self::BackupNotify => ensure!(value == "pushover", "{name} only supports pushover"),
+            Self::BackupVerifyDays => check_backup_verify_days(name, value)?,
+            Self::BackupVerifyData => check_backup_verify_data(name, value)?,
             Self::AutohealLabel => check_autoheal_label(name, value)?,
             Self::TemplateRepos => check_template_repos(value)?,
             Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => {
@@ -298,6 +318,72 @@ fn check_backup_keep(name: &str, value: &str, min: u16) -> Result<()> {
         "{name} must be a number from {min} to 1000"
     );
     Ok(())
+}
+
+fn check_backup_verify_days(name: &str, value: &str) -> Result<()> {
+    ensure!(
+        value.bytes().all(|byte| byte.is_ascii_digit())
+            && value.parse::<u16>().is_ok_and(|days| days <= 365),
+        "{name} must be a number from 0 to 365"
+    );
+    Ok(())
+}
+
+fn check_backup_verify_data(name: &str, value: &str) -> Result<()> {
+    let valid = value == "off"
+        || value == "all"
+        || value
+            .strip_prefix("rotate/")
+            .is_some_and(is_valid_verify_rotate)
+        || value.strip_suffix('%').is_some_and(is_valid_verify_percent)
+        || is_valid_verify_size(value);
+    ensure!(
+        valid,
+        "{name} must be off, all, rotate/<2..256>, a percentage <p>% (above 0 up to 100), \
+         or a positive size <n><K|M|G|T> within the signed 64-bit byte range"
+    );
+    Ok(())
+}
+
+fn is_valid_verify_rotate(raw: &str) -> bool {
+    !raw.starts_with('0')
+        && raw.bytes().all(|byte| byte.is_ascii_digit())
+        && raw
+            .parse::<u16>()
+            .is_ok_and(|total| (2..=256).contains(&total))
+}
+
+fn is_valid_verify_percent(raw: &str) -> bool {
+    let syntax_ok = match raw.split_once('.') {
+        Some((int, frac)) => {
+            !int.is_empty()
+                && !frac.is_empty()
+                && int.bytes().all(|byte| byte.is_ascii_digit())
+                && frac.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        None => !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()),
+    };
+    syntax_ok
+        && raw
+            .parse::<f64>()
+            .is_ok_and(|pct| pct.is_finite() && pct > 0.0 && pct <= 100.0)
+}
+
+fn is_valid_verify_size(value: &str) -> bool {
+    let split = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, suffix) = value.split_at(split);
+    let multiplier: u64 = match suffix {
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        _ => return false,
+    };
+    digits.parse::<u64>().is_ok_and(|n| {
+        n > 0
+            && n.checked_mul(multiplier)
+                .is_some_and(|bytes| i64::try_from(bytes).is_ok())
+    })
 }
 
 fn check_autoheal_label(name: &str, value: &str) -> Result<()> {
@@ -632,5 +718,72 @@ mod tests {
             Key::DockflarePrivateGroup.default_value(),
             Some("authenticated-default")
         );
+    }
+
+    #[test]
+    fn backup_verify_days_validates_default_and_range() {
+        assert_eq!(Key::BackupVerifyDays.default_value(), Some("7"));
+        assert_eq!(Key::BackupVerifyDays.env_var(), "HOLO_BACKUP_VERIFY_DAYS");
+        for valid in ["0", "1", "7", "365"] {
+            assert!(Key::BackupVerifyDays.validate(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "-1", "+7", "366", "weekly", " 7", "7\0"] {
+            assert!(
+                Key::BackupVerifyDays.validate(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_verify_data_validates_default_and_forms() {
+        assert_eq!(Key::BackupVerifyData.default_value(), Some("rotate/20"));
+        assert_eq!(Key::BackupVerifyData.env_var(), "HOLO_BACKUP_VERIFY_DATA");
+        for valid in [
+            "off",
+            "all",
+            "rotate/2",
+            "rotate/12",
+            "rotate/256",
+            "0.5%",
+            "2.5%",
+            "5%",
+            "100%",
+            "100.0%",
+            "1K",
+            "500M",
+            "2G",
+            "8388607T",
+        ] {
+            assert!(Key::BackupVerifyData.validate(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "0%",
+            "0.0%",
+            "100.1%",
+            "101%",
+            "-5%",
+            "+5%",
+            "5.%",
+            ".5%",
+            "1e1%",
+            "rotate/0",
+            "rotate/1",
+            "rotate/02",
+            "rotate/257",
+            "rotate/",
+            "0M",
+            "M",
+            "500MiB",
+            "5",
+            "8388608T",
+            "all\0",
+        ] {
+            assert!(
+                Key::BackupVerifyData.validate(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

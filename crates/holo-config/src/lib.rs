@@ -758,6 +758,8 @@ mod tests {
                 ("HOLO_DATA_DIR".to_owned(), "/srv".to_owned()),
                 ("HOLO_BACKUP_KEEP_LOCAL".to_owned(), "1".to_owned()),
                 ("HOLO_BACKUP_KEEP_REMOTE".to_owned(), "14".to_owned()),
+                ("HOLO_BACKUP_VERIFY_DAYS".to_owned(), "7".to_owned()),
+                ("HOLO_BACKUP_VERIFY_DATA".to_owned(), "rotate/20".to_owned()),
                 ("HOLO_DOCKER_NETWORK".to_owned(), "holo".to_owned()),
                 ("HOLO_PUBLIC_DOMAIN".to_owned(), "env.example".to_owned()),
                 ("HOLO_UID".to_owned(), "1000".to_owned()),
