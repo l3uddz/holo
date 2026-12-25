@@ -252,7 +252,13 @@ pub(crate) fn build_serve_command(
     drive_chunk_size: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(program);
-    cmd.args(["serve", "restic", "--stdio", rclone_repo_path])
+    cmd.args([
+        "serve",
+        "restic",
+        "--stdio",
+        "--b2-hard-delete",
+        rclone_repo_path,
+    ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -328,7 +334,16 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, ["serve", "restic", "--stdio", "r2:bucket/nuc/repo"]);
+        assert_eq!(
+            args,
+            [
+                "serve",
+                "restic",
+                "--stdio",
+                "--b2-hard-delete",
+                "r2:bucket/nuc/repo"
+            ]
+        );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.iter()

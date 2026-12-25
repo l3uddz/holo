@@ -5377,16 +5377,21 @@ fn bearer_token_command_failure_redacts_command_and_multiline_output() {
         ),
     )
     .unwrap();
-    // Host preflight passes `--b2-hard-delete` (5+ args to `rclone serve restic`),
-    // while `bridge::with_bridge` passes exact 4 args (`serve restic --stdio <repo>`).
+    // Distinguish `bridge::with_bridge` (spawned directly by `holo`) from host
+    // `restic` preflight (spawned by `restic`) via `/proc/$PPID/comm`, and
+    // record the bridge arguments to assert `--b2-hard-delete` is passed.
+    let bridge_args_log = fx_bridge.path("bridge-args.log");
     common::write_executable(
         &fx_bridge.path("bin/rclone"),
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = serve ] && [ \"$2\" = restic ] && [ \"$#\" -eq 4 ]; then\n\
+             pcomm=$(cat \"/proc/$PPID/comm\" 2>/dev/null || true)\n\
+             if [ \"$pcomm\" = holo ] && [ \"$1\" = serve ] && [ \"$2\" = restic ]; then\n\
+               printf '%s\\n' \"$*\" >> \"{}\"\n\
                exec \"{}\" --config \"{}\" serve restic --stdio copy:foo\n\
              fi\n\
              exec \"{}\" \"$@\"\n",
+            bridge_args_log.display(),
             rclone_bin().display(),
             bad_conf.display(),
             rclone_bin().display()
@@ -5400,6 +5405,11 @@ fn bearer_token_command_failure_redacts_command_and_multiline_output() {
         .unwrap();
     let bridge_err = String::from_utf8_lossy(&bridge_out.stderr);
     assert_eq!(bridge_out.status.code(), Some(1), "{bridge_err}");
+    let logged_bridge_args = fs::read_to_string(&bridge_args_log).unwrap();
+    assert!(
+        logged_bridge_args.contains("serve restic --stdio --b2-hard-delete "),
+        "expected unconditional --b2-hard-delete on bridge: {logged_bridge_args}"
+    );
     assert!(
         bridge_err
             .contains("failed to get bearer token using configured command (output redacted)"),
