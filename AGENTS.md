@@ -102,12 +102,17 @@ Cargo workspace; run commands from the repository root.
   `rules.rs` combines `backup.toml`, Compose labels and command-line
   exclusions. `restic.rs` resolves static `restic` (unwrapping `mise` shims),
   transports `RESTIC_PASSWORD` via private `0600` password files, strips
-  conflicting `RESTIC_*` env vars, and wraps Restic CLI/JSON commands.
+  conflicting `RESTIC_*` env vars, routes locked host-side `TMPDIR` into
+  ephemeral subdirectories of `restic-tmp`, coordinates persistent cache use
+  and best-effort `restic cache --cleanup --no-size` via `.holo-cache.lock`
+  (with `--no-cache` on dry runs and contended/unsafe locks), and wraps
+  Restic CLI/JSON commands (including `cat config` repo IDs and
+  `check --retry-lock 30s`).
   `repo.rs` selects the active repository from `backup_keep_local`, groups
   snapshots by run/host, matches canonical IDs (`original.unwrap_or(id)`),
   and handles chunker-aligned initialization. `bridge.rs` serves a mode-`0700`
   Unix socket bridging the `--network none` helper container to host-side
-  `rclone serve restic --stdio`. `exclude_walk.rs` walks app trees with
+  `rclone serve restic --stdio --b2-hard-delete`. `exclude_walk.rs` walks app trees with
   `rules::matcher` and `/proc/self/mountinfo` to emit exact Restic
   `--exclude-file` rules and detect mutable-source raced entries.
   `restic_helper.rs` implements `__helper restic-backup` (dropping to host
@@ -123,9 +128,11 @@ Cargo workspace; run commands from the repository root.
   non-recursive `rmdir` wrapper cleanup. `config_snapshot.rs` stages and
   promotes `kind:config` snapshots (`state:pending` → `restic tag`) and
   restores configuration/stacks. `run/` (`mod.rs`, `backup_run.rs`,
-  `maintenance.rs`, `state.rs`) orchestrates backup runs, write-ahead
-  `prune_pending` flags and cached last-run metadata in `backup-state.toml`
-  beside `config.toml`, `restic copy` sync, and expiry/pruning.
+  `maintenance.rs`, `state.rs`, `verify.rs`) orchestrates backup runs,
+  write-ahead `prune_pending` flags, cached last-run metadata and
+  per-repository verification progress in `backup-state.toml` beside
+  `config.toml`, `restic copy` sync, expiry/pruning, and periodic scheduled
+  `restic check` verification.
   `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
   `stops.rs` plans container stop/start order and writes `backup-stopped`.
   `signals.rs` tracks helpers and bridge `rclone` processes, signalling

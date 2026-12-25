@@ -4,6 +4,7 @@
 mod backup_run;
 pub(crate) mod maintenance;
 pub(crate) mod state;
+mod verify;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -78,12 +79,15 @@ impl Create<'_> {
             let _ = RemotePolicy::from_config(self.config)?;
             let _ = retention::load_timezone(self.config.get(Key::Timezone))?;
         }
+        if self.args.scheduled {
+            verify::validate_scheduled_policy(self.config)?;
+        }
         Ok(())
     }
 
     fn run_dry_run(&self) -> Result<ExitCode> {
         self.validate_policy()?;
-        let restic = Restic::prepare(self.config, repo::cache_dir(), None, None)?;
+        let restic = Restic::prepare(self.config, repo::cache_dir(), None, None)?.with_no_cache();
         restic.ensure_static()?;
         let password = restic.password();
         let mask = |err: anyhow::Error| {
@@ -181,17 +185,28 @@ impl Create<'_> {
         )?;
         warn_leftover_local(self.config, leftover.as_deref());
         let restic = self.prepare_backup_restic(&target, interrupt)?;
+        let (restic, locked_temp) = if lock.is_some() {
+            let temp = interrupt.finish("backup", backup_run::prepare_temp_root())?;
+            (restic.with_temp_dir(temp.clone()), Some(temp))
+        } else {
+            (restic, None)
+        };
         let local_groups = self.check_missing_config(&restic, &target, &host_name, interrupt)?;
         let lock = match lock {
             Some(lock) => lock,
             None => BackupLock::take(self.config.path())?,
         };
+        let (restic, temp_dir) = if let Some(temp) = locked_temp {
+            (restic, temp)
+        } else {
+            let temp = interrupt.finish("backup", backup_run::prepare_temp_root())?;
+            (restic.with_temp_dir(temp.clone()), temp)
+        };
+        let restic = self.prepare_backup_cache(restic);
         let (host, base, staged, manifest, resolved) =
             self.load_and_verify_plan(&restic, &target, &local_groups, interrupt)?;
         let existing_runs =
             self.prepare_target_repo(&restic, &target, &host_name, &manifest.time, interrupt)?;
-        crate::restic::ensure_private_dir(restic.cache_dir())?;
-        let temp_dir = interrupt.finish("backup", backup_run::prepare_temp_root())?;
         let was_pending = interrupt.finish(
             "backup",
             state::mark_prune_pending(self.config, target.is_remote()),
@@ -209,6 +224,24 @@ impl Create<'_> {
             temp_dir,
             was_pending,
         })
+    }
+
+    fn prepare_backup_cache(&self, restic: Restic) -> Restic {
+        match crate::restic::ensure_private_dir(restic.cache_dir()) {
+            Ok(()) => restic,
+            Err(err) => {
+                warn!(
+                    "persistent Restic cache unavailable, falling back to --no-cache: {}",
+                    crate::restic::sanitize(
+                        self.config,
+                        None,
+                        restic.password(),
+                        &format!("{err:#}")
+                    )
+                );
+                restic.with_no_cache()
+            }
+        }
     }
 
     fn recover_pending_stops(&self, interrupt: &Interrupt) -> Result<Option<BackupLock>> {
@@ -434,7 +467,7 @@ impl Create<'_> {
         let mut summary = notification.map(|n| &mut n.summary);
         let maint = maintain(&params, summary.as_deref_mut());
         if let Some(base) = base
-            && let Some(sum) = summary
+            && let Some(sum) = summary.as_deref_mut()
         {
             sum.free = manifest::free_space(base).ok();
         }
@@ -443,7 +476,55 @@ impl Create<'_> {
         } else {
             interrupt.finish("backup", maint)?
         };
-        Ok(ExitCode::from(u8::from(done.app_failed || maint_failed)))
+        let mut failed = done.app_failed || maint_failed;
+        if self.args.scheduled && !failed {
+            failed |= self.run_scheduled_verify(
+                target,
+                restic,
+                &done.manifest.host,
+                &done.manifest.time,
+                interrupt,
+                summary,
+            )?;
+        }
+        let code = ExitCode::from(u8::from(failed));
+        if code == ExitCode::SUCCESS {
+            restic.cleanup_cache(self.config, interrupt);
+        }
+        Ok(code)
+    }
+
+    fn run_scheduled_verify(
+        &self,
+        target: &RepoTarget,
+        restic: &Restic,
+        host: &str,
+        run_time: &str,
+        interrupt: &Interrupt,
+        summary: Option<&mut crate::notify::Summary>,
+    ) -> Result<bool> {
+        let remote_owned = if target.is_remote() || self.config.get(Key::BackupRemote).is_none() {
+            None
+        } else {
+            Some(repo::remote_repo(self.config, host)?)
+        };
+        let (local_target, remote_target) = if target.is_remote() {
+            (None, Some(target))
+        } else {
+            (Some(target), remote_owned.as_ref())
+        };
+        verify::run_scheduled(
+            &verify::VerifyParams {
+                config: self.config,
+                restic,
+                host,
+                run_time,
+                local_target,
+                remote_target,
+                interrupt,
+            },
+            summary,
+        )
     }
 }
 
@@ -604,6 +685,7 @@ fn prior_host_state(
         run: Some(newest.time.clone()),
         stacks: !manifest.stacks.is_empty(),
         apps,
+        ..HostState::default()
     })
 }
 

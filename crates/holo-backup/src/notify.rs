@@ -235,6 +235,8 @@ impl Notification {
                 older_pending: 0,
                 removed_local: 0,
                 removed_remote: 0,
+                verify: Vec::new(),
+                verify_interrupted: false,
                 free: None,
             },
         })
@@ -264,6 +266,29 @@ impl Notification {
     }
 }
 
+/// Repository scope for one scheduled verification result in Pushover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyScope {
+    Local,
+    Remote,
+}
+
+impl VerifyScope {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifyOutcome {
+    scope: VerifyScope,
+    passed: bool,
+    mode: String,
+}
+
 pub(crate) struct Summary {
     since: Instant,
     name: String,
@@ -277,6 +302,8 @@ pub(crate) struct Summary {
     older_pending: usize,
     pub removed_local: usize,
     pub removed_remote: usize,
+    verify: Vec<VerifyOutcome>,
+    pub verify_interrupted: bool,
     pub free: Option<u64>,
 }
 
@@ -351,6 +378,19 @@ impl Summary {
             .count();
     }
 
+    pub(crate) fn record_verify(
+        &mut self,
+        scope: VerifyScope,
+        passed: bool,
+        mode: impl Into<String>,
+    ) {
+        self.verify.push(VerifyOutcome {
+            scope,
+            passed,
+            mode: mode.into(),
+        });
+    }
+
     fn message(&self, outcome: &Result<ExitCode>) -> (&'static str, String) {
         if let Err(err) = outcome {
             if let Some(skip) = err.downcast_ref::<Skipped>() {
@@ -384,6 +424,11 @@ impl Summary {
             ("the run was not saved", Some(self.upload.description()))
         } else if self.upload == Upload::Pending {
             ("the run was saved; the upload was interrupted", None)
+        } else if self.verify_interrupted {
+            (
+                "the run was saved; verification was interrupted",
+                Some(self.upload.description()),
+            )
         } else {
             ("the run was saved", Some(self.upload.description()))
         };
@@ -414,6 +459,7 @@ impl Summary {
         let tail = [
             self.remote(upload).map(|remote| label("Remote", &remote)),
             self.cleanup().map(|cleanup| label("Cleanup", &cleanup)),
+            self.verify_line().map(|verify| label("Verify", &verify)),
             self.free
                 .map(|free| label("Free in backup_dir", &size(free))),
         ]
@@ -503,6 +549,57 @@ impl Summary {
         (self.removed_local > 0)
             .then(|| format!("{} local {}", self.removed_local, runs(self.removed_local)))
     }
+
+    fn verify_line(&self) -> Option<String> {
+        if self.verify.is_empty() {
+            return None;
+        }
+        let single_repo = self.direct || self.upload == Upload::NoRemote;
+        if single_repo && let [only] = self.verify.as_slice() {
+            let status = if only.passed { "passed" } else { "failed" };
+            return Some(format!("{status} ({})", format_verify_mode(&only.mode)));
+        }
+        if let [first, second] = self.verify.as_slice()
+            && first.passed
+            && second.passed
+            && first.mode == second.mode
+            && first.scope != second.scope
+        {
+            return Some(format!(
+                "local and remote passed ({})",
+                format_verify_mode(&first.mode)
+            ));
+        }
+        let parts: Vec<String> = self
+            .verify
+            .iter()
+            .map(|entry| {
+                let status = if entry.passed { "passed" } else { "failed" };
+                format!(
+                    "{} {status} ({})",
+                    entry.scope.as_str(),
+                    format_verify_mode(&entry.mode)
+                )
+            })
+            .collect();
+        Some(parts.join("; "))
+    }
+}
+
+const MAX_VERIFY_MODE_CHARS: usize = 32;
+
+/// Bounds a verification mode label before Pushover HTML assembly so an
+/// arbitrarily long fractional percentage cannot push later repository statuses
+/// or `Free in backup_dir` past `BODY_LIMIT`.
+fn format_verify_mode(mode: &str) -> String {
+    let masked = holo_log::mask_text(mode);
+    let bounded = if chars(&masked) <= MAX_VERIFY_MODE_CHARS {
+        masked
+    } else {
+        let prefix: String = masked.chars().take(MAX_VERIFY_MODE_CHARS - 1).collect();
+        format!("{prefix}…")
+    };
+    escape_html(&bounded)
 }
 
 /// Joins whole items that fit in `room` characters, and names the rest
@@ -544,8 +641,11 @@ fn label(name: &str, value: &str) -> String {
 /// Masks registered secrets and escapes text for Pushover's HTML mode so
 /// secrets containing `&`, `<`, or `>` are redacted before HTML encoding.
 fn escape(text: &str) -> String {
-    holo_log::mask_text(text)
-        .replace('&', "&amp;")
+    escape_html(&holo_log::mask_text(text))
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -605,6 +705,8 @@ mod tests {
             older_pending: 0,
             removed_local: 1,
             removed_remote: 0,
+            verify: Vec::new(),
+            verify_interrupted: false,
             free: Some(59 << 30),
         }
     }
@@ -796,6 +898,131 @@ mod tests {
         assert!(!body.contains("tok&gt;"), "{body}");
         assert!(body.contains("ok-********"), "{body}");
         assert!(body.contains("bad-******** (backup)"), "{body}");
+    }
+
+    #[test]
+    fn formats_verify_line_across_modes_and_dual_repo_outcomes() {
+        for mode in [
+            "slice 1/20",
+            "structure only",
+            "all data",
+            "5% data",
+            "500M data",
+        ] {
+            let mut s = summary();
+            s.direct = true;
+            s.upload = Upload::Direct;
+            s.free = None;
+            s.record_verify(VerifyScope::Remote, true, mode);
+            let (action, body) = s.message(&Ok(ExitCode::SUCCESS));
+            assert_eq!(action, "finished");
+            assert!(
+                body.contains(&format!("\n<b>Verify</b> passed ({mode})")),
+                "{body}"
+            );
+        }
+
+        let mut both_ok = summary();
+        both_ok.record_verify(VerifyScope::Local, true, "slice 2/20");
+        both_ok.record_verify(VerifyScope::Remote, true, "slice 2/20");
+        let (_, both_body) = both_ok.message(&Ok(ExitCode::SUCCESS));
+        assert!(
+            both_body.contains("\n<b>Verify</b> local and remote passed (slice 2/20)\n"),
+            "{both_body}"
+        );
+
+        let mut mixed = summary();
+        mixed.record_verify(VerifyScope::Local, true, "slice 2/20");
+        mixed.record_verify(VerifyScope::Remote, false, "slice 2/20");
+        let (action, mixed_body) = mixed.message(&Ok(ExitCode::FAILURE));
+        assert_eq!(action, "failed");
+        assert!(
+            mixed_body.contains(
+                "\n<b>Verify</b> local passed (slice 2/20); remote failed (slice 2/20)\n"
+            ),
+            "{mixed_body}"
+        );
+    }
+
+    #[test]
+    fn keeps_verify_line_on_interruption_and_sixty_app_truncation() {
+        let mut intr = summary();
+        intr.record_verify(VerifyScope::Local, true, "slice 2/20");
+        intr.verify_interrupted = true;
+        let intr_body = intr.interrupted();
+        assert!(
+            intr_body.starts_with("the run was saved; verification was interrupted\n"),
+            "{intr_body}"
+        );
+        assert!(
+            intr_body.contains("\n<b>Verify</b> local passed (slice 2/20)\n"),
+            "{intr_body}"
+        );
+
+        let mut long_ok = long_summary(60, 0);
+        long_ok.direct = true;
+        long_ok.upload = Upload::Direct;
+        long_ok.removed_local = 0;
+        long_ok.removed_remote = 1;
+        long_ok.free = None;
+        long_ok.record_verify(VerifyScope::Remote, true, "slice 1/20");
+        let (action, long_body) = long_ok.message(&Ok(ExitCode::SUCCESS));
+        assert_eq!(action, "finished");
+        assert!(
+            chars(&long_body) <= BODY_LIMIT,
+            "{} chars",
+            chars(&long_body)
+        );
+        assert!(
+            long_body.contains("\n<b>Cleanup</b> removed 1 remote run\n"),
+            "{long_body}"
+        );
+        assert!(
+            long_body.contains("\n<b>Verify</b> passed (slice 1/20)"),
+            "{long_body}"
+        );
+        assert!(long_body.contains("• … "), "{long_body}");
+    }
+
+    #[test]
+    fn bounds_long_verify_mode_labels_across_all_branches() {
+        let huge_mode = format!("5.{}% data", "0".repeat(900));
+
+        let mut single = summary();
+        single.direct = true;
+        single.upload = Upload::Direct;
+        single.record_verify(VerifyScope::Remote, true, huge_mode.clone());
+        let (_, single_body) = single.message(&Ok(ExitCode::SUCCESS));
+        assert!(chars(&single_body) <= BODY_LIMIT);
+        assert!(
+            single_body.contains("<b>Verify</b> passed (5.000")
+                && single_body.contains("…)\n<b>Free in backup_dir</b> "),
+            "{single_body}"
+        );
+
+        let mut both_ok = summary();
+        both_ok.record_verify(VerifyScope::Local, true, huge_mode.clone());
+        both_ok.record_verify(VerifyScope::Remote, true, huge_mode.clone());
+        let (_, both_body) = both_ok.message(&Ok(ExitCode::SUCCESS));
+        assert!(chars(&both_body) <= BODY_LIMIT);
+        assert!(
+            both_body.contains("<b>Verify</b> local and remote passed (5.000")
+                && both_body.contains("…)\n<b>Free in backup_dir</b> "),
+            "{both_body}"
+        );
+
+        let mut mixed = summary();
+        mixed.record_verify(VerifyScope::Local, true, huge_mode.clone());
+        mixed.record_verify(VerifyScope::Remote, false, huge_mode);
+        let (action, mixed_body) = mixed.message(&Ok(ExitCode::from(1)));
+        assert_eq!(action, "failed");
+        assert!(chars(&mixed_body) <= BODY_LIMIT);
+        assert!(
+            mixed_body.contains("<b>Verify</b> local passed (5.000")
+                && mixed_body.contains("…); remote failed (5.000")
+                && mixed_body.contains("\n<b>Free in backup_dir</b> "),
+            "{mixed_body}"
+        );
     }
 
     fn reject(listener: &TcpListener, body: &str) {

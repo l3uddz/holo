@@ -400,7 +400,9 @@ impl<'a> Helper<'a> {
     ) -> Result<ResticBackupOutput> {
         let name = self.next_name();
         let app_root = format!("/apps/{}", req.app.name);
-        let mut command = self.restic_backup_command(&name, &app_root, req)?;
+        let cache_guard = req.restic.acquire_cache_guard();
+        let no_cache = cache_guard.uses_no_cache();
+        let mut command = self.restic_backup_command(&name, &app_root, req, no_cache)?;
         let payload = BackupPayload {
             password: req.restic.password().to_owned(),
             excludes: req
@@ -423,6 +425,7 @@ impl<'a> Helper<'a> {
             host: req.host.to_owned(),
             tags: req.tags.clone(),
             parent: req.parent.clone(),
+            no_cache,
         };
         let (mut child, ticket) = self.spawn_restic_helper(&name, &mut command)?;
         let stdin = child.stdin.take().context("backup helper stdin missing")?;
@@ -444,6 +447,7 @@ impl<'a> Helper<'a> {
             Ok::<_, anyhow::Error>((output?, sent, parsed))
         })?;
         drop(progress);
+        drop(cache_guard);
         self.interrupt.check()?;
         let code = output.status.code().unwrap_or(1);
         let stderr_info = parse_backup_helper_stderr(
@@ -480,6 +484,7 @@ impl<'a> Helper<'a> {
         name: &str,
         app_root: &str,
         req: &ResticBackupRequest<'_>,
+        no_cache: bool,
     ) -> Result<Command> {
         let mut cmd = proc::docker(self.config);
         cmd.args([
@@ -525,13 +530,14 @@ impl<'a> Helper<'a> {
             true,
         )?)
         .arg("--mount")
-        .arg(mount_mapped(
-            req.restic.cache_dir(),
-            Path::new(CONTAINER_CACHE),
-            false,
-        )?)
-        .arg("--mount")
         .arg(mount_mapped(req.temp_dir, Path::new(CONTAINER_TMP), false)?);
+        if !no_cache {
+            cmd.arg("--mount").arg(mount_mapped(
+                req.restic.cache_dir(),
+                Path::new(CONTAINER_CACHE),
+                false,
+            )?);
+        }
         if let Some(repo) = req.local_repo {
             cmd.arg("--mount")
                 .arg(mount_mapped(repo, Path::new(CONTAINER_REPO), false)?);

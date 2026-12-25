@@ -39,6 +39,7 @@ pub struct Interrupted {
 enum Operation {
     Command(&'static str),
     BackupUpload,
+    BackupVerify,
 }
 
 impl Interrupted {
@@ -48,10 +49,14 @@ impl Interrupted {
         self.failure.as_ref()
     }
 
-    /// Whether the new run was written and only its upload or retention stopped.
+    /// Whether the new run was written and only its upload, retention, or
+    /// verification stopped.
     #[must_use]
     pub const fn after_backup(&self) -> bool {
-        matches!(self.operation, Operation::BackupUpload)
+        matches!(
+            self.operation,
+            Operation::BackupUpload | Operation::BackupVerify
+        )
     }
 
     pub(crate) fn mask_failure(&mut self, mask: impl FnOnce(&str) -> String) {
@@ -67,6 +72,9 @@ impl fmt::Display for Interrupted {
             Operation::Command(operation) => write!(out, "{operation} interrupted"),
             Operation::BackupUpload => {
                 out.write_str("upload interrupted; run holo backup upload to finish it")
+            }
+            Operation::BackupVerify => {
+                out.write_str("verification interrupted; the backup run was saved")
             }
         }
     }
@@ -189,6 +197,10 @@ impl Interrupt {
 
     pub(crate) fn finish_upload<T>(&self, result: Result<T>) -> Result<T> {
         self.finish_operation(Operation::BackupUpload, result)
+    }
+
+    pub(crate) fn finish_verify<T>(&self, result: Result<T>) -> Result<T> {
+        self.finish_operation(Operation::BackupVerify, result)
     }
 
     fn finish_operation<T>(&self, operation: Operation, result: Result<T>) -> Result<T> {
@@ -1350,5 +1362,24 @@ mod tests {
         assert_children_signaled(live, Signal::KILL);
         assert!(interrupt.state.host_restic.lock().unwrap().is_empty());
         sigint_guard.restore();
+    }
+
+    #[test]
+    fn finish_verify_marks_after_backup_and_names_saved_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+        interrupt.state.cancelled.store(true, Ordering::Release);
+
+        let err = interrupt
+            .finish_verify::<()>(Err(Cancelled.into()))
+            .unwrap_err();
+        let interrupted = err.downcast_ref::<Interrupted>().unwrap();
+        assert!(interrupted.after_backup());
+        assert!(interrupted.failure().is_none());
+        assert_eq!(
+            interrupted.to_string(),
+            "verification interrupted; the backup run was saved"
+        );
     }
 }

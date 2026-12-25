@@ -2736,7 +2736,8 @@ fn docker_receives_preferences_and_environment_overrides_them() {
     assert_eq!(
         fx.read("docker.env"),
         "HOLO_BACKUP_KEEP_LOCAL=1\nHOLO_BACKUP_KEEP_REMOTE=14\n\
-         HOLO_BACKUP_REMOTE=holo_backup:\nHOLO_CONFIG="
+         HOLO_BACKUP_REMOTE=holo_backup:\n\
+         HOLO_BACKUP_VERIFY_DATA=rotate/20\nHOLO_BACKUP_VERIFY_DAYS=7\nHOLO_CONFIG="
             .to_owned()
             + &fx.path("config.toml").display().to_string()
             + "\nHOLO_DATA_DIR=/opt\nHOLO_DIRECT_NETWORK=holo_direct\nHOLO_DOCKER_NETWORK=holo\n\
@@ -9047,6 +9048,93 @@ fn config_validates_gfs_retention_keys_and_warns_when_all_remote_counts_zero() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("0 to 1000"));
+}
+
+#[test]
+fn config_validates_scheduled_verification_keys_and_exports_defaults() {
+    let fx = Fixture::new();
+
+    fx.holo()
+        .args(["config", "get", "backup_verify_days"])
+        .assert()
+        .success()
+        .stdout("7\n");
+    fx.holo()
+        .args(["config", "get", "backup_verify_data"])
+        .assert()
+        .success()
+        .stdout("rotate/20\n");
+
+    for mode in [
+        "off",
+        "all",
+        "rotate/12",
+        "5%",
+        "2.5%",
+        "100%",
+        "500M",
+        "2G",
+    ] {
+        fx.holo()
+            .args(["config", "set", "backup_verify_data", mode])
+            .assert()
+            .success();
+        fx.holo()
+            .args(["config", "get", "backup_verify_data"])
+            .assert()
+            .success()
+            .stdout(format!("{mode}\n"));
+    }
+
+    fx.holo()
+        .args(["config", "set", "backup_verify_days", "14"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["config", "set", "backup_verify_data", "5%"])
+        .assert()
+        .success();
+    fx.holo().args(["docker", "config"]).assert().success();
+    let docker_env = fx.read("docker.env");
+    assert!(docker_env.contains("HOLO_BACKUP_VERIFY_DAYS=14\n"));
+    assert!(docker_env.contains("HOLO_BACKUP_VERIFY_DATA=5%\n"));
+
+    for bad_days in [&["366"][..], &["--", "-1"][..], &["weekly"][..]] {
+        let mut args = vec!["config", "set", "backup_verify_days"];
+        args.extend_from_slice(bad_days);
+        fx.holo()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("0 to 365"));
+    }
+    fx.holo()
+        .args(["config", "get", "backup_verify_days"])
+        .assert()
+        .success()
+        .stdout("14\n");
+
+    for bad_mode in [
+        "0%",
+        "100.000000000000001%",
+        "101%",
+        "rotate/1",
+        "rotate/257",
+        "0M",
+        "500MiB",
+        "5",
+    ] {
+        fx.holo()
+            .args(["config", "set", "backup_verify_data", bad_mode])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("rotate/<2..256>"));
+    }
+    fx.holo()
+        .args(["config", "get", "backup_verify_data"])
+        .assert()
+        .success()
+        .stdout("5%\n");
 }
 
 fn nocow_inode_tag(path: &Path) -> String {

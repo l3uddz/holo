@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{Progress, Total, detail};
+use holo_sys::lock::FileLock;
 use holo_sys::process::CancelHandle;
 use serde::Deserialize;
 use tempfile::TempDir;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::rclone;
 use crate::signals::{Cancelled, Interrupt, Ticket};
@@ -37,6 +38,7 @@ pub(crate) const PACK_SIZE_MIB: &str = "64";
 pub(crate) const COMPRESSION: &str = "auto";
 pub(crate) const RETRY_LOCK: &str = "30s";
 pub(crate) const HARDLINK_FEATURE: &str = "device-id-for-hardlinks=true";
+const CACHE_LOCK_FILE: &str = ".holo-cache.lock";
 const MAX_PARALLEL_ROOT_CHECKS: usize = 4;
 
 /// Inherited `RESTIC_*` variables stripped from every child `restic` command
@@ -70,6 +72,28 @@ pub(crate) struct Restic {
     password: String,
     cache_dir: PathBuf,
     drive_chunk_size: Option<&'static str>,
+    temp_dir: Option<PathBuf>,
+    no_cache: bool,
+}
+
+/// Advisory lock guard coordinating persistent Restic cache usage against
+/// best-effort stale cache cleanup.
+pub(crate) enum CacheGuard {
+    Locked { _lock: FileLock },
+    Uncreated,
+    NoCache,
+}
+
+impl CacheGuard {
+    pub(crate) const fn uses_no_cache(&self) -> bool {
+        matches!(self, Self::NoCache)
+    }
+}
+
+struct PreparedCommand {
+    cmd: Command,
+    _temp_dir: Option<TempDir>,
+    _cache_guard: Option<CacheGuard>,
 }
 
 /// Snapshot metadata returned by `restic snapshots --json`.
@@ -177,9 +201,12 @@ struct RawStats {
     total_size: u64,
 }
 
-#[derive(Deserialize)]
-struct RepoConfig {
-    version: u32,
+/// Repository configuration returned by `restic --quiet cat config --no-lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct RepoConfig {
+    pub version: u32,
+    #[serde(default)]
+    pub id: String,
 }
 
 /// RAII private directory (`0700`) holding ephemeral `0600` password files.
@@ -225,10 +252,32 @@ pub(crate) fn runtime_temp_dir(prefix: &str) -> Result<TempDir> {
     builder.tempdir().context("create private temporary folder")
 }
 
+/// Normalizes trailing separators and `.` components so `symlink_metadata`
+/// inspects the directory entry itself rather than resolving a symlinked leaf.
+pub(crate) fn normalize_dir_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 fn is_owned_dir(path: &Path) -> bool {
-    path.is_absolute()
-        && fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw())
+    path.is_absolute() && is_owned_real_dir(path)
+}
+
+fn is_owned_real_dir(path: &Path) -> bool {
+    let normalized = normalize_dir_path(path);
+    fs::symlink_metadata(&normalized).is_ok_and(|meta| {
+        meta.file_type().is_dir() && meta.uid() == rustix::process::geteuid().as_raw()
+    })
+}
+
+fn try_shared_cache_lock(cache_dir: &Path) -> CacheGuard {
+    match FileLock::try_shared(&cache_dir.join(CACHE_LOCK_FILE)) {
+        Ok(Some(lock)) => CacheGuard::Locked { _lock: lock },
+        Ok(None) => CacheGuard::NoCache,
+        Err(err) => {
+            debug!("falling back to --no-cache (cannot lock cache dir): {err:#}");
+            CacheGuard::NoCache
+        }
+    }
 }
 
 /// Finds `restic` on `PATH`, resolving `mise` shims to the real executable.
@@ -1145,7 +1194,7 @@ impl Restic {
     /// containers will be used (call [`Self::ensure_static`] before helper runs).
     pub(crate) fn prepare(
         config: &Config,
-        cache_dir: PathBuf,
+        cache_dir: impl AsRef<Path>,
         drive_chunk_size: Option<&'static str>,
         cancel: Option<&CancelHandle>,
     ) -> Result<Self> {
@@ -1155,9 +1204,130 @@ impl Restic {
         Ok(Self {
             bin,
             password,
-            cache_dir,
+            cache_dir: normalize_dir_path(cache_dir.as_ref()),
             drive_chunk_size,
+            temp_dir: None,
+            no_cache: false,
         })
+    }
+
+    /// Routes per-invocation child `restic` `TMPDIR` subdirectories into
+    /// `temp_dir` (which must already exist as a user-owned `0700` folder).
+    pub(crate) fn with_temp_dir(mut self, temp_dir: PathBuf) -> Self {
+        self.temp_dir = Some(temp_dir);
+        self
+    }
+
+    /// Ensures `repo::temp_dir()` exists (`0700`) and routes per-invocation
+    /// child `restic` `TMPDIR` subdirectories into it.
+    pub(crate) fn with_prepared_temp_dir(self) -> Result<Self> {
+        let dir = crate::repo::temp_dir();
+        ensure_private_dir(&dir)?;
+        Ok(self.with_temp_dir(dir))
+    }
+
+    /// Disables persistent Restic caching on every invocation without opening
+    /// `.holo-cache.lock` or touching `RESTIC_CACHE_DIR` (used for dry runs).
+    pub(crate) const fn with_no_cache(mut self) -> Self {
+        self.no_cache = true;
+        self
+    }
+
+    /// Acquires a non-blocking shared cache guard when `cache_dir` exists as a
+    /// user-owned real directory, falling back to `--no-cache` on contention or
+    /// unsafe/unopenable lock files.
+    pub(crate) fn acquire_cache_guard(&self) -> CacheGuard {
+        if self.no_cache {
+            return CacheGuard::NoCache;
+        }
+        let cache_dir = normalize_dir_path(&self.cache_dir);
+        match fs::symlink_metadata(&cache_dir) {
+            Ok(meta)
+                if meta.file_type().is_dir()
+                    && meta.uid() == rustix::process::geteuid().as_raw() =>
+            {
+                try_shared_cache_lock(&cache_dir)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => CacheGuard::Uncreated,
+            Ok(_) | Err(_) => CacheGuard::NoCache,
+        }
+    }
+
+    /// Best-effort cleanup of stale (`> 30` day) Restic cache directories via
+    /// `restic cache --cleanup --no-size` under a non-blocking exclusive lock.
+    /// Never fails the caller; logs a sanitized warning on non-zero exit or
+    /// non-empty stderr (even on exit `0`).
+    pub(crate) fn cleanup_cache(&self, config: &Config, interrupt: &Interrupt) {
+        if self.no_cache || interrupt.cancelled() || !is_owned_real_dir(&self.cache_dir) {
+            return;
+        }
+        let Some(_lock) = self.try_exclusive_cache_lock(config) else {
+            return;
+        };
+        let child_tmp = match self.create_host_temp_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                warn!(
+                    "restic cache cleanup skipped: {}",
+                    sanitize(config, None, &self.password, &format!("{err:#}"))
+                );
+                return;
+            }
+        };
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["cache", "--cleanup", "--no-size"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        isolate_env(&mut cmd, &self.cache_dir, None);
+        if let Some(dir) = &child_tmp {
+            cmd.env("TMPDIR", dir.path());
+        }
+        match Self::run_captured(&mut cmd, Some(interrupt), None) {
+            Ok(output) => self.report_cleanup_cache_output(config, &output),
+            Err(err) if err.is::<Cancelled>() || interrupt.cancelled() => {
+                debug!("restic cache cleanup cancelled by signal");
+            }
+            Err(err) => warn!(
+                "restic cache cleanup failed: {}",
+                sanitize(config, None, &self.password, &format!("{err:#}"))
+            ),
+        }
+        drop(child_tmp);
+    }
+
+    fn try_exclusive_cache_lock(&self, config: &Config) -> Option<FileLock> {
+        match FileLock::try_exclusive(&self.cache_dir.join(CACHE_LOCK_FILE)) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                debug!("skipping restic cache cleanup: cache lock is busy");
+                None
+            }
+            Err(err) => {
+                warn!(
+                    "could not lock restic cache for cleanup: {}",
+                    sanitize(config, None, &self.password, &format!("{err:#}"))
+                );
+                None
+            }
+        }
+    }
+
+    fn report_cleanup_cache_output(&self, config: &Config, output: &Output) {
+        if !output.status.success() {
+            let detail = primary_error(config, &self.password, &output.stderr, &output.stdout);
+            warn!("restic cache cleanup failed ({}): {detail}", output.status);
+            return;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let trimmed = stderr.trim();
+        if !trimmed.is_empty() {
+            warn!(
+                "restic cache cleanup warning: {}",
+                sanitize(config, None, &self.password, trimmed)
+            );
+        }
     }
 
     pub(crate) fn bin(&self) -> &Path {
@@ -1180,7 +1350,12 @@ impl Restic {
         ensure_static_elf(&self.bin, "restic")
     }
 
-    fn base_command(&self, repo: &str, pass_file: &Path) -> Command {
+    fn prepare_command(
+        &self,
+        repo: &str,
+        pass_file: &Path,
+        use_cache: bool,
+    ) -> Result<PreparedCommand> {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["-r", repo, "--password-file"])
             .arg(pass_file)
@@ -1189,7 +1364,40 @@ impl Restic {
             .stderr(Stdio::piped())
             .process_group(0);
         isolate_env(&mut cmd, &self.cache_dir, self.drive_chunk_size);
-        cmd
+        let temp_dir = self.create_host_temp_dir()?;
+        if let Some(dir) = &temp_dir {
+            cmd.env("TMPDIR", dir.path());
+        }
+        let cache_guard = self.apply_cache_mode(&mut cmd, use_cache);
+        Ok(PreparedCommand {
+            cmd,
+            _temp_dir: temp_dir,
+            _cache_guard: cache_guard,
+        })
+    }
+
+    fn create_host_temp_dir(&self) -> Result<Option<TempDir>> {
+        let Some(root) = &self.temp_dir else {
+            return Ok(None);
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("host-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)
+            .with_context(|| format!("create temporary directory inside {}", root.display()))?;
+        Ok(Some(dir))
+    }
+
+    fn apply_cache_mode(&self, cmd: &mut Command, use_cache: bool) -> Option<CacheGuard> {
+        if !use_cache || self.no_cache {
+            cmd.arg("--no-cache");
+            return None;
+        }
+        let guard = self.acquire_cache_guard();
+        if guard.uses_no_cache() {
+            cmd.arg("--no-cache");
+        }
+        Some(guard)
     }
 
     fn run_captured(
@@ -1256,20 +1464,20 @@ impl Restic {
         }
     }
 
-    /// Reads the repository format version (`1` or `2`) via
+    /// Reads the repository configuration (`version` and `id`) via
     /// `restic --quiet cat config --no-lock`. Returns `Ok(None)` when the
     /// repository does not exist yet (exit code `10`).
-    pub(crate) fn repo_version(
+    pub(crate) fn repo_config(
         &self,
         config: &Config,
         repo: &str,
         interrupt: Option<&Interrupt>,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<RepoConfig>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["--quiet", "cat", "config", "--no-lock"]);
-        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["--quiet", "cat", "config", "--no-lock"]);
+        let output = Self::run_captured(&mut prep.cmd, interrupt, None)?;
         if output.status.code() == Some(EXIT_REPO_MISSING) {
             return Ok(None);
         }
@@ -1281,7 +1489,21 @@ impl Restic {
             .map_or(&output.stdout[..], |idx| &output.stdout[idx..]);
         let parsed: RepoConfig =
             serde_json::from_slice(json_slice).context("parse restic repository config JSON")?;
-        Ok(Some(parsed.version))
+        Ok(Some(parsed))
+    }
+
+    /// Reads the repository format version (`1` or `2`) via
+    /// `restic --quiet cat config --no-lock`. Returns `Ok(None)` when the
+    /// repository does not exist yet (exit code `10`).
+    pub(crate) fn repo_version(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Option<u32>> {
+        Ok(self
+            .repo_config(config, repo, interrupt)?
+            .map(|c| c.version))
     }
 
     /// Initializes a Restic v2 repository, optionally copying chunker
@@ -1295,22 +1517,23 @@ impl Restic {
     ) -> Result<()> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("dst", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.arg("init");
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.arg("init");
         if let Some(source) = from_repo {
             let from_pass = pass_dir.write_file("src", &self.password)?;
-            cmd.args([
-                "--from-repo",
-                source,
-                "--copy-chunker-params",
-                "--from-password-file",
-            ])
-            .arg(&from_pass);
+            prep.cmd
+                .args([
+                    "--from-repo",
+                    source,
+                    "--copy-chunker-params",
+                    "--from-password-file",
+                ])
+                .arg(&from_pass);
         } else {
-            cmd.args(["--repository-version", "2"]);
+            prep.cmd.args(["--repository-version", "2"]);
         }
         debug!("run restic init for {repo}");
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         self.check_status(config, "init", &output)
     }
 
@@ -1325,9 +1548,9 @@ impl Restic {
     ) -> Result<Option<Vec<Snapshot>>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["snapshots", "--no-lock", "--json"]);
-        let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["snapshots", "--no-lock", "--json"]);
+        let output = Self::run_captured(&mut prep.cmd, interrupt, cancel)?;
         self.parse_snapshots_output(config, &output)
     }
 
@@ -1341,9 +1564,9 @@ impl Restic {
     ) -> Result<Option<Vec<Snapshot>>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["snapshots", "--no-lock", "--json"]);
-        let output = Self::run_captured_cleanup(&mut cmd, interrupt)?;
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["snapshots", "--no-lock", "--json"]);
+        let output = Self::run_captured_cleanup(&mut prep.cmd, interrupt)?;
         self.parse_snapshots_output(config, &output)
     }
 
@@ -1371,9 +1594,10 @@ impl Restic {
     ) -> Result<Option<u64>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["stats", "--no-lock", "--mode", "raw-data", "--json"]);
-        let output = Self::run_captured(&mut cmd, interrupt, cancel)?;
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd
+            .args(["stats", "--no-lock", "--mode", "raw-data", "--json"]);
+        let output = Self::run_captured(&mut prep.cmd, interrupt, cancel)?;
         if output.status.code() == Some(EXIT_REPO_MISSING) {
             return Ok(None);
         }
@@ -1394,9 +1618,9 @@ impl Restic {
     ) -> Result<Vec<u8>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["dump", "--no-lock", snap_id, file_path]);
-        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["dump", "--no-lock", snap_id, file_path]);
+        let output = Self::run_captured(&mut prep.cmd, interrupt, None)?;
         self.check_status_stderr_only(config, "dump", &output)?;
         Ok(output.stdout)
     }
@@ -1411,9 +1635,9 @@ impl Restic {
     ) -> Result<Vec<LsNode>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["ls", "--no-lock", "--json", snap_id]);
-        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["ls", "--no-lock", "--json", snap_id]);
+        let output = Self::run_captured(&mut prep.cmd, interrupt, None)?;
         self.check_status_stderr_only(config, "ls", &output)?;
         parse_ls_json(&output.stdout)
     }
@@ -1549,9 +1773,9 @@ impl Restic {
         object: &str,
         interrupt: Option<&Interrupt>,
     ) -> Result<RawTreeBlob> {
-        let mut cmd = self.base_command(repo, pass);
-        cmd.args(["--quiet", "cat", kind, "--no-lock", object]);
-        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        let mut prep = self.prepare_command(repo, pass, true)?;
+        prep.cmd.args(["--quiet", "cat", kind, "--no-lock", object]);
+        let output = Self::run_captured(&mut prep.cmd, interrupt, None)?;
         self.check_status_stderr_only(config, "cat tree", &output)?;
         let json_slice = output
             .stdout
@@ -1573,8 +1797,8 @@ impl Restic {
     ) -> Result<BackupResult> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.current_dir(staging_dir).args([
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.current_dir(staging_dir).args([
             "backup",
             ".",
             "--host",
@@ -1587,9 +1811,9 @@ impl Restic {
             "--json",
         ]);
         for tag in tags {
-            cmd.args(["--tag", tag]);
+            prep.cmd.args(["--tag", tag]);
         }
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         let code = output.status.code().unwrap_or(1);
         if code != 0 && code != EXIT_INCOMPLETE_BACKUP {
             self.check_status(config, "backup", &output)?;
@@ -1611,8 +1835,8 @@ impl Restic {
     ) -> Result<String> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args([
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args([
             "tag",
             pending_id,
             "--remove",
@@ -1623,7 +1847,7 @@ impl Restic {
             RETRY_LOCK,
             "--json",
         ]);
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         self.check_status(config, "tag", &output)?;
         parse_tag_promotion(&output.stdout, pending_id)
     }
@@ -1640,11 +1864,12 @@ impl Restic {
     ) -> Result<()> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["rewrite", "--forget", snap_id, "--exclude-file"])
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd
+            .args(["rewrite", "--forget", snap_id, "--exclude-file"])
             .arg(exclude_file)
             .args(["--retry-lock", RETRY_LOCK]);
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         self.check_status(config, "rewrite", &output)
     }
 
@@ -1665,12 +1890,13 @@ impl Restic {
         let pass_dir = PasswordDir::create()?;
         let dst_pass = pass_dir.write_file("dst", &self.password)?;
         let src_pass = pass_dir.write_file("src", &self.password)?;
-        let mut cmd = self.base_command(dst_repo, &dst_pass);
-        cmd.args(["copy", "--from-repo", src_repo, "--from-password-file"])
+        let mut prep = self.prepare_command(dst_repo, &dst_pass, true)?;
+        prep.cmd
+            .args(["copy", "--from-repo", src_repo, "--from-password-file"])
             .arg(&src_pass)
             .args(["--compression", COMPRESSION, "--pack-size", PACK_SIZE_MIB])
             .args(snap_ids);
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         log_verbose_lines(config, &self.password, &output.stdout);
         self.check_status(config, "copy", &output)
     }
@@ -1684,8 +1910,9 @@ impl Restic {
         prune_max_unused: Option<&str>,
         interrupt: &Interrupt,
     ) -> Result<String> {
-        let (pass_dir, mut cmd) = self.build_forget_cmd(repo, snap_ids, prune_max_unused)?;
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let (pass_dir, mut prep) = self.build_forget_cmd(repo, snap_ids, prune_max_unused)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
+        drop(prep);
         drop(pass_dir);
         log_verbose_lines(config, &self.password, &output.stdout);
         self.check_status(config, "forget", &output)?;
@@ -1706,8 +1933,9 @@ impl Restic {
         snap_ids: &[String],
         interrupt: &Interrupt,
     ) -> Result<()> {
-        let (pass_dir, mut cmd) = self.build_forget_cmd(repo, snap_ids, None)?;
-        let output = Self::run_captured_cleanup(&mut cmd, interrupt)?;
+        let (pass_dir, mut prep) = self.build_forget_cmd(repo, snap_ids, None)?;
+        let output = Self::run_captured_cleanup(&mut prep.cmd, interrupt)?;
+        drop(prep);
         drop(pass_dir);
         log_verbose_lines(config, &self.password, &output.stdout);
         self.check_status(config, "forget", &output)
@@ -1718,17 +1946,17 @@ impl Restic {
         repo: &str,
         snap_ids: &[String],
         prune_max_unused: Option<&str>,
-    ) -> Result<(PasswordDir, Command)> {
+    ) -> Result<(PasswordDir, PreparedCommand)> {
         ensure!(
             !snap_ids.is_empty(),
             "refuse to run restic forget with no snapshot IDs"
         );
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["forget", "--retry-lock", RETRY_LOCK]);
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["forget", "--retry-lock", RETRY_LOCK]);
         if let Some(max_unused) = prune_max_unused {
-            cmd.args([
+            prep.cmd.args([
                 "--prune",
                 "--max-unused",
                 max_unused,
@@ -1738,8 +1966,8 @@ impl Restic {
                 PACK_SIZE_MIB,
             ]);
         }
-        cmd.args(snap_ids);
-        Ok((pass_dir, cmd))
+        prep.cmd.args(snap_ids);
+        Ok((pass_dir, prep))
     }
 
     /// Runs `restic prune` against `repo`.
@@ -1753,8 +1981,8 @@ impl Restic {
     ) -> Result<String> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args([
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args([
             "prune",
             "--max-unused",
             max_unused,
@@ -1766,9 +1994,9 @@ impl Restic {
             RETRY_LOCK,
         ]);
         if dry_run {
-            cmd.arg("--dry-run");
+            prep.cmd.arg("--dry-run");
         }
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         log_verbose_lines(config, &self.password, &output.stdout);
         self.check_status(config, "prune", &output)?;
         Ok(sanitize(
@@ -1779,7 +2007,7 @@ impl Restic {
         ))
     }
 
-    /// Runs `restic check` against `repo`.
+    /// Runs `restic check --retry-lock 30s` against `repo`.
     pub(crate) fn check(
         &self,
         config: &Config,
@@ -1790,14 +2018,14 @@ impl Restic {
     ) -> Result<()> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.arg("check");
+        let mut prep = self.prepare_command(repo, &pass, true)?;
+        prep.cmd.args(["check", "--retry-lock", RETRY_LOCK]);
         if read_data {
-            cmd.arg("--read-data");
+            prep.cmd.arg("--read-data");
         } else if let Some(subset) = read_data_subset {
-            cmd.args(["--read-data-subset", subset]);
+            prep.cmd.args(["--read-data-subset", subset]);
         }
-        let output = Self::run_captured(&mut cmd, Some(interrupt), None)?;
+        let output = Self::run_captured(&mut prep.cmd, Some(interrupt), None)?;
         log_verbose_lines(config, &self.password, &output.stdout);
         self.check_status(config, "check", &output)
     }
@@ -1813,17 +2041,18 @@ impl Restic {
     ) -> Result<()> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut unlock = self.base_command(repo, &pass);
-        unlock.arg("unlock");
-        let out = Self::run_captured(&mut unlock, Some(interrupt), None)?;
+        let mut unlock = self.prepare_command(repo, &pass, true)?;
+        unlock.cmd.arg("unlock");
+        let out = Self::run_captured(&mut unlock.cmd, Some(interrupt), None)?;
+        drop(unlock);
         if out.status.code() == Some(EXIT_REPO_MISSING) {
             return Ok(());
         }
         self.check_status(config, "unlock", &out)?;
 
-        let mut list = self.base_command(repo, &pass);
-        list.args(["list", "locks", "--no-lock"]);
-        let locks_out = Self::run_captured(&mut list, Some(interrupt), None)?;
+        let mut list = self.prepare_command(repo, &pass, true)?;
+        list.cmd.args(["list", "locks", "--no-lock"]);
+        let locks_out = Self::run_captured(&mut list.cmd, Some(interrupt), None)?;
         self.check_status(config, "list locks", &locks_out)?;
         let remaining: Vec<&str> = std::str::from_utf8(&locks_out.stdout)
             .unwrap_or_default()
@@ -1852,14 +2081,12 @@ impl Restic {
     ) -> Result<()> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
-        let mut cmd = self.base_command(repo, &pass);
-        cmd.args(["restore", snap_id, "--target"])
-            .arg(target)
-            .arg("--no-cache");
+        let mut prep = self.prepare_command(repo, &pass, false)?;
+        prep.cmd.args(["restore", snap_id, "--target"]).arg(target);
         if no_lock {
-            cmd.arg("--no-lock");
+            prep.cmd.arg("--no-lock");
         }
-        let output = Self::run_captured(&mut cmd, interrupt, None)?;
+        let output = Self::run_captured(&mut prep.cmd, interrupt, None)?;
         self.check_status(config, "restore", &output)
     }
 }
@@ -2455,15 +2682,16 @@ fn select_primary_line(lines: &[String]) -> &str {
 /// (creating parent directories if needed and tightening loose permissions on
 /// existing user-owned directories).
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let dir = normalize_dir_path(dir);
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create parent of {}", dir.display()))?;
     }
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let meta =
-                fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+                fs::symlink_metadata(&dir).with_context(|| format!("inspect {}", dir.display()))?;
             ensure!(
                 meta.file_type().is_dir(),
                 "{} must be a real directory",
@@ -2478,7 +2706,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
             );
             let mode = meta.permissions().mode() & 0o7777;
             if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
                     .with_context(|| format!("set mode 0700 on {}", dir.display()))?;
             }
             Ok(())
@@ -3596,5 +3824,129 @@ mod tests {
             2,
             "queued items after cancellation must not start"
         );
+    }
+
+    fn test_runner(cache_dir: PathBuf, temp_dir: Option<PathBuf>) -> Restic {
+        Restic {
+            bin: PathBuf::from("/usr/bin/restic"),
+            password: "pw".to_owned(),
+            cache_dir,
+            drive_chunk_size: None,
+            temp_dir,
+            no_cache: false,
+        }
+    }
+
+    #[test]
+    fn prepare_command_sets_child_tmpdir_and_drops_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let temp_root = dir.path().join("restic-tmp");
+        ensure_private_dir(&temp_root).unwrap();
+        let pass = dir.path().join("pass");
+        let runner = test_runner(cache.clone(), Some(temp_root.clone()));
+
+        let child_tmp = {
+            let prep = runner.prepare_command("/repo", &pass, true).unwrap();
+            assert!(!prep.cmd.get_args().any(|a| a == "--no-cache"));
+            assert!(!cache.exists());
+            let tmp = prep
+                .cmd
+                .get_envs()
+                .find_map(|(k, v)| (k == OsStr::new("TMPDIR")).then(|| PathBuf::from(v.unwrap())))
+                .unwrap();
+            assert_eq!(tmp.parent(), Some(temp_root.as_path()));
+            assert_eq!(
+                fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert!(!pass.starts_with(&tmp));
+            tmp
+        };
+        assert!(!child_tmp.exists(), "child TMPDIR must be removed on drop");
+    }
+
+    #[test]
+    fn cache_guard_coordinates_locks_and_dry_run_no_cache() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        ensure_private_dir(&cache).unwrap();
+        let pass = dir.path().join("pass");
+        let runner = test_runner(cache.clone(), None);
+
+        // Exclusive lock held -> non-blocking shared acquisition falls back to --no-cache.
+        let excl = FileLock::try_exclusive(&cache.join(CACHE_LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        let prep_busy = runner.prepare_command("/repo", &pass, true).unwrap();
+        assert!(prep_busy.cmd.get_args().any(|a| a == "--no-cache"));
+        drop(excl);
+
+        // Symlinked lock file -> falls back to --no-cache safely.
+        let _ = fs::remove_file(cache.join(CACHE_LOCK_FILE));
+        let target_file = dir.path().join("target");
+        fs::write(&target_file, "").unwrap();
+        symlink(&target_file, cache.join(CACHE_LOCK_FILE)).unwrap();
+        assert!(runner.acquire_cache_guard().uses_no_cache());
+
+        // Dry-run with_no_cache() never creates .holo-cache.lock or sets TMPDIR.
+        let dry_cache = dir.path().join("dry-cache");
+        ensure_private_dir(&dry_cache).unwrap();
+        let dry_prep = test_runner(dry_cache.clone(), None)
+            .with_no_cache()
+            .prepare_command("/repo", &pass, true)
+            .unwrap();
+        assert!(dry_prep.cmd.get_args().any(|a| a == "--no-cache"));
+        assert!(!dry_cache.join(CACHE_LOCK_FILE).exists());
+        assert!(
+            dry_prep
+                .cmd
+                .get_envs()
+                .all(|(k, _)| k != OsStr::new("TMPDIR"))
+        );
+    }
+
+    #[test]
+    fn symlinked_cache_dir_with_trailing_slash_or_dot_stays_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("cache-link");
+        symlink(&target, &link).unwrap();
+
+        for raw in [
+            link.display().to_string(),
+            format!("{}/", link.display()),
+            format!("{}/.", link.display()),
+            format!("{}//./", link.display()),
+        ] {
+            let path = PathBuf::from(&raw);
+            assert!(!is_owned_real_dir(&path), "must reject {raw}");
+            assert!(ensure_private_dir(&path).is_err(), "must reject {raw}");
+            let guard = test_runner(path, None).acquire_cache_guard();
+            assert!(guard.uses_no_cache(), "must use --no-cache for {raw}");
+            assert!(!target.join(CACHE_LOCK_FILE).exists(), "locked via {raw}");
+        }
+    }
+
+    #[test]
+    fn repo_config_parses_version_and_id() {
+        let full: RepoConfig = serde_json::from_str(
+            r#"{"version":2,"id":"0123456789abcdef","chunker_polynomial":"1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            RepoConfig {
+                version: 2,
+                id: "0123456789abcdef".to_owned(),
+            }
+        );
+        let minimal: RepoConfig = serde_json::from_str(r#"{"version":2}"#).unwrap();
+        assert_eq!(minimal.id, "");
     }
 }
