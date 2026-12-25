@@ -259,10 +259,10 @@ pub(crate) fn build_serve_command(
         "--b2-hard-delete",
         rclone_repo_path,
     ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .process_group(0);
     rclone::apply_env(&mut cmd, drive_chunk_size);
     cmd
 }

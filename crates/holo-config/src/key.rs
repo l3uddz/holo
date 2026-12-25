@@ -354,19 +354,30 @@ fn is_valid_verify_rotate(raw: &str) -> bool {
 }
 
 fn is_valid_verify_percent(raw: &str) -> bool {
-    let syntax_ok = match raw.split_once('.') {
-        Some((int, frac)) => {
-            !int.is_empty()
-                && !frac.is_empty()
-                && int.bytes().all(|byte| byte.is_ascii_digit())
-                && frac.bytes().all(|byte| byte.is_ascii_digit())
-        }
-        None => !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()),
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((int, frac)) if !int.is_empty() && !frac.is_empty() => (int, frac),
+        None if !raw.is_empty() => (raw, ""),
+        Some(_) | None => return false,
     };
-    syntax_ok
+    if !int_part.bytes().all(|byte| byte.is_ascii_digit())
+        || !frac_part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let int_trimmed = int_part.trim_start_matches('0');
+    let has_nonzero_frac = frac_part.bytes().any(|byte| byte != b'0');
+    let in_exact_range = match int_trimmed {
+        "" => has_nonzero_frac,
+        _ => match int_trimmed.parse::<u16>() {
+            Ok(0..=99) => true,
+            Ok(100) => !has_nonzero_frac,
+            _ => false,
+        },
+    };
+    in_exact_range
         && raw
             .parse::<f64>()
-            .is_ok_and(|pct| pct.is_finite() && pct > 0.0 && pct <= 100.0)
+            .is_ok_and(|pct| pct.is_finite() && pct > 0.0)
 }
 
 fn is_valid_verify_size(value: &str) -> bool {
@@ -761,6 +772,7 @@ mod tests {
             "",
             "0%",
             "0.0%",
+            "100.000000000000001%",
             "100.1%",
             "101%",
             "-5%",

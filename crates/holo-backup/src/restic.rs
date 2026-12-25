@@ -1256,6 +1256,16 @@ impl Restic {
         let Some(_lock) = self.try_exclusive_cache_lock(config) else {
             return;
         };
+        let child_tmp = match self.create_host_temp_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                warn!(
+                    "restic cache cleanup skipped: {}",
+                    sanitize(config, None, &self.password, &format!("{err:#}"))
+                );
+                return;
+            }
+        };
         let mut cmd = Command::new(&self.bin);
         cmd.args(["cache", "--cleanup", "--no-size"])
             .stdin(Stdio::null())
@@ -1263,6 +1273,9 @@ impl Restic {
             .stderr(Stdio::piped())
             .process_group(0);
         isolate_env(&mut cmd, &self.cache_dir, None);
+        if let Some(dir) = &child_tmp {
+            cmd.env("TMPDIR", dir.path());
+        }
         match Self::run_captured(&mut cmd, Some(interrupt), None) {
             Ok(output) => self.report_cleanup_cache_output(config, &output),
             Err(err) if err.is::<Cancelled>() || interrupt.cancelled() => {
@@ -1273,6 +1286,7 @@ impl Restic {
                 sanitize(config, None, &self.password, &format!("{err:#}"))
             ),
         }
+        drop(child_tmp);
     }
 
     fn try_exclusive_cache_lock(&self, config: &Config) -> Option<FileLock> {

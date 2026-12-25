@@ -185,14 +185,24 @@ impl Create<'_> {
         )?;
         warn_leftover_local(self.config, leftover.as_deref());
         let restic = self.prepare_backup_restic(&target, interrupt)?;
+        let (restic, locked_temp) = if lock.is_some() {
+            let temp = interrupt.finish("backup", backup_run::prepare_temp_root())?;
+            (restic.with_temp_dir(temp.clone()), Some(temp))
+        } else {
+            (restic, None)
+        };
         let local_groups = self.check_missing_config(&restic, &target, &host_name, interrupt)?;
         let lock = match lock {
             Some(lock) => lock,
             None => BackupLock::take(self.config.path())?,
         };
-        crate::restic::ensure_private_dir(restic.cache_dir())?;
-        let temp_dir = interrupt.finish("backup", backup_run::prepare_temp_root())?;
-        let restic = restic.with_temp_dir(temp_dir.clone());
+        let (restic, temp_dir) = if let Some(temp) = locked_temp {
+            (restic, temp)
+        } else {
+            let temp = interrupt.finish("backup", backup_run::prepare_temp_root())?;
+            (restic.with_temp_dir(temp.clone()), temp)
+        };
+        let restic = self.prepare_backup_cache(restic);
         let (host, base, staged, manifest, resolved) =
             self.load_and_verify_plan(&restic, &target, &local_groups, interrupt)?;
         let existing_runs =
@@ -214,6 +224,24 @@ impl Create<'_> {
             temp_dir,
             was_pending,
         })
+    }
+
+    fn prepare_backup_cache(&self, restic: Restic) -> Restic {
+        match crate::restic::ensure_private_dir(restic.cache_dir()) {
+            Ok(()) => restic,
+            Err(err) => {
+                warn!(
+                    "persistent Restic cache unavailable, falling back to --no-cache: {}",
+                    crate::restic::sanitize(
+                        self.config,
+                        None,
+                        restic.password(),
+                        &format!("{err:#}")
+                    )
+                );
+                restic.with_no_cache()
+            }
+        }
     }
 
     fn recover_pending_stops(&self, interrupt: &Interrupt) -> Result<Option<BackupLock>> {
@@ -449,7 +477,7 @@ impl Create<'_> {
             interrupt.finish("backup", maint)?
         };
         let mut failed = done.app_failed || maint_failed;
-        if self.args.scheduled && !failed && !interrupt.cancelled() {
+        if self.args.scheduled && !failed {
             failed |= self.run_scheduled_verify(
                 target,
                 restic,

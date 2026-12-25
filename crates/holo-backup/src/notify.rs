@@ -274,7 +274,7 @@ pub(crate) enum VerifyScope {
 }
 
 impl VerifyScope {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Remote => "remote",

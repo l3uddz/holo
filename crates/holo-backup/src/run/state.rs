@@ -60,14 +60,46 @@ pub(crate) fn check_state_path(config: &Config) -> Result<()> {
 /// Persisted scheduled verification progress for one repository of a host.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VerifyState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
     pub repo_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
     pub last_date: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u16_lenient")]
     pub next_slice: Option<u16>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u16_lenient")]
     pub slice_total: Option<u16>,
+}
+
+/// Deserializes an optional string tolerantly so malformed values (for example
+/// an unquoted TOML date) reset to `None` instead of invalidating the entire
+/// `backup-state.toml` file.
+fn deserialize_opt_string_lenient<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<toml::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|val| match val {
+        toml::Value::String(s) => Some(s),
+        _ => None,
+    }))
+}
+
+/// Deserializes an optional `u16` tolerantly so negative, overflowing, or
+/// wrong-type slice values reset to `None` instead of invalidating the whole
+/// `backup-state.toml` file (and wiping unrelated host metadata or prune flags).
+fn deserialize_opt_u16_lenient<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<toml::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|val| match val {
+        toml::Value::Integer(n) => u16::try_from(n).ok(),
+        _ => None,
+    }))
 }
 
 /// Persisted last-healthy-run metadata and scheduled verification state for one
@@ -453,5 +485,52 @@ mod tests {
             next_slice: Some(next_slice),
             slice_total: Some(20),
         }
+    }
+
+    #[test]
+    fn invalid_slice_integers_reset_to_none_without_erasing_unrelated_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let path = state_path(&config);
+        fs::write(
+            &path,
+            "remote_prune_pending = true\n\
+             [hosts.other]\n\
+             run = \"20261201T030000Z\"\n\
+             stacks = true\n\
+             apps = [\"radarr\"]\n\
+             [hosts.nuc.local_verify]\n\
+             repo_id = \"bbbb\"\n\
+             last_date = 2026-12-19\n\
+             [hosts.nuc.remote_verify]\n\
+             repo_id = \"aaaa\"\n\
+             last_date = \"2026-12-19\"\n\
+             next_slice = -1\n\
+             slice_total = 99999\n",
+        )
+        .unwrap();
+
+        // mark_prune_pending reads and preserves existing remote flag and sibling host.
+        assert!(!mark_prune_pending(&config, false).unwrap());
+        assert!(is_prune_pending(&config, true));
+        assert_eq!(read_host(&config, "other").apps, vec!["radarr"]);
+        assert_eq!(
+            read_verify(&config, "nuc", false),
+            Some(VerifyState {
+                repo_id: Some("bbbb".to_owned()),
+                last_date: None,
+                next_slice: None,
+                slice_total: None,
+            })
+        );
+        assert_eq!(
+            read_verify(&config, "nuc", true),
+            Some(VerifyState {
+                repo_id: Some("aaaa".to_owned()),
+                last_date: Some("2026-12-19".to_owned()),
+                next_slice: None,
+                slice_total: None,
+            })
+        );
     }
 }

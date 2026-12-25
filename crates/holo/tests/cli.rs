@@ -9114,7 +9114,16 @@ fn config_validates_scheduled_verification_keys_and_exports_defaults() {
         .success()
         .stdout("14\n");
 
-    for bad_mode in ["0%", "101%", "rotate/1", "rotate/257", "0M", "500MiB", "5"] {
+    for bad_mode in [
+        "0%",
+        "100.000000000000001%",
+        "101%",
+        "rotate/1",
+        "rotate/257",
+        "0M",
+        "500MiB",
+        "5",
+    ] {
         fx.holo()
             .args(["config", "set", "backup_verify_data", bad_mode])
             .assert()

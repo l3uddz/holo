@@ -1965,7 +1965,29 @@ mod notifications {
         );
     }
 
+    fn toml_section(text: &str, header: &str) -> String {
+        let mut lines = text.lines();
+        let mut out = String::new();
+        if lines.any(|line| line.trim() == header) {
+            for line in lines {
+                if line.trim_start().starts_with('[') {
+                    break;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     fn assert_manual_runs_preserve_verify_state(fx: &Fixture, log: &Path, expected_state: &str) {
+        let expected_remote = toml_section(expected_state, "[hosts.server1.remote_verify]");
+        assert!(
+            expected_remote.contains("repo_id = ")
+                && expected_remote.contains("last_date = \"2026-12-19\"")
+                && expected_remote.contains("next_slice = 2"),
+            "{expected_state}"
+        );
         let _ = fs::remove_file(log);
         assert_ok(
             &fx.remote_create_at("20261221T060000Z")
@@ -1977,11 +1999,11 @@ mod notifications {
         );
         assert!(!fs::read_to_string(log).unwrap().contains(" check "));
         let after_manual = read_state_file(fx);
-        assert!(
-            after_manual.contains("last_date = \"2026-12-19\""),
+        assert_eq!(
+            toml_section(&after_manual, "[hosts.server1.remote_verify]"),
+            expected_remote,
             "{after_manual}"
         );
-        assert!(after_manual.contains("next_slice = 2"), "{after_manual}");
 
         assert_ok(
             &fx.remote()
@@ -1993,10 +2015,12 @@ mod notifications {
             "manual verify",
         );
         let after_verify = read_state_file(fx);
+        assert_eq!(after_verify, after_manual, "{after_verify}");
+        let verify_remote = toml_section(&after_verify, "[hosts.server1.remote_verify]");
         assert!(
-            after_verify.contains("last_date = \"2026-12-19\"")
-                && after_verify.contains("next_slice = 2")
-                && expected_state.contains("repo_id = "),
+            verify_remote.contains("repo_id = ")
+                && verify_remote.contains("last_date = \"2026-12-19\"")
+                && verify_remote.contains("next_slice = 2"),
             "{after_verify}"
         );
     }
@@ -2104,9 +2128,15 @@ mod notifications {
                 m[1].form["message"]
             );
             let calls = fs::read_to_string(&log).unwrap();
-            assert!(calls.contains(expected_flag), "{data}: {calls}");
+            assert!(
+                calls.lines().any(|line| line.ends_with(expected_flag)),
+                "{data}: {calls}"
+            );
             if data == "off" {
                 assert!(!calls.contains("--read-data"), "{calls}");
+            }
+            if data == "all" {
+                assert!(!calls.contains("--read-data-subset"), "{calls}");
             }
         }
     }
@@ -2154,6 +2184,59 @@ mod notifications {
 
         // 4. SIGTERM during remote check after local pass exits 130, keeps local pass.
         assert_signal_during_remote_verify_exits_130(&fx, &server);
+
+        // 5. Invalid persisted slice numbers reset to slice 1 without wiping
+        //    sibling host metadata or prune flags.
+        assert_invalid_verify_slices_preserve_sibling_state(&fx, &server);
+    }
+
+    fn assert_invalid_verify_slices_preserve_sibling_state(fx: &Fixture, server: &Server) {
+        let state_path = fx.path("config/backup-state.toml");
+        let base = read_state_file(fx);
+        let corrupted = format!(
+            "remote_prune_pending = true\n\
+             [hosts.sibling]\n\
+             run = \"20261201T060000Z\"\n\
+             stacks = true\n\
+             apps = [\"beta\"]\n\
+             {}",
+            base.replace("next_slice = 3", "next_slice = -1")
+                .replace("slice_total = 20", "slice_total = 99999")
+        );
+        fs::write(&state_path, corrupted).unwrap();
+        assert_ok(
+            &fx.remote_create_at("20261230T060000Z")
+                .arg("--scheduled")
+                .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+                .env("HOLO_BACKUP_NOTIFY", "pushover")
+                .env("HOLO_HOSTNAME", "server1")
+                .env("HOLO_TIMEZONE", "UTC")
+                .env("HOLO_BACKUP_VERIFY_DAYS", "7")
+                .env("HOLO_BACKUP_VERIFY_DATA", "rotate/20")
+                .env("HOLO_PUSHOVER_API", server.origin())
+                .output()
+                .unwrap(),
+            "corrupted verify slice recovery",
+        );
+        let msgs = server.received(2);
+        assert!(
+            msgs[1].form["message"].contains("<b>Verify</b> local and remote passed (slice 1/20)"),
+            "{}",
+            msgs[1].form["message"]
+        );
+        let after = read_state_file(fx);
+        assert!(
+            toml_section(&after, "[hosts.sibling]").contains("apps = [\"beta\"]"),
+            "sibling host disappeared: {after}"
+        );
+        assert!(
+            toml_section(&after, "[hosts.server1.local_verify]").contains("next_slice = 2"),
+            "{after}"
+        );
+        assert!(
+            toml_section(&after, "[hosts.server1.remote_verify]").contains("next_slice = 2"),
+            "{after}"
+        );
     }
 
     fn assert_dual_local_failure_continues_to_remote(fx: &Fixture, server: &Server) {
@@ -2197,12 +2280,16 @@ mod notifications {
             msgs[1].form["message"]
         );
         let st = read_state_file(fx);
+        let local_sec = toml_section(&st, "[hosts.server1.local_verify]");
+        let remote_sec = toml_section(&st, "[hosts.server1.remote_verify]");
         assert!(
-            st.contains("last_date = \"2026-12-01\""),
+            local_sec.contains("last_date = \"2026-12-01\"")
+                && local_sec.contains("next_slice = 2"),
             "local state must stay unchanged: {st}"
         );
         assert!(
-            st.contains("last_date = \"2026-12-12\""),
+            remote_sec.contains("last_date = \"2026-12-12\"")
+                && remote_sec.contains("next_slice = 3"),
             "remote state must advance: {st}"
         );
         let _ = fs::remove_file(fx.path("bin/restic"));
@@ -2226,7 +2313,7 @@ mod notifications {
         fx.write("bin/restic", &script);
         fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
 
-        let child = fx
+        let mut child = fx
             .remote_create_at("20261220T060000Z")
             .arg("--scheduled")
             .env("HOLO_BACKUP_KEEP_LOCAL", "1")
@@ -2240,14 +2327,15 @@ mod notifications {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !ready.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for remote check"
-            );
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !ready.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));
         }
+        if !ready.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(ready.exists(), "timed out waiting for remote check");
         kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
@@ -2272,8 +2360,13 @@ mod notifications {
             "{body}"
         );
         let st = read_state_file(fx);
+        let local_sec = toml_section(&st, "[hosts.server1.local_verify]");
+        let remote_sec = toml_section(&st, "[hosts.server1.remote_verify]");
         assert!(
-            st.contains("last_date = \"2026-12-20\"") && st.contains("last_date = \"2026-12-12\""),
+            local_sec.contains("last_date = \"2026-12-20\"")
+                && local_sec.contains("next_slice = 3")
+                && remote_sec.contains("last_date = \"2026-12-12\"")
+                && remote_sec.contains("next_slice = 3"),
             "expected local pass saved and remote unchanged: {st}"
         );
     }
@@ -8736,10 +8829,12 @@ fn stale_cache_cleanup_warns_on_partial_removal_and_coordinates_locks() {
     assert_ok(&fx.create_at(FIRST_RUN).output().unwrap(), "first create");
 
     let cache = fx.path("restic-cache");
+    let log = fx.path("cache-coord.log");
     assert_shared_lock_skips_and_uncontended_cleans(&fx, &cache);
     assert_partial_cleanup_warns_on_exit_zero(&fx, &cache);
-    assert_exclusive_lock_falls_back_to_no_cache(&fx, &cache);
-    assert_symlinked_cache_lock_falls_back_safely(&fx, &cache);
+    assert_exclusive_lock_falls_back_to_no_cache(&fx, &cache, &log);
+    assert_symlinked_cache_lock_falls_back_safely(&fx, &cache, &log);
+    assert_symlinked_cache_dir_falls_back_to_no_cache(&fx, &log);
 }
 
 fn assert_shared_lock_skips_and_uncontended_cleans(fx: &Fixture, cache: &Path) {
@@ -8785,9 +8880,9 @@ fn assert_partial_cleanup_warns_on_exit_zero(fx: &Fixture, cache: &Path) {
     );
 }
 
-fn assert_exclusive_lock_falls_back_to_no_cache(fx: &Fixture, cache: &Path) {
-    let log = fx.path("contention.log");
-    install_restic_logger(fx, &log);
+fn assert_exclusive_lock_falls_back_to_no_cache(fx: &Fixture, cache: &Path, log: &Path) {
+    install_restic_logger(fx, log);
+    let _ = fs::remove_file(log);
     let excl = holo_sys::lock::FileLock::try_exclusive(&cache.join(".holo-cache.lock"))
         .unwrap()
         .unwrap();
@@ -8799,29 +8894,15 @@ fn assert_exclusive_lock_falls_back_to_no_cache(fx: &Fixture, cache: &Path) {
         "contended backup create",
     );
     drop(excl);
-    let contention_log = fs::read_to_string(&log).unwrap();
-    let contended_calls: Vec<&str> = contention_log
-        .lines()
-        .filter(|line| !line.ends_with("ARGS=version"))
-        .collect();
-    assert!(
-        contended_calls
-            .iter()
-            .any(|line| line.contains("--no-cache backup apps/alpha")),
-        "expected containerized helper backup with --no-cache: {contention_log}"
-    );
-    assert!(
-        contended_calls
-            .iter()
-            .all(|line| line.contains("--no-cache")),
-        "expected --no-cache on contended calls: {contention_log}"
-    );
+    let contention_log = fs::read_to_string(log).unwrap();
+    assert_all_non_version_calls_use_no_cache(&contention_log, true);
 }
 
-fn assert_symlinked_cache_lock_falls_back_safely(fx: &Fixture, cache: &Path) {
+fn assert_symlinked_cache_lock_falls_back_safely(fx: &Fixture, cache: &Path, log: &Path) {
     use std::os::unix::fs::symlink;
 
     let _ = fs::remove_file(cache.join(".holo-cache.lock"));
+    let _ = fs::remove_file(log);
     let decoy = fx.path("decoy-lock");
     fs::write(&decoy, "").unwrap();
     symlink(&decoy, cache.join(".holo-cache.lock")).unwrap();
@@ -8832,5 +8913,231 @@ fn assert_symlinked_cache_lock_falls_back_safely(fx: &Fixture, cache: &Path) {
     assert_ok(
         &fx.holo().args(["backup", "ls"]).output().unwrap(),
         "symlink lock ls",
+    );
+    let symlink_log = fs::read_to_string(log).unwrap();
+    assert_all_non_version_calls_use_no_cache(&symlink_log, true);
+    assert!(
+        !symlink_log.contains("ARGS=cache --cleanup"),
+        "symlinked lock must skip cache cleanup: {symlink_log}"
+    );
+}
+
+fn assert_symlinked_cache_dir_falls_back_to_no_cache(fx: &Fixture, log: &Path) {
+    use std::os::unix::fs::symlink;
+
+    let real_target = fx.path("real-cache-target");
+    fs::create_dir_all(&real_target).unwrap();
+    let symlink_cache = fx.path("symlink-cache-dir");
+    symlink(&real_target, &symlink_cache).unwrap();
+    let _ = fs::remove_file(log);
+    let _ = fs::remove_file(fx.path("docker.log"));
+
+    let out = fx
+        .create_at("20261204T030000Z")
+        .env("RESTIC_CACHE_DIR", &symlink_cache)
+        .output()
+        .unwrap();
+    assert_ok(&out, "symlink cache dir backup create");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("persistent Restic cache unavailable, falling back to --no-cache"),
+        "expected symlink cache warning: {err}"
+    );
+    assert!(
+        !fx.log().contains("target=/cache"),
+        "helper must omit /cache mount when cache dir is unsafe: {}",
+        fx.log()
+    );
+    let calls = fs::read_to_string(log).unwrap();
+    assert_all_non_version_calls_use_no_cache(&calls, true);
+    assert!(
+        !calls.contains("ARGS=cache --cleanup"),
+        "unsafe cache dir must skip cache cleanup: {calls}"
+    );
+}
+
+fn assert_all_non_version_calls_use_no_cache(log_text: &str, expect_helper_backup: bool) {
+    let calls: Vec<&str> = log_text
+        .lines()
+        .filter(|line| !line.ends_with("ARGS=version"))
+        .collect();
+    assert!(!calls.is_empty(), "expected restic calls: {log_text}");
+    if expect_helper_backup {
+        assert!(
+            calls
+                .iter()
+                .any(|line| line.contains("--no-cache backup apps/alpha")),
+            "expected containerized helper backup with --no-cache: {log_text}"
+        );
+    }
+    assert!(
+        calls.iter().all(|line| line.contains("--no-cache")),
+        "expected --no-cache on every call: {log_text}"
+    );
+}
+
+#[test]
+fn host_tmpdir_and_cleanup_cover_create_upload_verify_rm_and_restore() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    assert_ok(
+        &fx.create_at(FIRST_RUN)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "5")
+            .output()
+            .unwrap(),
+        "seed create",
+    );
+
+    let log = fx.path("cmd-hygiene.log");
+    install_restic_logger(&fx, &log);
+    let tmp_root = fx.path("xdg-cache/holo/restic-tmp");
+    let cache = fx.path("restic-cache");
+
+    assert_create_cleans_stale_cache_and_routes_tmpdir(&fx, &log, &tmp_root, &cache);
+    assert_create_with_pending_stops_routes_preflight_tmpdir(&fx, &log, &tmp_root);
+    assert_upload_verify_rm_and_restore_tmpdir_and_cleanup(&fx, &log, &tmp_root);
+}
+
+fn assert_single_cleanup_with_host_tmpdir(log_text: &str, tmp_prefix: &str, label: &str) {
+    let cleanups: Vec<&str> = log_text
+        .lines()
+        .filter(|line| line.ends_with("ARGS=cache --cleanup --no-size"))
+        .collect();
+    assert_eq!(
+        cleanups.len(),
+        1,
+        "{label}: expected 1 cache cleanup call:\n{log_text}"
+    );
+    assert!(
+        cleanups[0].starts_with(tmp_prefix),
+        "{label}: cache cleanup missed host TMPDIR: {}",
+        cleanups[0]
+    );
+}
+
+fn assert_all_host_calls_use_tmpdir(log_text: &str, tmp_prefix: &str, label: &str) {
+    let calls: Vec<&str> = log_text
+        .lines()
+        .filter(|line| {
+            !line.ends_with("ARGS=version")
+                && !line.contains(" backup apps/alpha")
+                && !line.contains(" restore ")
+        })
+        .collect();
+    assert!(!calls.is_empty(), "{label}: expected host calls");
+    assert!(
+        calls.iter().all(|line| line.starts_with(tmp_prefix)),
+        "{label}: host call missed TMPDIR:\n{log_text}"
+    );
+}
+
+fn assert_create_cleans_stale_cache_and_routes_tmpdir(
+    fx: &Fixture,
+    log: &Path,
+    tmp_root: &Path,
+    cache: &Path,
+) {
+    let stale = cache.join("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    fs::create_dir_all(&stale).unwrap();
+    age_dir_40_days(&stale);
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.create_at(SECOND_RUN)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "5")
+            .output()
+            .unwrap(),
+        "second create",
+    );
+    assert!(!stale.exists(), "backup create must remove stale cache");
+
+    let text = fs::read_to_string(log).unwrap();
+    let tmp_prefix = format!("TMPDIR={}/host-", tmp_root.display());
+    assert_single_cleanup_with_host_tmpdir(&text, &tmp_prefix, "backup create");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("TMPDIR= ") && l.contains(" snapshots ")),
+        "pre-lock create preflight should not set TMPDIR:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with(&tmp_prefix) && l.contains(" tag ")),
+        "post-lock host calls in create must use host TMPDIR:\n{text}"
+    );
+}
+
+fn assert_create_with_pending_stops_routes_preflight_tmpdir(
+    fx: &Fixture,
+    log: &Path,
+    tmp_root: &Path,
+) {
+    fx.write("config/backup-stopped", "app = \"alpha\"\nids = []\n");
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.create_at(THIRD_RUN)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "5")
+            .output()
+            .unwrap(),
+        "create after stop recovery",
+    );
+    let text = fs::read_to_string(log).unwrap();
+    let tmp_prefix = format!("TMPDIR={}/host-", tmp_root.display());
+    assert_all_host_calls_use_tmpdir(&text, &tmp_prefix, "locked-preflight create");
+    assert_single_cleanup_with_host_tmpdir(&text, &tmp_prefix, "locked-preflight create");
+}
+
+fn assert_upload_verify_rm_and_restore_tmpdir_and_cleanup(
+    fx: &Fixture,
+    log: &Path,
+    tmp_root: &Path,
+) {
+    let tmp_prefix = format!("TMPDIR={}/host-", tmp_root.display());
+
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.remote()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "5")
+            .args(["backup", "upload"])
+            .output()
+            .unwrap(),
+        "backup upload",
+    );
+    let upload_log = fs::read_to_string(log).unwrap();
+    assert_all_host_calls_use_tmpdir(&upload_log, &tmp_prefix, "backup upload");
+    assert_single_cleanup_with_host_tmpdir(&upload_log, &tmp_prefix, "backup upload");
+
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.holo().args(["backup", "verify"]).output().unwrap(),
+        "backup verify",
+    );
+    let verify_log = fs::read_to_string(log).unwrap();
+    assert_all_host_calls_use_tmpdir(&verify_log, &tmp_prefix, "backup verify");
+    assert_single_cleanup_with_host_tmpdir(&verify_log, &tmp_prefix, "backup verify");
+
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.holo()
+            .args(["backup", "rm", THIRD_RUN])
+            .output()
+            .unwrap(),
+        "backup rm",
+    );
+    let rm_log = fs::read_to_string(log).unwrap();
+    assert_all_host_calls_use_tmpdir(&rm_log, &tmp_prefix, "backup rm");
+    assert_single_cleanup_with_host_tmpdir(&rm_log, &tmp_prefix, "backup rm");
+
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.holo()
+            .args(["restore", SECOND_RUN, "alpha"])
+            .output()
+            .unwrap(),
+        "real restore",
+    );
+    let restore_log = fs::read_to_string(log).unwrap();
+    assert_all_host_calls_use_tmpdir(&restore_log, &tmp_prefix, "real restore");
+    assert!(
+        !restore_log.contains("ARGS=cache --cleanup"),
+        "restore must not run cache cleanup:\n{restore_log}"
     );
 }

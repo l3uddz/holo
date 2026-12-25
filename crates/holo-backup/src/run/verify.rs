@@ -153,7 +153,7 @@ impl VerifyRun<'_> {
         mut summary: Option<&mut Summary>,
     ) -> Result<bool> {
         let is_remote = scope == VerifyScope::Remote;
-        let scope_name = scope_label(scope);
+        let scope_name = scope.as_str();
         let repo_arg = target.restic_arg();
         let Some(repo_id) = self.read_repo_id(scope, &repo_arg, summary.as_deref_mut())? else {
             return Ok(true);
@@ -187,21 +187,15 @@ impl VerifyRun<'_> {
         repo_arg: &str,
         summary: Option<&mut Summary>,
     ) -> Result<Option<String>> {
-        let scope_name = scope_label(scope);
         match self.params.restic.repo_config(
             self.params.config,
             repo_arg,
             Some(self.params.interrupt),
         ) {
             Ok(Some(cfg)) if !cfg.id.is_empty() => Ok(Some(cfg.id)),
-            Ok(_) => {
-                warn!(
-                    "{scope_name} backup repository verification failed: repository config is missing an ID"
-                );
-                if let Some(sum) = summary {
-                    sum.record_verify(scope, false, fallback_mode_label(self.mode));
-                }
-                Ok(None)
+            Ok(None) => Ok(self.record_id_failure(scope, "repository does not exist", summary)),
+            Ok(Some(_)) => {
+                Ok(self.record_id_failure(scope, "repository config is missing an ID", summary))
             }
             Err(err) if err.is::<Cancelled>() || self.params.interrupt.cancelled() => Err(err),
             Err(err) => {
@@ -211,13 +205,25 @@ impl VerifyRun<'_> {
                     self.params.restic.password(),
                     &format!("{err:#}"),
                 );
-                warn!("{scope_name} backup repository verification failed: {msg}");
-                if let Some(sum) = summary {
-                    sum.record_verify(scope, false, fallback_mode_label(self.mode));
-                }
-                Ok(None)
+                Ok(self.record_id_failure(scope, &msg, summary))
             }
         }
+    }
+
+    fn record_id_failure(
+        &self,
+        scope: VerifyScope,
+        reason: &str,
+        summary: Option<&mut Summary>,
+    ) -> Option<String> {
+        warn!(
+            "{} backup repository verification failed: {reason}",
+            scope.as_str()
+        );
+        if let Some(sum) = summary {
+            sum.record_verify(scope, false, fallback_mode_label(self.mode));
+        }
+        None
     }
 
     fn record_check_outcome(
@@ -227,7 +233,7 @@ impl VerifyRun<'_> {
         result: Result<()>,
         summary: Option<&mut Summary>,
     ) -> Result<bool> {
-        let scope_name = scope_label(scope);
+        let scope_name = scope.as_str();
         match result {
             Ok(()) => {
                 if self.params.interrupt.cancelled() {
@@ -266,13 +272,6 @@ impl VerifyRun<'_> {
                 Ok(true)
             }
         }
-    }
-}
-
-const fn scope_label(scope: VerifyScope) -> &'static str {
-    match scope {
-        VerifyScope::Local => "local",
-        VerifyScope::Remote => "remote",
     }
 }
 
