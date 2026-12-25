@@ -252,12 +252,19 @@ pub(crate) fn runtime_temp_dir(prefix: &str) -> Result<TempDir> {
     builder.tempdir().context("create private temporary folder")
 }
 
+/// Normalizes trailing separators and `.` components so `symlink_metadata`
+/// inspects the directory entry itself rather than resolving a symlinked leaf.
+pub(crate) fn normalize_dir_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 fn is_owned_dir(path: &Path) -> bool {
     path.is_absolute() && is_owned_real_dir(path)
 }
 
 fn is_owned_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
+    let normalized = normalize_dir_path(path);
+    fs::symlink_metadata(&normalized).is_ok_and(|meta| {
         meta.file_type().is_dir() && meta.uid() == rustix::process::geteuid().as_raw()
     })
 }
@@ -1187,7 +1194,7 @@ impl Restic {
     /// containers will be used (call [`Self::ensure_static`] before helper runs).
     pub(crate) fn prepare(
         config: &Config,
-        cache_dir: PathBuf,
+        cache_dir: impl AsRef<Path>,
         drive_chunk_size: Option<&'static str>,
         cancel: Option<&CancelHandle>,
     ) -> Result<Self> {
@@ -1197,7 +1204,7 @@ impl Restic {
         Ok(Self {
             bin,
             password,
-            cache_dir,
+            cache_dir: normalize_dir_path(cache_dir.as_ref()),
             drive_chunk_size,
             temp_dir: None,
             no_cache: false,
@@ -1233,12 +1240,13 @@ impl Restic {
         if self.no_cache {
             return CacheGuard::NoCache;
         }
-        match fs::symlink_metadata(&self.cache_dir) {
+        let cache_dir = normalize_dir_path(&self.cache_dir);
+        match fs::symlink_metadata(&cache_dir) {
             Ok(meta)
                 if meta.file_type().is_dir()
                     && meta.uid() == rustix::process::geteuid().as_raw() =>
             {
-                try_shared_cache_lock(&self.cache_dir)
+                try_shared_cache_lock(&cache_dir)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => CacheGuard::Uncreated,
             Ok(_) | Err(_) => CacheGuard::NoCache,
@@ -2674,15 +2682,16 @@ fn select_primary_line(lines: &[String]) -> &str {
 /// (creating parent directories if needed and tightening loose permissions on
 /// existing user-owned directories).
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let dir = normalize_dir_path(dir);
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create parent of {}", dir.display()))?;
     }
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let meta =
-                fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+                fs::symlink_metadata(&dir).with_context(|| format!("inspect {}", dir.display()))?;
             ensure!(
                 meta.file_type().is_dir(),
                 "{} must be a real directory",
@@ -2697,7 +2706,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
             );
             let mode = meta.permissions().mode() & 0o7777;
             if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
                     .with_context(|| format!("set mode 0700 on {}", dir.display()))?;
             }
             Ok(())
@@ -3897,6 +3906,31 @@ mod tests {
                 .get_envs()
                 .all(|(k, _)| k != OsStr::new("TMPDIR"))
         );
+    }
+
+    #[test]
+    fn symlinked_cache_dir_with_trailing_slash_or_dot_stays_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("cache-link");
+        symlink(&target, &link).unwrap();
+
+        for raw in [
+            link.display().to_string(),
+            format!("{}/", link.display()),
+            format!("{}/.", link.display()),
+            format!("{}//./", link.display()),
+        ] {
+            let path = PathBuf::from(&raw);
+            assert!(!is_owned_real_dir(&path), "must reject {raw}");
+            assert!(ensure_private_dir(&path).is_err(), "must reject {raw}");
+            let guard = test_runner(path, None).acquire_cache_guard();
+            assert!(guard.uses_no_cache(), "must use --no-cache for {raw}");
+            assert!(!target.join(CACHE_LOCK_FILE).exists(), "locked via {raw}");
+        }
     }
 
     #[test]

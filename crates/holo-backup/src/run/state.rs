@@ -58,48 +58,46 @@ pub(crate) fn check_state_path(config: &Config) -> Result<()> {
 }
 
 /// Persisted scheduled verification progress for one repository of a host.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct VerifyState {
-    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
     pub repo_id: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
     pub last_date: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_u16_lenient")]
     pub next_slice: Option<u16>,
-    #[serde(default, deserialize_with = "deserialize_opt_u16_lenient")]
     pub slice_total: Option<u16>,
 }
 
-/// Deserializes an optional string tolerantly so malformed values (for example
-/// an unquoted TOML date) reset to `None` instead of invalidating the entire
-/// `backup-state.toml` file.
-fn deserialize_opt_string_lenient<'de, D>(
+/// Deserializes an optional [`VerifyState`] tolerantly so non-table records
+/// (such as `local_verify = "bad"`) or malformed individual fields (such as
+/// negative/overflowing slices or unquoted dates) reset cleanly without
+/// invalidating the whole `backup-state.toml` file and erasing unrelated state.
+fn deserialize_opt_verify_lenient<'de, D>(
     deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
+) -> std::result::Result<Option<VerifyState>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<toml::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|val| match val {
-        toml::Value::String(s) => Some(s),
+    Ok(match value {
+        Some(toml::Value::Table(table)) => Some(VerifyState {
+            repo_id: table
+                .get("repo_id")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned),
+            last_date: table
+                .get("last_date")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned),
+            next_slice: table
+                .get("next_slice")
+                .and_then(toml::Value::as_integer)
+                .and_then(|n| u16::try_from(n).ok()),
+            slice_total: table
+                .get("slice_total")
+                .and_then(toml::Value::as_integer)
+                .and_then(|n| u16::try_from(n).ok()),
+        }),
         _ => None,
-    }))
-}
-
-/// Deserializes an optional `u16` tolerantly so negative, overflowing, or
-/// wrong-type slice values reset to `None` instead of invalidating the whole
-/// `backup-state.toml` file (and wiping unrelated host metadata or prune flags).
-fn deserialize_opt_u16_lenient<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<u16>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<toml::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|val| match val {
-        toml::Value::Integer(n) => u16::try_from(n).ok(),
-        _ => None,
-    }))
+    })
 }
 
 /// Persisted last-healthy-run metadata and scheduled verification state for one
@@ -112,9 +110,9 @@ pub(crate) struct HostState {
     pub stacks: bool,
     #[serde(default)]
     pub apps: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_verify_lenient")]
     pub local_verify: Option<VerifyState>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_verify_lenient")]
     pub remote_verify: Option<VerifyState>,
 }
 
@@ -532,5 +530,34 @@ mod tests {
                 slice_total: None,
             })
         );
+    }
+
+    #[test]
+    fn non_table_verify_records_reset_to_none_without_erasing_unrelated_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let path = state_path(&config);
+        fs::write(
+            &path,
+            "remote_prune_pending = true\n\
+             [hosts.other]\n\
+             run = \"20261201T030000Z\"\n\
+             stacks = true\n\
+             apps = [\"radarr\"]\n\
+             [hosts.nuc]\n\
+             run = \"20261219T030000Z\"\n\
+             stacks = true\n\
+             apps = [\"plex\"]\n\
+             local_verify = \"bad\"\n\
+             remote_verify = [1, 2]\n",
+        )
+        .unwrap();
+
+        assert!(!mark_prune_pending(&config, false).unwrap());
+        assert!(is_prune_pending(&config, true));
+        assert_eq!(read_host(&config, "other").apps, vec!["radarr"]);
+        assert_eq!(read_host(&config, "nuc").apps, vec!["plex"]);
+        assert_eq!(read_verify(&config, "nuc", false), None);
+        assert_eq!(read_verify(&config, "nuc", true), None);
     }
 }

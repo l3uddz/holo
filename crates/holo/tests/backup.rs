@@ -2237,6 +2237,37 @@ mod notifications {
             toml_section(&after, "[hosts.server1.remote_verify]").contains("next_slice = 2"),
             "{after}"
         );
+
+        // Non-table verify record (`local_verify = "bad"`) must also preserve
+        // sibling host metadata and `remote_prune_pending = true` across prune.
+        fs::write(
+            &state_path,
+            "remote_prune_pending = true\n\
+             [hosts.sibling]\n\
+             run = \"20261201T060000Z\"\n\
+             stacks = true\n\
+             apps = [\"beta\"]\n\
+             [hosts.server1]\n\
+             run = \"20261230T060000Z\"\n\
+             stacks = true\n\
+             apps = [\"alpha\"]\n\
+             local_verify = \"bad\"\n",
+        )
+        .unwrap();
+        assert_ok(
+            &fx.holo()
+                .env("HOLO_HOSTNAME", "server1")
+                .args(["backup", "prune"])
+                .output()
+                .unwrap(),
+            "local prune with non-table verify record",
+        );
+        let after_prune = read_state_file(fx);
+        assert!(
+            after_prune.contains("remote_prune_pending = true")
+                && toml_section(&after_prune, "[hosts.sibling]").contains("apps = [\"beta\"]"),
+            "non-table verify record erased unrelated state: {after_prune}"
+        );
     }
 
     fn assert_dual_local_failure_continues_to_remote(fx: &Fixture, server: &Server) {
@@ -8926,15 +8957,46 @@ fn assert_symlinked_cache_dir_falls_back_to_no_cache(fx: &Fixture, log: &Path) {
     use std::os::unix::fs::symlink;
 
     let real_target = fx.path("real-cache-target");
-    fs::create_dir_all(&real_target).unwrap();
+    let stale_in_target =
+        real_target.join("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    fs::create_dir_all(&stale_in_target).unwrap();
+    age_dir_40_days(&stale_in_target);
     let symlink_cache = fx.path("symlink-cache-dir");
     symlink(&real_target, &symlink_cache).unwrap();
+
+    for suffix in ["", "/", "/."] {
+        let env_val = format!("{}{suffix}", symlink_cache.display());
+        let _ = fs::remove_file(log);
+        assert_ok(
+            &fx.holo()
+                .env("RESTIC_CACHE_DIR", &env_val)
+                .args(["backup", "verify"])
+                .output()
+                .unwrap(),
+            &format!("symlink cache verify ({suffix})"),
+        );
+        let verify_calls = fs::read_to_string(log).unwrap();
+        assert_all_non_version_calls_use_no_cache(&verify_calls, false);
+        assert!(
+            !verify_calls.contains("ARGS=cache --cleanup"),
+            "symlinked cache ({env_val}) must skip cleanup: {verify_calls}"
+        );
+        assert!(
+            !real_target.join(".holo-cache.lock").exists(),
+            "symlinked cache ({env_val}) must not create lock in target"
+        );
+        assert!(
+            stale_in_target.exists(),
+            "symlinked cache ({env_val}) must not delete stale dir in target"
+        );
+    }
+
+    let trailing_dot = format!("{}/.", symlink_cache.display());
     let _ = fs::remove_file(log);
     let _ = fs::remove_file(fx.path("docker.log"));
-
     let out = fx
         .create_at("20261204T030000Z")
-        .env("RESTIC_CACHE_DIR", &symlink_cache)
+        .env("RESTIC_CACHE_DIR", &trailing_dot)
         .output()
         .unwrap();
     assert_ok(&out, "symlink cache dir backup create");
@@ -8954,6 +9016,7 @@ fn assert_symlinked_cache_dir_falls_back_to_no_cache(fx: &Fixture, log: &Path) {
         !calls.contains("ARGS=cache --cleanup"),
         "unsafe cache dir must skip cache cleanup: {calls}"
     );
+    assert!(stale_in_target.exists());
 }
 
 fn assert_all_non_version_calls_use_no_cache(log_text: &str, expect_helper_backup: bool) {

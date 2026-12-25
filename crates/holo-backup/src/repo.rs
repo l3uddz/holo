@@ -226,7 +226,7 @@ pub(crate) fn remote_repo(config: &Config, host: &str) -> Result<RepoTarget> {
 /// `$XDG_CACHE_HOME/holo/restic`, else `$HOME/.cache/holo/restic`).
 pub(crate) fn cache_dir() -> PathBuf {
     if let Some(custom) = env::var_os("RESTIC_CACHE_DIR").filter(|val| !val.is_empty()) {
-        return PathBuf::from(custom);
+        return crate::restic::normalize_dir_path(Path::new(&custom));
     }
     xdg::cache_home(|name| env::var_os(name))
         .unwrap_or_else(env::temp_dir)
