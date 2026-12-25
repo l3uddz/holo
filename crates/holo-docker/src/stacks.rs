@@ -1,6 +1,5 @@
 //! `holo stack`: register Docker stacks so commands can target them by name.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -75,10 +74,10 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
         StackCommand::New { name } => new_stack(&mut config, name),
         StackCommand::Add { target, name } => add(&mut config, target, name.as_deref()),
         StackCommand::Ls { json: true } => {
-            holo_config::write_stacks_json(&config, &mut io::stdout().lock())
+            holo_config::write_stacks_json(&config, &mut holo_log::stdout())
         }
         StackCommand::Ls { json: false } => {
-            holo_config::write_stacks(&config, &mut io::stdout().lock())
+            holo_config::write_stacks(&config, &mut holo_log::stdout())
         }
         StackCommand::Rm { name } => remove(&mut config, name),
         StackCommand::Enable { name } => set_enabled(&config, name, true),

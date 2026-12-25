@@ -59,7 +59,7 @@ pub(crate) fn show(
     let _archived_mask = holo_log::mask_secrets(extra_secrets.clone());
     let mask = |text: &str| mask_with_secrets(config, restic.password(), &extra_secrets, text);
 
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     let res = if json {
         write_run_json(&mut out, &group.time, &manifest, mask)
     } else {

@@ -57,11 +57,11 @@ pub fn run(args: &SystemArgs, config: &Config) -> Result<ExitCode> {
     match &args.command {
         SystemCommand::Btrfs(btrfs) => match &btrfs.command {
             BtrfsCommand::Status { json } => {
-                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock(), *json)?;
+                btrfs::status(&config.data_dir(), &mut holo_log::stdout(), *json)?;
                 Ok(ExitCode::SUCCESS)
             }
             BtrfsCommand::Nocow(nocow) => btrfs_nocow::run(nocow, config),
         },
-        SystemCommand::Doctor { json } => doctor::run(config, &mut std::io::stdout().lock(), *json),
+        SystemCommand::Doctor { json } => doctor::run(config, &mut holo_log::stdout(), *json),
     }
 }

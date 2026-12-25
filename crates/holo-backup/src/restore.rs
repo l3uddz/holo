@@ -6,6 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
@@ -306,22 +307,19 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     }
     let _lock = BackupLock::take(config.path())?;
     let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
-    let interrupt = if args.dry_run {
-        crate::run::prepare(config, &env_pass, true)?;
-        None
-    } else {
-        let interrupt = Interrupt::new(config)?;
-        interrupt.finish("restore", crate::run::prepare(config, &env_pass, false))?;
-        Some(interrupt)
-    };
-    let restic = prepare_restic(args, config, interrupt.as_ref())?;
-    let loaded = load_restore_run(args, config, &restic, interrupt.as_ref())?;
+    let interrupt = Interrupt::new(config)?;
+    interrupt.finish(
+        "restore",
+        crate::run::prepare(config, &env_pass, args.dry_run),
+    )?;
+    let restic = prepare_restic(args, config, &interrupt)?;
+    let loaded = load_restore_run(args, config, &restic, Some(&interrupt))?;
     let mut extra_secrets = load_archived_secrets(
         &restic,
         config,
         &loaded.target,
         &loaded.group,
-        interrupt.as_ref(),
+        Some(&interrupt),
     )?;
     if !restic.password().is_empty() {
         extra_secrets.push(restic.password().to_owned());
@@ -334,17 +332,20 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         },
         to: Owner::current(config),
     };
-    let res = if let Some(interrupt) = interrupt {
+    let res = if args.dry_run {
+        let result =
+            Plan::build(args, config, &restic, &loaded, remap, Some(&interrupt)).and_then(|plan| {
+                interrupt.check()?;
+                plan.preview(config, args.discard_old, &interrupt)?;
+                plan.check_space_dry_run()?;
+                Ok(plan.status())
+            });
+        interrupt.finish("restore", result)
+    } else {
         let result = restore(args, config, &restic, &loaded, remap, &interrupt);
         interrupt.finish("restore", result).map(|(status, hint)| {
             print_hint(config, hint);
             status
-        })
-    } else {
-        Plan::build(args, config, &restic, &loaded, remap, None).and_then(|plan| {
-            plan.preview(config, args.discard_old)?;
-            plan.check_space_dry_run()?;
-            Ok(plan.status())
         })
     };
     // Mask errors BEFORE `_archived_mask` drops so rotated archived secrets are
@@ -375,13 +376,13 @@ fn load_archived_secrets(
     }
 }
 
-fn prepare_restic(
-    args: &RestoreArgs,
-    config: &Config,
-    interrupt: Option<&Interrupt>,
-) -> Result<Restic> {
+fn prepare_restic(args: &RestoreArgs, config: &Config, interrupt: &Interrupt) -> Result<Restic> {
     let check = || -> Result<Restic> {
-        let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
+        let prepared = interrupt.with_cancel_handle(|cancel| {
+            Restic::prepare(config, repo::cache_dir(), None, Some(cancel))
+        });
+        interrupt.check()?;
+        let restic = prepared?;
         if !args.scope.config {
             restic.ensure_static()?;
             let exe = std::env::current_exe()?
@@ -391,10 +392,7 @@ fn prepare_restic(
         }
         Ok(restic)
     };
-    match interrupt {
-        Some(int) => int.finish("restore", check()),
-        None => check(),
-    }
+    interrupt.finish("restore", check())
 }
 
 fn load_restore_run(
@@ -876,14 +874,14 @@ impl Plan {
         }
     }
 
-    fn preview(&self, current: &Config, discard: bool) -> Result<()> {
+    fn preview(&self, current: &Config, discard: bool, interrupt: &Interrupt) -> Result<()> {
         if let Some(config) = &self.config {
             config.report();
         }
         if self.apps.is_empty() {
             return Ok(());
         }
-        dry_run(current, &self.apps, &self.data, discard)
+        dry_run(current, &self.apps, &self.data, discard, interrupt)
     }
 }
 
@@ -981,8 +979,6 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
 }
 
 struct PlanContext<'a> {
-    restic: &'a Restic,
-    current: &'a Config,
     target: &'a RepoTarget,
     group: &'a GroupedRun,
     data: &'a Path,
@@ -992,7 +988,6 @@ struct PlanContext<'a> {
     time: &'a str,
     stacks: &'a [(&'a String, &'a PathBuf)],
     config_paths: Vec<PathBuf>,
-    interrupt: Option<&'a Interrupt>,
 }
 
 impl PlanContext<'_> {
@@ -1022,19 +1017,6 @@ impl PlanContext<'_> {
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
         protect_config(&self.config_paths, name, &paths.live)?;
         paths.check(self.host)?;
-        ensure!(
-            self.restic
-                .has_app_root_dir(
-                    self.current,
-                    &self.target.restic_arg(),
-                    &snap.id,
-                    name,
-                    self.interrupt,
-                )
-                .with_context(|| format!("check snapshot {} for app `{name}`", snap.id))?,
-            "snapshot {} for app `{name}` does not contain /apps/{name}",
-            snap.id
-        );
         let seed_eligible = self.data_is_btrfs && extract::directory(&paths.live)?;
         Ok(AppRestore {
             name: name.clone(),
@@ -1196,8 +1178,6 @@ fn plan_apps(
     let time = manifest::now()?;
     let data_is_btrfs = holo_sys::btrfs::is_btrfs_statfs(data).unwrap_or(false);
     let ctx = PlanContext {
-        restic,
-        current,
         target,
         group,
         data,
@@ -1207,12 +1187,16 @@ fn plan_apps(
         time: &time,
         stacks,
         config_paths: active_config_paths(current)?,
-        interrupt,
     };
     let apps: Vec<AppRestore> = selected
         .into_iter()
         .map(|archive| ctx.plan_app(archive))
         .collect::<Result<_>>()?;
+    let root_checks: Vec<(&str, &str)> = apps
+        .iter()
+        .map(|app| (app.snap_id.as_str(), app.name.as_str()))
+        .collect();
+    restic.verify_app_root_dirs(current, &target.restic_arg(), &root_checks, interrupt)?;
     let free = manifest::free_space(data)?;
     let space = plan_space(
         &apps,
@@ -1227,8 +1211,16 @@ fn plan_apps(
     Ok((apps, space))
 }
 
-fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
-    let containers = Containers::read(config)?;
+const DRY_RUN_DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn dry_run(
+    config: &Config,
+    apps: &[AppRestore],
+    data: &Path,
+    discard: bool,
+    interrupt: &Interrupt,
+) -> Result<()> {
+    let containers = Containers::read_cancellable(config, interrupt, DRY_RUN_DOCKER_TIMEOUT)?;
     for app in apps {
         let paths = &app.paths;
         note!(

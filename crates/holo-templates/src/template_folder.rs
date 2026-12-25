@@ -302,7 +302,7 @@ fn write_output(template_name: &str, contents: &str, output: Option<&Path>) -> R
         files::write_durable(path, contents)?;
         done!("rendered {template_name} to {}", path.display());
     } else {
-        let mut out = io::stdout().lock();
+        let mut out = holo_log::stdout();
         out.write_all(contents.as_bytes())
             .context("failed to write rendered template to stdout")?;
         out.flush()

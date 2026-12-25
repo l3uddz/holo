@@ -1578,3 +1578,36 @@ fn doctor_btrfs_nocow_reports_ok_warn_skip_and_timeout_fail() {
             "fail  btrfs_nocow  timed out inspecting managed containers",
         ));
 }
+
+#[test]
+fn doctor_piped_stdout_closing_early_preserves_failing_exit_code_without_broken_pipe() {
+    let host = Host::new();
+    let broken = doctor_bin("broken");
+    for args in [
+        &["system", "doctor"][..],
+        &["system", "doctor", "--json"][..],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = host
+            .sandbox
+            .std_holo(&[&broken])
+            .args(args)
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "`holo {}` must preserve failing doctor exit code 1: {stderr}",
+            args.join(" ")
+        );
+        assert!(
+            stderr.is_empty(),
+            "`holo {}` wrote broken-pipe noise on stderr: {stderr}",
+            args.join(" ")
+        );
+    }
+}

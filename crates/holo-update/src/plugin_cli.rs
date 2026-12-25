@@ -132,7 +132,7 @@ pub(crate) fn ls(json: bool) -> Result<()> {
                 },
             })
             .collect();
-        let mut out = io::stdout().lock();
+        let mut out = holo_log::stdout();
         serde_json::to_writer_pretty(&mut out, &entries)
             .context("failed to write JSON to stdout")?;
         writeln!(out)?;

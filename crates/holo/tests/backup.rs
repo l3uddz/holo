@@ -7536,22 +7536,7 @@ fn assert_no_app_ls_calls(logged: &str, label: &str) {
 }
 
 fn assert_preload_ls_failure_leaves_config_and_apps_untouched(fx: &Fixture, state: &Path) {
-    let snaps_out = Command::new(restic_bin())
-        .env("RESTIC_PASSWORD", RESTIC_PASS)
-        .args([
-            "-r",
-            fx.path("backups/repo").to_str().unwrap(),
-            "snapshots",
-            "--json",
-            "--tag",
-            &format!("app:beta,run:{FIRST_RUN}"),
-        ])
-        .output()
-        .unwrap();
-    assert!(snaps_out.status.success());
-    let snaps: Vec<serde_json::Value> = serde_json::from_slice(&snaps_out.stdout).unwrap();
-    assert_eq!(snaps.len(), 1, "expected 1 beta snapshot in {FIRST_RUN}");
-    let beta_snap = snaps[0]["id"].as_str().unwrap();
+    let beta_snap = find_run_app_snap(&fx.path("backups/repo"), "beta", FIRST_RUN);
 
     fx.write("stack/alpha/compose.yml", "services: {}\n# live-sentinel\n");
     fx.write("apps/alpha/deep/sub/file.bin", "LIVE-ALPHA-SENTINEL");
@@ -7585,5 +7570,487 @@ fn assert_preload_ls_failure_leaves_config_and_apps_untouched(fx: &Fixture, stat
         "failed preload listing must not exchange earlier apps"
     );
     assert!(!has_restore_wrapper(&fx.path("apps")));
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn find_run_app_snap(repo: &Path, app: &str, run: &str) -> String {
+    let out = Command::new(restic_bin())
+        .env("RESTIC_PASSWORD", RESTIC_PASS)
+        .args([
+            "-r",
+            repo.to_str().unwrap(),
+            "snapshots",
+            "--json",
+            "--tag",
+            &format!("app:{app},run:{run}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let snaps: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(snaps.len(), 1, "expected 1 {app} snapshot in {run}");
+    snaps[0]["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn backup_show_closed_pipe_and_parallel_restore_plan_cat_tree() {
+    let fx = Fixture::new();
+    let apps = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    for app in apps {
+        fx.app(app);
+    }
+    fx.create_at(FIRST_RUN).assert().success();
+    assert_closed_pipe_backup_commands(&fx);
+    assert_parallel_restore_cat_tree_overlap(&fx, &apps);
+    assert_parallel_restore_cat_tree_deterministic_error(&fx);
+    assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--overwrite-config"]);
+    assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--dry-run"]);
+    assert_restore_version_probe_sigint(&fx);
+    assert_restore_mise_shim_sigint(&fx);
+    assert_restore_dry_run_docker_ps_sigint(&fx);
+}
+
+fn assert_closed_pipe_backup_commands(fx: &Fixture) {
+    fs::set_permissions(
+        fx.path("config/env.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for args in [
+        &["backup", "show", "latest"][..],
+        &["backup", "show", "latest", "--json"][..],
+        &["backup", "ls"][..],
+        &["backup", "ls", "--json"][..],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = fx
+            .holo()
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "`holo {}` failed on closed stdout pipe: {stderr}",
+            args.join(" ")
+        );
+        assert!(
+            stderr.is_empty(),
+            "`holo {}` printed stderr on closed stdout pipe: {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+fn assert_parallel_restore_cat_tree_overlap(fx: &Fixture, apps: &[&str]) {
+    let expected_snaps: std::collections::BTreeSet<String> = apps
+        .iter()
+        .map(|app| find_run_app_snap(&fx.path("backups/repo"), app, FIRST_RUN))
+        .collect();
+    let active_dir = fx.path("cat-active");
+    fs::create_dir_all(&active_dir).unwrap();
+    let release_file = fx.path("cat-release");
+    let counts_file = fx.path("cat-counts");
+    let checks_log = fx.path("cat-checks.log");
+    let parallel_wrapper = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+           *\" cat tree \"*\":/apps \"*)\n\
+             pass=''\n\
+             prev=''\n\
+             target=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = '-p' ] || [ \"$prev\" = '--password-file' ]; then pass=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+               target=\"$a\"\n\
+             done\n\
+             printf '%s %s\\n' \"$target\" \"$pass\" >> '{}'\n\
+             active='{}/'\"$$\"\n\
+             : > \"$active\"\n\
+             i=0\n\
+             while [ \"$i\" -lt 80 ]; do\n\
+               count=$(ls -1 '{}' 2>/dev/null | wc -l)\n\
+               printf '%s\\n' \"$count\" >> '{}'\n\
+               if [ -f '{}' ]; then break; fi\n\
+               if [ \"$count\" -ge 4 ]; then\n\
+                 sleep 0.15\n\
+                 count=$(ls -1 '{}' 2>/dev/null | wc -l)\n\
+                 printf '%s\\n' \"$count\" >> '{}'\n\
+                 : > '{}'\n\
+                 break\n\
+               fi\n\
+               sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             rm -f \"$active\"\n\
+             ;;\n\
+         esac\n\
+         exec '{}' \"$@\"\n",
+        checks_log.display(),
+        active_dir.display(),
+        active_dir.display(),
+        counts_file.display(),
+        release_file.display(),
+        active_dir.display(),
+        counts_file.display(),
+        release_file.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &parallel_wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+    let dry = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let logged = fs::read_to_string(&checks_log).unwrap();
+    let mut checked_snaps = std::collections::BTreeSet::new();
+    let mut pass_files = std::collections::BTreeSet::new();
+    for line in logged.lines() {
+        let mut parts = line.split_whitespace();
+        let target = parts.next().unwrap();
+        let pass = parts.next().unwrap();
+        checked_snaps.insert(target.strip_suffix(":/apps").unwrap().to_owned());
+        pass_files.insert(pass.to_owned());
+    }
+    assert_eq!(
+        checked_snaps, expected_snaps,
+        "every planned app snapshot must be checked:\n{logged}"
+    );
+    assert_eq!(
+        pass_files.len(),
+        1,
+        "parallel root checks must share one password file:\n{logged}"
+    );
+    let peak = fs::read_to_string(&counts_file)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        peak, 4,
+        "expected peak concurrency bounded at 4 workers across 5 apps, got {peak}"
+    );
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_parallel_restore_cat_tree_sigint(fx: &Fixture, args: &[&str]) {
+    let label = args.join("-");
+    let run_tmp = fx.path(&format!("sigint-tmp-{label}"));
+    let pids_dir = fx.path(&format!("sigint-pids-{label}"));
+    let signaled_dir = fx.path(&format!("sigint-hit-{label}"));
+    let pass_log = fx.path(&format!("sigint-pass-{label}.log"));
+    for dir in [&run_tmp, &pids_dir, &signaled_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+           *\" cat tree \"*\":/apps \"*)\n\
+             pass=''\n\
+             prev=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = '-p' ] || [ \"$prev\" = '--password-file' ]; then pass=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             printf '%s\\n' \"$pass\" >> '{}'\n\
+             child=''\n\
+             trap '[ -n \"$child\" ] && kill \"$child\" 2>/dev/null; : > '\"'{}/'\"'\"$$\"; exit 130' INT\n\
+             sleep 30 &\n\
+             child=$!\n\
+             : > '{}/'\"$$\"\n\
+             wait \"$child\"\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         exec '{}' \"$@\"\n",
+        pass_log.display(),
+        signaled_dir.display(),
+        pids_dir.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = fx
+        .holo()
+        .env("TMPDIR", &run_tmp)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let ready = fs::read_dir(&pids_dir).unwrap().count();
+        if ready >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let started: Vec<i32> = fs::read_dir(&pids_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
+        .collect();
+    assert!(
+        started.len() >= 2,
+        "{label}: expected >= 2 concurrent cat tree children before SIGINT, got {started:?}"
+    );
+    let holo_pid = Pid::from_child(&child);
+    kill_process(holo_pid, Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{label}:\n{err}");
+    assert!(
+        err.contains("restore interrupted"),
+        "{label}: expected interrupted notice:\n{err}"
+    );
+    assert_cat_tree_sigint_cleanup(&label, &pids_dir, &signaled_dir, &pass_log, &run_tmp);
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_cat_tree_sigint_cleanup(
+    label: &str,
+    pids_dir: &Path,
+    signaled_dir: &Path,
+    pass_log: &Path,
+    run_tmp: &Path,
+) {
+    let all_pids: Vec<i32> = fs::read_dir(pids_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
+        .collect();
+    for raw_pid in all_pids {
+        let pid = Pid::from_raw(raw_pid).unwrap();
+        assert!(
+            rustix::process::test_kill_process(pid).is_err(),
+            "{label}: cat tree child {raw_pid} survived SIGINT"
+        );
+        assert!(
+            signaled_dir.join(raw_pid.to_string()).exists(),
+            "{label}: cat tree child {raw_pid} did not receive SIGINT"
+        );
+    }
+    for pass in fs::read_to_string(pass_log).unwrap().lines() {
+        assert!(
+            !Path::new(pass).exists(),
+            "{label}: password file leaked after SIGINT: {pass}"
+        );
+    }
+    let leaked_tmp: Vec<String> = fs::read_dir(run_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with("holo-restic-pass-") || name.starts_with("holo-config-restore-")
+        })
+        .collect();
+    assert!(
+        leaked_tmp.is_empty(),
+        "{label}: temp directories leaked in TMPDIR after SIGINT: {leaked_tmp:?}"
+    );
+}
+
+fn assert_restore_version_probe_sigint(fx: &Fixture) {
+    let pid_file = fx.path("version-probe.pid");
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = version ]; then\n\
+           printf '%s\\n' \"$$\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+           exec sleep 30\n\
+         fi\n\
+         exec '{1}' \"$@\"\n",
+        pid_file.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = fx.holo();
+    cmd.args(["restore", FIRST_RUN, "--dry-run"]);
+    assert_stalled_probe_sigint(
+        &mut cmd,
+        &pid_file,
+        "restic version",
+        "`restic version` failed",
+    );
+    let _ = fs::remove_file(fx.path("bin/restic"));
+    assert_dry_run_lock_released(fx, "restic version");
+}
+
+fn assert_restore_mise_shim_sigint(fx: &Fixture) {
+    let pid_file = fx.path("mise-probe.pid");
+    let shims_dir = fx.path("mise/shims");
+    fs::create_dir_all(&shims_dir).unwrap();
+    let shim = shims_dir.join("restic");
+    fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_mise = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = which ] && [ \"$2\" = restic ]; then\n\
+           printf '%s\\n' \"$$\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+           exec sleep 30\n\
+         fi\n\
+         exit 1\n",
+        pid_file.display(),
+    );
+    fx.write("bin/mise", &fake_mise);
+    fs::set_permissions(fx.path("bin/mise"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = fx.holo();
+    cmd.env(
+        "PATH",
+        common::path_with_dirs(&[
+            &shims_dir,
+            &fx.path("bin"),
+            fake_bin(),
+            restic_bin().parent().unwrap(),
+            rclone_bin().parent().unwrap(),
+        ]),
+    )
+    .args(["restore", FIRST_RUN, "--dry-run"]);
+    assert_stalled_probe_sigint(
+        &mut cmd,
+        &pid_file,
+        "mise which restic",
+        "`mise which restic` failed",
+    );
+    let _ = fs::remove_file(fx.path("bin/mise"));
+    assert_dry_run_lock_released(fx, "mise which restic");
+}
+
+fn assert_restore_dry_run_docker_ps_sigint(fx: &Fixture) {
+    let pid_file = fx.path("docker-ps.pid");
+    let fake_docker = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = ps ]; then\n\
+           printf '%s\\n' \"$$\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+           exec sleep 30\n\
+         fi\n\
+         exec '{1}/docker' \"$@\"\n",
+        pid_file.display(),
+        fake_bin().display(),
+    );
+    fx.write("bin/docker", &fake_docker);
+    fs::set_permissions(fx.path("bin/docker"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = fx.holo();
+    cmd.args(["restore", FIRST_RUN, "--dry-run"]);
+    assert_stalled_probe_sigint(
+        &mut cmd,
+        &pid_file,
+        "docker ps",
+        "timed out waiting for docker ps",
+    );
+    let _ = fs::remove_file(fx.path("bin/docker"));
+    assert_dry_run_lock_released(fx, "docker ps");
+}
+
+fn assert_stalled_probe_sigint(
+    cmd: &mut Command,
+    pid_file: &Path,
+    label: &str,
+    forbidden_err: &str,
+) {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !pid_file.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(pid_file.exists(), "{label} probe did not start");
+    let raw_pid: i32 = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let sent = Instant::now();
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        sent.elapsed() < Duration::from_secs(5),
+        "dry-run restore hung after SIGINT during `{label}`: {:?}\n{err}",
+        sent.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(130), "{label}:\n{err}");
+    assert!(
+        err.contains("restore interrupted") && !err.contains(forbidden_err),
+        "{label}:\n{err}"
+    );
+    let probe_pid = Pid::from_raw(raw_pid).unwrap();
+    assert!(
+        rustix::process::test_kill_process(probe_pid).is_err(),
+        "stalled `{label}` child {raw_pid} survived SIGINT"
+    );
+}
+
+fn assert_dry_run_lock_released(fx: &Fixture, label: &str) {
+    let follow_up = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        follow_up.status.success(),
+        "backup lock must be released after `{label}` SIGINT:\n{}",
+        String::from_utf8_lossy(&follow_up.stderr)
+    );
+}
+
+fn assert_parallel_restore_cat_tree_deterministic_error(fx: &Fixture) {
+    let alpha_snap = find_run_app_snap(&fx.path("backups/repo"), "alpha", FIRST_RUN);
+    let beta_snap = find_run_app_snap(&fx.path("backups/repo"), "beta", FIRST_RUN);
+    let beta_failed = fx.path("beta-failed");
+    let order_wrapper = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+           *\" cat tree \"*\" {beta_snap}:/apps \"*)\n\
+             : > '{}'\n\
+             echo 'beta-fast-fail' >&2\n\
+             exit 1\n\
+             ;;\n\
+           *\" cat tree \"*\" {alpha_snap}:/apps \"*)\n\
+             i=0\n\
+             while [ \"$i\" -lt 60 ] && [ ! -f '{}' ]; do\n\
+               sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo 'alpha-slow-fail' >&2\n\
+             exit 1\n\
+             ;;\n\
+         esac\n\
+         exec '{}' \"$@\"\n",
+        beta_failed.display(),
+        beta_failed.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &order_wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+    let ordered = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&ordered.stderr);
+    assert_eq!(ordered.status.code(), Some(1), "{err}");
+    assert!(beta_failed.exists(), "expected beta to fail first");
+    assert!(
+        err.contains("for app `alpha`")
+            && err.contains("alpha-slow-fail")
+            && !err.contains("beta-fast-fail"),
+        "expected deterministic earliest-app error (alpha): {err}"
+    );
     let _ = fs::remove_file(fx.path("bin/restic"));
 }

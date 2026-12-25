@@ -9393,3 +9393,35 @@ fn restore_help_keeps_existing_cli_flags_without_adding_options() {
         "unexpected `holo restore --help` flags:\n{help}"
     );
 }
+
+#[test]
+fn piped_stdout_closing_early_exits_quietly() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["completions", "bash"][..],
+        &["config", "list"][..],
+        &["config", "list", "--json"][..],
+        &["agent"][..],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = sandbox
+            .std_holo(&[])
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "`holo {}` failed on closed stdout pipe: {stderr}",
+            args.join(" ")
+        );
+        assert!(
+            stderr.is_empty(),
+            "`holo {}` wrote unexpected stderr on closed stdout pipe: {stderr}",
+            args.join(" ")
+        );
+    }
+}

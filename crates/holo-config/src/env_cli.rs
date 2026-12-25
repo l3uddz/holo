@@ -78,7 +78,7 @@ impl fmt::Debug for EnvCommand {
 /// stored, the value cannot be read, or the file cannot be saved. Errors
 /// never contain a value.
 pub fn run_env(args: &EnvArgs, mut config: Config) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = holo_log::stdout();
     match args.command.as_ref().unwrap_or(&EnvCommand::List) {
         EnvCommand::List => list(&config, &mut out)?,
         EnvCommand::Get { name } => {

@@ -105,7 +105,8 @@ struct State {
     dropping: AtomicBool,
     children: Mutex<BTreeMap<String, TrackedHelper>>,
     cancel_worker: Mutex<Option<JoinHandle<()>>>,
-    host_restic: Mutex<Option<Pid>>,
+    host_restic: Mutex<BTreeMap<u64, Pid>>,
+    next_restic_id: AtomicU64,
     cleanup_restic: Mutex<Option<Pid>>,
     bridges: Mutex<BTreeMap<u64, Pid>>,
     next_bridge_id: AtomicU64,
@@ -256,12 +257,13 @@ impl Interrupt {
             .map_err(|_| anyhow::anyhow!("restic tracker failed"))?;
         self.check()?;
         let child = command.spawn().context("run restic")?;
-        *tracked = Some(Pid::from_child(&child));
+        let id = self.state.next_restic_id.fetch_add(1, Ordering::Relaxed);
+        tracked.insert(id, Pid::from_child(&child));
         Ok((
             child,
             Ticket {
                 interrupt: self,
-                child: TrackedChild::Restic,
+                child: TrackedChild::Restic(id),
             },
         ))
     }
@@ -442,12 +444,22 @@ fn cancel_rclone(state: &State, signal: i32) {
 }
 
 fn signal_host_restic(state: &State, signal: Signal) {
-    if let Ok(tracked) = state.host_restic.lock()
-        && let Some(pid) = *tracked
-    {
-        // Signal only the restic PID (not its process group) so any rclone
-        // subprocess spawned by restic stays alive while restic unlocks.
-        let _ = kill_process(pid, signal);
+    if let Ok(tracked) = state.host_restic.lock() {
+        for &pid in tracked.values() {
+            // Hold the lock across the syscall so Ticket::wait cannot drop its
+            // entry and reap the PID before the signal is delivered. Signal
+            // only the restic PID (not its process group) so any rclone
+            // subprocess spawned by restic stays alive while restic unlocks.
+            let _ = kill_process(pid, signal);
+        }
+    }
+}
+
+fn force_kill_host_restic(state: &State) {
+    if let Ok(tracked) = state.host_restic.lock() {
+        for &pid in tracked.values() {
+            kill_group(pid, Signal::KILL);
+        }
     }
 }
 
@@ -471,11 +483,14 @@ fn has_active_graceful_restic(state: &State) -> bool {
         .children
         .lock()
         .is_ok_and(|children| children.values().any(|helper| helper.graceful));
-    let host_active = state.host_restic.lock().is_ok_and(|pid| pid.is_some());
+    let host_active = state
+        .host_restic
+        .lock()
+        .is_ok_and(|tracked| !tracked.is_empty());
     helper_active || host_active
 }
 
-/// Signals Restic (host PID and graceful Restic helper containers via
+/// Signals Restic (host PIDs and graceful Restic helper containers via
 /// `SIGINT`) first while immediately killing non-Restic helpers and keeping
 /// bridge `rclone` processes alive for up to `grace` so Restic can release its
 /// repository lock, then shuts down any remaining helpers/bridges.
@@ -486,11 +501,7 @@ fn graceful_shutdown(env: &[(String, String)], state: &State, grace: Duration) {
     cancel_helpers(env, state, HelperCancel::GracefulInt, Some(&mut signaled));
     wait_for_restic_exit(env, state, grace, &mut signaled);
     if has_active_graceful_restic(state) {
-        if let Ok(tracked) = state.host_restic.lock()
-            && let Some(pid) = *tracked
-        {
-            kill_group(pid, Signal::KILL);
-        }
+        force_kill_host_restic(state);
         cancel_helpers(env, state, HelperCancel::ForceAll, None);
     }
     signal_bridges(state, Signal::TERM);
@@ -601,11 +612,7 @@ const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
 
 fn force_kill_tracked(env: &[(String, String)], state: &State) {
     cancel_probes(state);
-    if let Ok(tracked) = state.host_restic.lock()
-        && let Some(pid) = *tracked
-    {
-        kill_group(pid, Signal::KILL);
-    }
+    force_kill_host_restic(state);
     if let Ok(tracked) = state.cleanup_restic.lock()
         && let Some(pid) = *tracked
     {
@@ -827,7 +834,7 @@ pub(crate) struct Ticket<'a> {
 
 enum TrackedChild<'a> {
     Helper(&'a str),
-    Restic,
+    Restic(u64),
     CleanupRestic,
     Rclone,
 }
@@ -854,7 +861,7 @@ impl Ticket<'_> {
     pub(crate) fn wait(self, mut child: Child) -> Result<ExitStatus> {
         let name = match self.child {
             TrackedChild::Helper(_) => "the backup helper",
-            TrackedChild::Restic | TrackedChild::CleanupRestic => "restic",
+            TrackedChild::Restic(_) | TrackedChild::CleanupRestic => "restic",
             TrackedChild::Rclone => "rclone",
         };
         let exited = wait_exited_nowait(&child);
@@ -873,9 +880,9 @@ impl Drop for Ticket<'_> {
                     children.remove(name);
                 }
             }
-            TrackedChild::Restic => {
+            TrackedChild::Restic(id) => {
                 if let Ok(mut tracked) = self.interrupt.state.host_restic.lock() {
-                    *tracked = None;
+                    tracked.remove(&id);
                 }
             }
             TrackedChild::CleanupRestic => {
@@ -1080,7 +1087,11 @@ mod tests {
             .spawn()
             .unwrap();
         let state = Arc::new(State::default());
-        *state.host_restic.lock().unwrap() = Some(Pid::from_child(&restic));
+        state
+            .host_restic
+            .lock()
+            .unwrap()
+            .insert(1, Pid::from_child(&restic));
         state
             .bridges
             .lock()
@@ -1090,7 +1101,7 @@ mod tests {
         let wait_state = Arc::clone(&state);
         let reaper = std::thread::spawn(move || {
             let status = restic.wait().unwrap();
-            *wait_state.host_restic.lock().unwrap() = None;
+            wait_state.host_restic.lock().unwrap().remove(&1);
             status
         });
 
@@ -1244,7 +1255,7 @@ mod tests {
         let mut short = Command::new("sleep");
         short.arg("0.15").process_group(0);
         let (child, ticket) = interrupt.spawn_restic_cleanup(&mut short).unwrap();
-        assert!(interrupt.state.host_restic.lock().unwrap().is_none());
+        assert!(interrupt.state.host_restic.lock().unwrap().is_empty());
         assert!(interrupt.state.cleanup_restic.lock().unwrap().is_some());
         graceful_shutdown(&[], &interrupt.state, Duration::from_millis(20));
         let status = ticket.wait(child).unwrap();
@@ -1274,5 +1285,70 @@ mod tests {
             .err()
             .expect("forced escalation must refuse new cleanup spawns");
         assert!(err.is::<Cancelled>(), "{err:#}");
+    }
+
+    fn spawn_sleep(interrupt: &Interrupt) -> (Child, Ticket<'_>) {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        interrupt.spawn_restic(&mut cmd).unwrap()
+    }
+
+    fn assert_children_signaled(children: Vec<(Child, Ticket<'_>)>, expected: Signal) {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for (child, ticket) in children {
+            assert_eq!(
+                ticket.wait(child).unwrap().signal(),
+                Some(expected.as_raw())
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_restic_tracks_and_signals_multiple_concurrent_children() {
+        use std::os::unix::process::CommandExt as _;
+
+        // Ensure spawned children inherit default SIGINT disposition even when
+        // the test runner itself runs with SIGINT ignored.
+        let mut sigint_guard =
+            ConditionalDefaults::register(&[SIGINT], "reset ignored SIGINT for test").unwrap();
+        sigint_guard.suppress();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+
+        // Both concurrent children must be tracked and receive SIGINT.
+        let initial: Vec<_> = (0..2).map(|_| spawn_sleep(&interrupt)).collect();
+        assert_eq!(interrupt.state.host_restic.lock().unwrap().len(), 2);
+        signal_host_restic(&interrupt.state, Signal::INT);
+        assert_children_signaled(initial, Signal::INT);
+        assert!(interrupt.state.host_restic.lock().unwrap().is_empty());
+
+        // Dropping one ticket must leave its live siblings tracked, and
+        // escalation must SIGKILL every active concurrent child.
+        let mut short_cmd = Command::new("true");
+        short_cmd.process_group(0);
+        let (short_child, short_ticket) = interrupt.spawn_restic(&mut short_cmd).unwrap();
+        let live: Vec<_> = (0..2).map(|_| spawn_sleep(&interrupt)).collect();
+        let live_pids: Vec<Pid> = live.iter().map(|(c, _)| Pid::from_child(c)).collect();
+        assert!(short_ticket.wait(short_child).unwrap().success());
+        assert_eq!(
+            interrupt
+                .state
+                .host_restic
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            live_pids
+        );
+        force_kill_host_restic(&interrupt.state);
+        assert_children_signaled(live, Signal::KILL);
+        assert!(interrupt.state.host_restic.lock().unwrap().is_empty());
+        sigint_guard.restore();
     }
 }

@@ -350,6 +350,67 @@ impl Visit for Fields {
     }
 }
 
+/// Wraps a writer so an [`io::ErrorKind::BrokenPipe`] error stops further
+/// writes cleanly without failing, while every other I/O error still
+/// propagates.
+///
+/// Use [`stdout`] for user-facing command output so piping to a reader that
+/// closes early (such as `head`) writes no broken-pipe error on stderr and
+/// preserves the command's own exit code. Internal protocol or child pipes
+/// must keep raw writers so broken pipes still surface as errors.
+pub struct QuietPipe<W> {
+    inner: W,
+    closed: bool,
+}
+
+impl<W> QuietPipe<W> {
+    /// Wraps `inner` so [`io::ErrorKind::BrokenPipe`] turns subsequent writes
+    /// and flushes into no-ops.
+    #[must_use]
+    pub const fn new(inner: W) -> Self {
+        Self {
+            inner,
+            closed: false,
+        }
+    }
+}
+
+impl<W: io::Write> io::Write for QuietPipe<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.closed {
+            return Ok(buf.len());
+        }
+        match self.inner.write(buf) {
+            Ok(written) => Ok(written),
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(buf.len())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Locks standard output wrapped in [`QuietPipe`] for user-facing CLI results.
+#[must_use]
+pub fn stdout() -> QuietPipe<io::StdoutLock<'static>> {
+    QuietPipe::new(io::stdout().lock())
+}
+
 /// Writes `rows` with every cell except the last of each row padded to the
 /// widest padded cell in its column (measured in Unicode scalar values),
 /// separated by two spaces.
@@ -581,5 +642,92 @@ mod tests {
             assert!(!error_line(&sample).contains("suffix"));
         }
         assert_eq!(mask_text(&sample), sample);
+    }
+
+    #[test]
+    fn quiet_pipe_swallows_broken_pipe_and_propagates_other_errors() {
+        use io::Write as _;
+
+        struct FaultWriter {
+            writes: usize,
+            flushes: usize,
+            fail_write_at: Option<(usize, io::ErrorKind)>,
+            fail_flush: Option<io::ErrorKind>,
+            written: Vec<u8>,
+        }
+
+        impl io::Write for FaultWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if let Some((at, kind)) = self.fail_write_at
+                    && self.writes == at
+                {
+                    return Err(io::Error::from(kind));
+                }
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if let Some(kind) = self.fail_flush {
+                    return Err(io::Error::from(kind));
+                }
+                Ok(())
+            }
+        }
+
+        // BrokenPipe on write stops forwarding further writes and flushes.
+        let mut pipe = QuietPipe::new(FaultWriter {
+            writes: 0,
+            flushes: 0,
+            fail_write_at: Some((2, io::ErrorKind::BrokenPipe)),
+            fail_flush: Some(io::ErrorKind::PermissionDenied),
+            written: Vec::new(),
+        });
+        pipe.write_all(b"line1\n").unwrap();
+        pipe.write_all(b"line2\n").unwrap();
+        pipe.write_all(b"line3\n").unwrap();
+        pipe.flush().unwrap();
+        assert_eq!(pipe.inner.written, b"line1\n");
+        assert_eq!(pipe.inner.writes, 2);
+        assert_eq!(pipe.inner.flushes, 0);
+
+        // BrokenPipe on flush closes the pipe quietly too.
+        let mut flush_pipe = QuietPipe::new(FaultWriter {
+            writes: 0,
+            flushes: 0,
+            fail_write_at: None,
+            fail_flush: Some(io::ErrorKind::BrokenPipe),
+            written: Vec::new(),
+        });
+        flush_pipe.flush().unwrap();
+        flush_pipe.write_all(b"ignored").unwrap();
+        assert_eq!(flush_pipe.inner.writes, 0);
+
+        // Non-BrokenPipe errors on write or flush must still propagate.
+        let mut write_err = QuietPipe::new(FaultWriter {
+            writes: 0,
+            flushes: 0,
+            fail_write_at: Some((1, io::ErrorKind::PermissionDenied)),
+            fail_flush: None,
+            written: Vec::new(),
+        });
+        assert_eq!(
+            write_err.write_all(b"fail").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let mut flush_err = QuietPipe::new(FaultWriter {
+            writes: 0,
+            flushes: 0,
+            fail_write_at: None,
+            fail_flush: Some(io::ErrorKind::WriteZero),
+            written: Vec::new(),
+        });
+        assert_eq!(
+            flush_err.flush().unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
     }
 }
