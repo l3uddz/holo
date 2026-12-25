@@ -609,6 +609,7 @@ fn prior_host_state(
         run: Some(newest.time.clone()),
         stacks: !manifest.stacks.is_empty(),
         apps,
+        ..HostState::default()
     })
 }
 

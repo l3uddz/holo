@@ -267,10 +267,12 @@ impl UnitFiles {
         let mut stdout = holo_log::stdout();
         let schedule = self.installed()?;
         let notify = config.get(Key::BackupNotify).unwrap_or("off");
+        let notify_on = notify == "pushover";
+        let verify_on = verify_days_enabled(config);
         if let Some(schedule) = schedule
-            && notify == "pushover"
+            && (notify_on || verify_on)
         {
-            note_old_schedule(schedule)?;
+            note_old_schedule(schedule, notify_on, verify_on)?;
         }
         let status = Self::status(schedule, None)?;
         match status {
@@ -436,7 +438,14 @@ fn enable_linger() {
     }
 }
 
-fn note_old_schedule(schedule: Schedule) -> Result<()> {
+fn verify_days_enabled(config: &Config) -> bool {
+    config
+        .get(Key::BackupVerifyDays)
+        .and_then(|value| value.parse::<u16>().ok())
+        .is_some_and(|days| days >= 1)
+}
+
+fn note_old_schedule(schedule: Schedule, notify: bool, verify: bool) -> Result<()> {
     let properties = String::from_utf8(systemctl(&["show", SERVICE, "-p", "ExecStart"])?.stdout)
         .context("systemctl show gave invalid UTF-8")?;
     let command = property(&properties, "ExecStart");
@@ -444,13 +453,24 @@ fn note_old_schedule(schedule: Schedule) -> Result<()> {
         && !command
             .split_ascii_whitespace()
             .any(|arg| arg == "--scheduled")
+        && let Some(message) = old_schedule_note(schedule, notify, verify)
     {
-        note!(
-            "the schedule was set by an older holo and sends no notifications; run holo backup schedule {} again",
-            schedule.command_args()
-        );
+        note!("{message}");
     }
     Ok(())
+}
+
+fn old_schedule_note(schedule: Schedule, notify: bool, verify: bool) -> Option<String> {
+    let skipped = match (notify, verify) {
+        (true, true) => "skips notifications and automatic verification",
+        (true, false) => "sends no notifications",
+        (false, true) => "skips automatic verification",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "the schedule was set by an older holo and {skipped}; run holo backup schedule {} again",
+        schedule.command_args()
+    ))
 }
 
 fn show_properties(unit: &str, properties: &str, cancel: Option<&CancelHandle>) -> Result<String> {
@@ -692,5 +712,36 @@ mod tests {
                 format!("ActiveState={state}\nExecMainExitTimestamp={exited}\nResult={result}\n");
             assert_eq!(last_result(&service), expected, "{service}");
         }
+    }
+
+    #[test]
+    fn old_schedule_note_names_active_scheduled_features() {
+        let weekly = Schedule {
+            day: Some(Day::Sat),
+            time: "02:30".parse().unwrap(),
+        };
+        assert_eq!(
+            old_schedule_note(weekly, true, true).as_deref(),
+            Some(
+                "the schedule was set by an older holo and skips notifications and automatic verification; run holo backup schedule weekly --day sat --at 02:30 again"
+            )
+        );
+        assert_eq!(
+            old_schedule_note(weekly, true, false).as_deref(),
+            Some(
+                "the schedule was set by an older holo and sends no notifications; run holo backup schedule weekly --day sat --at 02:30 again"
+            )
+        );
+        let daily = Schedule {
+            day: None,
+            time: "03:00".parse().unwrap(),
+        };
+        assert_eq!(
+            old_schedule_note(daily, false, true).as_deref(),
+            Some(
+                "the schedule was set by an older holo and skips automatic verification; run holo backup schedule daily --at 03:00 again"
+            )
+        );
+        assert_eq!(old_schedule_note(daily, false, false), None);
     }
 }

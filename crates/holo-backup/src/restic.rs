@@ -201,9 +201,12 @@ struct RawStats {
     total_size: u64,
 }
 
-#[derive(Deserialize)]
-struct RepoConfig {
-    version: u32,
+/// Repository configuration returned by `restic --quiet cat config --no-lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct RepoConfig {
+    pub version: u32,
+    #[serde(default)]
+    pub id: String,
 }
 
 /// RAII private directory (`0700`) holding ephemeral `0600` password files.
@@ -1439,15 +1442,15 @@ impl Restic {
         }
     }
 
-    /// Reads the repository format version (`1` or `2`) via
+    /// Reads the repository configuration (`version` and `id`) via
     /// `restic --quiet cat config --no-lock`. Returns `Ok(None)` when the
     /// repository does not exist yet (exit code `10`).
-    pub(crate) fn repo_version(
+    pub(crate) fn repo_config(
         &self,
         config: &Config,
         repo: &str,
         interrupt: Option<&Interrupt>,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<RepoConfig>> {
         let pass_dir = PasswordDir::create()?;
         let pass = pass_dir.write_file("pass", &self.password)?;
         let mut prep = self.prepare_command(repo, &pass, true)?;
@@ -1464,7 +1467,21 @@ impl Restic {
             .map_or(&output.stdout[..], |idx| &output.stdout[idx..]);
         let parsed: RepoConfig =
             serde_json::from_slice(json_slice).context("parse restic repository config JSON")?;
-        Ok(Some(parsed.version))
+        Ok(Some(parsed))
+    }
+
+    /// Reads the repository format version (`1` or `2`) via
+    /// `restic --quiet cat config --no-lock`. Returns `Ok(None)` when the
+    /// repository does not exist yet (exit code `10`).
+    pub(crate) fn repo_version(
+        &self,
+        config: &Config,
+        repo: &str,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Option<u32>> {
+        Ok(self
+            .repo_config(config, repo, interrupt)?
+            .map(|c| c.version))
     }
 
     /// Initializes a Restic v2 repository, optionally copying chunker
@@ -3866,5 +3883,22 @@ mod tests {
                 .get_envs()
                 .all(|(k, _)| k != OsStr::new("TMPDIR"))
         );
+    }
+
+    #[test]
+    fn repo_config_parses_version_and_id() {
+        let full: RepoConfig = serde_json::from_str(
+            r#"{"version":2,"id":"0123456789abcdef","chunker_polynomial":"1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            RepoConfig {
+                version: 2,
+                id: "0123456789abcdef".to_owned(),
+            }
+        );
+        let minimal: RepoConfig = serde_json::from_str(r#"{"version":2}"#).unwrap();
+        assert_eq!(minimal.id, "");
     }
 }

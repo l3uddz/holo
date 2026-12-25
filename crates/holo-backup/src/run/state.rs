@@ -2,7 +2,9 @@
 //! - non-secret last-healthy-run metadata per host for `backup_keep_local = 0`
 //! - write-ahead `local_prune_pending` / `remote_prune_pending` flags so even
 //!   an uncatchable `SIGKILL` mid-write triggers deferred pruning on the next
-//!   locked run without pruning on clean runs.
+//!   locked run without pruning on clean runs
+//! - per-host, per-repository (`local` and `remote`) scheduled verification
+//!   progress keyed by Restic repository ID.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -55,7 +57,21 @@ pub(crate) fn check_state_path(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Persisted last-healthy-run metadata for one host (used under `backup_keep_local = 0`).
+/// Persisted scheduled verification progress for one repository of a host.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VerifyState {
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub last_date: Option<String>,
+    #[serde(default)]
+    pub next_slice: Option<u16>,
+    #[serde(default)]
+    pub slice_total: Option<u16>,
+}
+
+/// Persisted last-healthy-run metadata and scheduled verification state for one
+/// host.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HostState {
     #[serde(default)]
@@ -64,6 +80,10 @@ pub(crate) struct HostState {
     pub stacks: bool,
     #[serde(default)]
     pub apps: Vec<String>,
+    #[serde(default)]
+    pub local_verify: Option<VerifyState>,
+    #[serde(default)]
+    pub remote_verify: Option<VerifyState>,
 }
 
 impl HostState {
@@ -180,7 +200,8 @@ pub(crate) fn clear_prune_pending(config: &Config, remote: bool) -> Result<()> {
 }
 
 /// Saves non-secret last-healthy-run metadata for `host` (used when
-/// `backup_keep_local == 0`).
+/// `backup_keep_local == 0`), updating fields in place so verification state
+/// and other hosts remain intact.
 pub(crate) fn save_host_healthy(
     config: &Config,
     host: &str,
@@ -194,14 +215,53 @@ pub(crate) fn save_host_healthy(
     }
     let path = state_path(config);
     let mut state = load_lenient(config, &path).unwrap_or_default();
-    state.hosts.insert(
-        host.to_owned(),
-        HostState {
-            run: Some(run),
-            stacks,
-            apps,
-        },
-    );
+    let entry = state.hosts.entry(host.to_owned()).or_default();
+    entry.run = Some(run);
+    entry.stacks = stacks;
+    entry.apps = apps;
+    if let Err(err) = write_state(&path, &state) {
+        warn!(
+            "cannot save backup state {}: {}",
+            mask_state_text(config, &path.display().to_string()),
+            mask_state_text(config, &format!("{err:#}"))
+        );
+    }
+}
+
+/// Reads the persisted scheduled verification state for one host and
+/// repository (`local` or `remote`), returning `None` on missing, corrupt, or
+/// symlinked state files.
+pub(crate) fn read_verify(config: &Config, host: &str, remote: bool) -> Option<VerifyState> {
+    let path = state_path(config);
+    if collides_with_config(config, &path) {
+        return None;
+    }
+    let mut file = load_lenient(config, &path)?;
+    let entry = file.hosts.remove(host)?;
+    if remote {
+        entry.remote_verify
+    } else {
+        entry.local_verify
+    }
+}
+
+/// Persists scheduled verification state for one host and repository in place,
+/// preserving healthy-run metadata, the sibling repository's verification
+/// state, other hosts, and prune flags. Logs a sanitized warning on write error
+/// without failing the backup.
+pub(crate) fn save_verify(config: &Config, host: &str, remote: bool, verify: VerifyState) {
+    if let Err(err) = check_state_path(config) {
+        warn!("{}", mask_state_text(config, &format!("{err:#}")));
+        return;
+    }
+    let path = state_path(config);
+    let mut state = load_lenient(config, &path).unwrap_or_default();
+    let entry = state.hosts.entry(host.to_owned()).or_default();
+    if remote {
+        entry.remote_verify = Some(verify);
+    } else {
+        entry.local_verify = Some(verify);
+    }
     if let Err(err) = write_state(&path, &state) {
         warn!(
             "cannot save backup state {}: {}",
@@ -320,5 +380,78 @@ mod tests {
         fs::write(&outside, "local_prune_pending = true\n").unwrap();
         symlink(&outside, &path).unwrap();
         assert!(!is_prune_pending(&config, false));
+        assert_eq!(read_verify(&config, "nuc", true), None);
+    }
+
+    #[test]
+    fn save_host_healthy_preserves_verify_state_and_legacy_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let path = state_path(&config);
+
+        fs::write(
+            &path,
+            "local_prune_pending = true\n[hosts.other]\nrun = \"20261201T030000Z\"\nstacks = true\napps = [\"radarr\"]\n",
+        )
+        .unwrap();
+        assert_eq!(read_verify(&config, "other", false), None);
+
+        let local_v = sample_verify("aaaa", "2026-12-19", 2);
+        let remote_v = sample_verify("bbbb", "2026-12-19", 5);
+        save_verify(&config, "nuc", false, local_v.clone());
+        save_verify(&config, "nuc", true, remote_v.clone());
+
+        save_host_healthy(
+            &config,
+            "nuc",
+            "20261220T030000Z".to_owned(),
+            true,
+            vec!["plex".to_owned()],
+        );
+        assert!(is_prune_pending(&config, false));
+        assert_eq!(read_host(&config, "other").apps, vec!["radarr"]);
+        assert_eq!(read_verify(&config, "nuc", false), Some(local_v));
+        assert_eq!(read_verify(&config, "nuc", true), Some(remote_v));
+    }
+
+    #[test]
+    fn save_verify_updates_in_place_with_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let local_v = sample_verify("aaaa", "2026-12-19", 2);
+        let remote_v = sample_verify("bbbb", "2026-12-26", 6);
+
+        save_host_healthy(
+            &config,
+            "nuc",
+            "20261220T030000Z".to_owned(),
+            true,
+            vec!["plex".to_owned()],
+        );
+        save_verify(&config, "nuc", false, local_v.clone());
+        save_verify(&config, "nuc", true, remote_v.clone());
+
+        let host = read_host(&config, "nuc");
+        assert_eq!(host.run.as_deref(), Some("20261220T030000Z"));
+        assert_eq!(host.apps, vec!["plex"]);
+        assert_eq!(host.local_verify, Some(local_v));
+        assert_eq!(host.remote_verify, Some(remote_v));
+        assert_eq!(
+            fs::metadata(state_path(&config))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    fn sample_verify(repo_id: &str, date: &str, next_slice: u16) -> VerifyState {
+        VerifyState {
+            repo_id: Some(repo_id.to_owned()),
+            last_date: Some(date.to_owned()),
+            next_slice: Some(next_slice),
+            slice_total: Some(20),
+        }
     }
 }
