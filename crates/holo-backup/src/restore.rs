@@ -311,7 +311,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         "restore",
         crate::run::prepare(config, &env_pass, args.dry_run),
     )?;
-    let restic = prepare_restic(args, config, Some(&interrupt))?;
+    let restic = prepare_restic(args, config, &interrupt)?;
     let loaded = load_restore_run(args, config, &restic, Some(&interrupt))?;
     let mut extra_secrets = load_archived_secrets(
         &restic,
@@ -375,13 +375,13 @@ fn load_archived_secrets(
     }
 }
 
-fn prepare_restic(
-    args: &RestoreArgs,
-    config: &Config,
-    interrupt: Option<&Interrupt>,
-) -> Result<Restic> {
+fn prepare_restic(args: &RestoreArgs, config: &Config, interrupt: &Interrupt) -> Result<Restic> {
     let check = || -> Result<Restic> {
-        let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
+        let prepared = interrupt.with_cancel_handle(|cancel| {
+            Restic::prepare(config, repo::cache_dir(), None, Some(cancel))
+        });
+        interrupt.check()?;
+        let restic = prepared?;
         if !args.scope.config {
             restic.ensure_static()?;
             let exe = std::env::current_exe()?
@@ -391,10 +391,7 @@ fn prepare_restic(
         }
         Ok(restic)
     };
-    match interrupt {
-        Some(int) => int.finish("restore", check()),
-        None => check(),
-    }
+    interrupt.finish("restore", check())
 }
 
 fn load_restore_run(

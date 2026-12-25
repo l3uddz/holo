@@ -7605,6 +7605,7 @@ fn backup_show_closed_pipe_and_parallel_restore_plan_cat_tree() {
     assert_parallel_restore_cat_tree_deterministic_error(&fx);
     assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--overwrite-config"]);
     assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--dry-run"]);
+    assert_restore_version_probe_sigint(&fx);
 }
 
 fn assert_closed_pipe_backup_commands(fx: &Fixture) {
@@ -7853,6 +7854,70 @@ fn assert_cat_tree_sigint_cleanup(
     assert!(
         leaked_tmp.is_empty(),
         "{label}: temp directories leaked in TMPDIR after SIGINT: {leaked_tmp:?}"
+    );
+}
+
+fn assert_restore_version_probe_sigint(fx: &Fixture) {
+    let pid_file = fx.path("version-probe.pid");
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = version ]; then\n\
+           printf '%s\\n' \"$$\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+           exec sleep 30\n\
+         fi\n\
+         exec '{1}' \"$@\"\n",
+        pid_file.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !pid_file.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(pid_file.exists(), "restic version probe did not start");
+    let raw_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let sent = Instant::now();
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        sent.elapsed() < Duration::from_secs(5),
+        "dry-run restore hung after SIGINT during `restic version`: {:?}\n{err}",
+        sent.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(130), "{err}");
+    assert!(
+        err.contains("restore interrupted") && !err.contains("`restic version` failed"),
+        "{err}"
+    );
+    let probe_pid = Pid::from_raw(raw_pid).unwrap();
+    assert!(
+        rustix::process::test_kill_process(probe_pid).is_err(),
+        "stalled `restic version` child {raw_pid} survived SIGINT"
+    );
+    let _ = fs::remove_file(fx.path("bin/restic"));
+    let follow_up = fx
+        .holo()
+        .args(["restore", FIRST_RUN, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        follow_up.status.success(),
+        "backup lock must be released after version-probe SIGINT:\n{}",
+        String::from_utf8_lossy(&follow_up.stderr)
     );
 }
 
