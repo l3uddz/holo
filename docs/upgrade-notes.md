@@ -5,6 +5,35 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Automatic verification for scheduled backups
+
+Scheduled backups now run `restic check --retry-lock 30s` automatically after
+a clean run and maintenance whenever a repository is due. The defaults are
+`backup_verify_days = 7` (calendar days in `timezone`, or UTC when unset) and
+`backup_verify_data = rotate/20` (roughly 5% of packs per check in rotating
+slices).
+
+- **First scheduled run after upgrading:** each active repository has no prior
+  verification record, so the next scheduled run checks slice `1/20` after
+  backup and maintenance finish.
+- **Schedules installed before holo 0.17.0:** schedules created by holo 0.17.0
+  or newer already pass `--scheduled` and activate automatic verification
+  without changes. If your `holo-backup.service` runs plain
+  `holo backup create` without `--scheduled`, automatic verification stays off
+  until you run `holo backup schedule daily` or `holo backup schedule weekly`
+  again (`holo backup schedule show` notes the exact command on stderr).
+- **Local-only hosts with a bad `timezone`:** while `backup_verify_days` is at
+  least `1`, scheduled runs validate `timezone` before writing snapshots. Fix
+  `timezone` with `holo config set timezone <zone>`, unset it for UTC, or set
+  `backup_verify_days` to `0`.
+- **Tuning or turning it off:** on an egress-metered remote, switch to
+  structure-only checks (`holo config set backup_verify_data off`), set an
+  approximate byte target (`holo config set backup_verify_data 500M`), or
+  disable scheduled checks (`holo config set backup_verify_days 0`). If you
+  downgrade to an older holo that does not recognize these keys, unset them
+  first with `holo config unset backup_verify_days` and
+  `holo config unset backup_verify_data`.
+
 ## Backups now use Restic
 
 holo replaced its tar+zstd backup and restore engine with encrypted,

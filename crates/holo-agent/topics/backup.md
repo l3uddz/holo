@@ -63,8 +63,9 @@ holding `manifest.toml`, `config.toml`, `env.toml`, and every registered stack
   (ISO weeks), and `backup_keep_monthly` (`0..=1000`, evaluated in `timezone`
   or UTC when unset). Failed and incomplete runs are capped at the newest `2`
   without displacing healthy runs.
-- Non-secret run metadata and deferred prune flags live in `backup-state.toml`
-  next to `config.toml` (mode `0600`).
+- Non-secret run metadata, deferred prune flags, and per-repository scheduled
+  verification progress live in `backup-state.toml` next to `config.toml`
+  (mode `0600`).
 - For Google Drive remotes, holo sets `RCLONE_DRIVE_CHUNK_SIZE=128M` unless
   the user configured `chunk_size` in rclone's config or set
   `RCLONE_DRIVE_CHUNK_SIZE`. Never print `rclone`'s config file: it holds
@@ -126,6 +127,11 @@ targets.
 - Show it: `holo backup schedule show`. Turn it off: `holo backup schedule off`.
 - Set it when the user asks: `holo backup schedule daily --at 03:00` or
   `holo backup schedule weekly --day sun --at 03:00`.
+- Scheduled runs (`holo backup create --scheduled`) automatically run
+  `restic check` on due active repositories after clean maintenance using
+  `backup_verify_days` (default `7`, `0` disables) and `backup_verify_data`
+  (default `rotate/20`, or `off`, `all`, `<p>%`, `<n><K|M|G|T>`), and include
+  the `Verify` line in Pushover summaries when configured.
 
 ## Check
 

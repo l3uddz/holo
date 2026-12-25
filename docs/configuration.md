@@ -45,6 +45,8 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `backup_keep_monthly` | `HOLO_BACKUP_KEEP_MONTHLY` | | Number of monthly healthy runs to keep on the remote (0 to 1000; remote only, evaluated in `timezone` or UTC) |
 | `backup_min_free` | `HOLO_BACKUP_MIN_FREE` | | Free space to leave in `backup_dir` after a local backup (`backup_keep_local >= 1`). Use bytes or add `K`, `M`, `G` or `T` (with optional `iB`). Use `0` for no minimum. |
 | `backup_notify` | `HOLO_BACKUP_NOTIFY` | | Notification service for scheduled backups. Use `pushover` to turn it on. |
+| `backup_verify_days` | `HOLO_BACKUP_VERIFY_DAYS` | `7` | Minimum calendar days between automatic scheduled repository checks (0 to 365, evaluated in `timezone` or UTC; 0 turns automatic checks off) |
+| `backup_verify_data` | `HOLO_BACKUP_VERIFY_DATA` | `rotate/20` | Pack data read during scheduled repository checks: `off` (structure only), `all`, `rotate/<2..256>`, `<p>%` (above 0 up to 100), or `<n><K\|M\|G\|T>` |
 | `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Prefix for per-stack default (`<prefix>_<stack>`) and link (`<prefix>_link_<name>`) Docker networks |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain in lower case, such as `example.com` |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |

@@ -104,10 +104,24 @@ of that app as `--parent` so unchanged files are not re-read or re-uploaded.
   `backup_dir` are left untouched.
 - **Remote repository:** `<backup_remote>/<host>/repo` via `rclone`.
 - **Cache and temporary packs:** stored under `$XDG_CACHE_HOME/holo/restic`
-  (or `RESTIC_CACHE_DIR`) and `$XDG_CACHE_HOME/holo/restic-tmp`, outside
-  `backup_dir` and outside RAM-backed `/tmp`.
+  (or `RESTIC_CACHE_DIR`) and `$XDG_CACHE_HOME/holo/restic-tmp` (falling back
+  to `$HOME/.cache/holo/restic-tmp` or the system temp folder), outside
+  `backup_dir` and outside RAM-backed `/tmp`. Real locked host-side `restic`
+  commands (`create`, `upload`, `prune`, `verify`, `rm`, and `restore`) use
+  an ephemeral mode-`0700` subdirectory of `restic-tmp` as `TMPDIR` while
+  keeping password files in `$XDG_RUNTIME_DIR` (or the system temp folder)
+  outside it. After a real locked backup command (`create`, `upload`, `prune`,
+  `verify`, or `rm`) succeeds without interruption, holo runs
+  `restic cache --cleanup --no-size` under a non-blocking exclusive
+  `.holo-cache.lock` inside the cache directory to remove stale caches and
+  abandoned `restic-check-cache-*` folders older than 30 days. Dry runs
+  (`--dry-run`) pass `--no-cache` and do not touch the persistent cache,
+  `.holo-cache.lock`, or `restic-tmp` (so remote dry runs read metadata
+  without the local cache).
 - **State file:** `<config_dir>/backup-state.toml` (mode `0600`) stores
-  non-secret last-run metadata and deferred `prune_pending` flags.
+  non-secret last-run metadata, deferred `prune_pending` flags, and
+  per-repository scheduled verification progress keyed by Restic repository
+  ID.
 
 Inside each repository, a backup run consists of:
 
@@ -146,7 +160,8 @@ values from both the active `env.toml` and the snapshot's `env.toml` are
 masked. It defaults to `latest` and refuses incomplete runs.
 
 `holo backup verify [--remote] [--host <host>] [--read-data | --read-data-subset <spec>]`
-takes the backup lock and runs `restic check` on the active repository:
+takes the backup lock and runs `restic check --retry-lock 30s` on the active
+repository:
 
 ```sh
 holo backup verify
@@ -156,10 +171,14 @@ holo backup verify --read-data
 ```
 
 - Passing `--host` implies `--remote`.
+- `--retry-lock 30s` waits up to 30 seconds for a transient repository lock to
+  clear before reporting a lock error.
 - Without `--read-data` or `--read-data-subset`, Restic verifies repository
-  structure, indexes, and trees without downloading pack data.
+  structure, indexes, and trees without checking pack files.
 - `--read-data-subset 5%` (or `1/10`) samples pack files; `--read-data` reads
   and verifies every pack file.
+- Manual `holo backup verify` does not change scheduled verification progress
+  in `backup-state.toml`.
 
 `holo backup prune [--remote] [--max-unused <spec>] [--dry-run]` takes the
 backup lock and runs `restic prune` to reclaim unreferenced pack data (default
@@ -220,8 +239,10 @@ holo config set backup_keep_local 0
 - `holo backup create` (including `--dry-run`) requires `backup_remote` when
   `backup_keep_local` is `0`.
 - holo streams app data directly from the `--network none` helper container
-  over a private Unix socket to `rclone serve restic --stdio` on the host,
-  writing directly to `<backup_remote>/<host>/repo`.
+  over a private Unix socket to
+  `rclone serve restic --stdio --b2-hard-delete` on the host, writing directly
+  to `<backup_remote>/<host>/repo`. `rclone` ignores `--b2-hard-delete` on
+  non-B2 remotes such as Cloudflare R2, S3, and Google Drive.
 - holo never creates `<backup_dir>/repo` and skips `backup_min_free`.
 - In stop-per-app mode, containers remain stopped while their app streams to
   the remote. Use btrfs snapshot mode to keep containers running during
@@ -402,9 +423,9 @@ The default time is `03:00`. For a weekly schedule, the default day is `sun`.
 If `timezone` is set, the timer uses that time zone; otherwise it uses the
 host's local time. Setting a schedule again replaces the previous schedule.
 
-The timer runs a backup of all apps using the usual upload, retention, and
-prune rules. If another command holds the backup lock, the run fails and tries
-again at the next scheduled time.
+The timer runs a backup of all apps using the usual upload, retention, prune,
+and periodic verification rules. If another command holds the backup lock, the
+run fails and tries again at the next scheduled time.
 
 holo tries to enable lingering so the timer runs after you log out. Use
 `holo backup schedule show` to see the next run time, the result of the last
@@ -415,6 +436,56 @@ If you move the holo binary, set the schedule again from the new location.
 The service inherits only `PATH` and `HOLO_CONFIG` from the shell where you
 set the schedule; keep `RESTIC_PASSWORD` in `holo env` (not only in your
 shell) and keep `rclone` settings in `rclone`'s own config file.
+
+### Automatic scheduled verification
+
+After a scheduled backup finishes backup creation, upload, retention, and
+pruning cleanly, holo runs `restic check --retry-lock 30s` under the same
+backup lock on each due active repository (`local` when
+`backup_keep_local >= 1`, `remote` when `backup_remote` is set). Manual
+`holo backup create` runs and failed scheduled runs skip automatic
+verification.
+
+Configure the interval and data scope with two host preferences:
+
+```sh
+holo config set backup_verify_days 7
+holo config set backup_verify_data rotate/20
+```
+
+- `backup_verify_days` (default `7`, range `0` to `365`): minimum calendar
+  days between automatic checks, evaluated in `timezone` (or UTC when unset).
+  Set `0` to turn automatic scheduled verification off.
+- `backup_verify_data` (default `rotate/20`): how much pack data each
+  scheduled check reads:
+  - `rotate/<t>` (`2` to `256`): deterministic pack-ID buckets via
+    `--read-data-subset <n>/<t>`, advancing `1/<t>` through `<t>/<t>` across
+    passing checks. Each check reads roughly `1/<t>` of packs (a small
+    repository can have 0 or more packs in a slice), covering every pack that
+    remains present across a full `<t>`-check cycle.
+  - `off`: structural verification only. Restic still reads repository
+    metadata, indexes, snapshots, and tree blobs, and runs no `--read-data*`
+    pack checks.
+  - `all`: reads and verifies every pack (`--read-data`).
+  - `<p>%` (above `0` up to `100`): reads a random percentage of packs
+    (`--read-data-subset <p>%`).
+  - `<n><K|M|G|T>`: approximate data target (`--read-data-subset <n><unit>`).
+    Restic converts the target into a percentage of whole packs and reads at
+    least one pack when packs exist, so actual reads can exceed `<n><unit>`.
+
+holo stores each repository's verification date and next slice in
+`backup-state.toml`, keyed by Restic's repository ID. Replacing a repository
+or changing the `rotate/<t>` denominator starts immediately at slice `1`. On
+a failed check, holo warns, keeps the failing slice due for the next run,
+still verifies the remote repository if local failed, and exits with 1. On
+`SIGINT` or `SIGTERM`, holo stops verification, keeps the saved backup run
+and any earlier completed repository pass, leaves the interrupted repository
+due, and exits with 130.
+
+If a schedule was installed by an older holo whose service runs
+`holo backup create` without `--scheduled`, automatic verification does not
+run until you set the schedule again (`holo backup schedule show` warns on
+stderr).
 
 ### Get backup notifications
 
@@ -443,14 +514,24 @@ Apps 2, added 4.2 MiB, 77.0 MiB total
 • app2 (added 0 B, 3.0 KiB total)
 Remote uploaded
 Cleanup removed 1 local run
+Verify passed (slice 1/20)
 Free in backup_dir 59.2 GiB
 ```
 
 - The apps are ordered largest total size first. If a message would exceed
-  Pushover's 1,024-character limit, holo keeps every labelled line and ends
+  Pushover's 1,024-character limit, holo keeps every labelled line (including
+  `Verify` when verification ran) and ends
   the list with `• … <N> more apps`.
 - A `Failed` line lists any app failures; `(restart)` means holo could not
   start that app's containers again.
+- When scheduled verification runs, the `Verify` line reports the mode
+  (`slice <n>/<t>`, `structure only`, `all data`, `<p>% data`, or
+  `<n><K|M|G|T> data`) and outcome (`passed`, `failed`, or per-repository
+  results when both local and remote repositories are active). When no
+  repository is due, holo omits the `Verify` line.
+- A verification failure sends `Backup failed on <host>` at priority 1. An
+  interruption during verification sends `Backup interrupted on <host>` at
+  priority 1 stating that the run was saved and verification was interrupted.
 - When `backup_keep_local` is `0`, the `Remote` line shows `direct` and holo
   omits `Free in backup_dir`.
 - When `backup_min_free` skips a scheduled run, Pushover reports `skipped`
@@ -772,7 +853,11 @@ Each restore lists leftover folders in `data_dir`:
   `backup-stopped` before touching any repository.
 - If a backup or restore fails because another command holds `backup.lock`,
   wait until that command finishes and try again.
-- If `holo backup verify` reports repository damage, check disk health or
-  remote storage before expiring older runs.
+- If `holo backup verify` or automatic scheduled verification reports
+  repository damage, check disk health or remote storage before expiring older
+  runs, and inspect `journalctl --user -u holo-backup`. On an egress-metered
+  remote, lower verification reads with `holo config set backup_verify_data off`
+  (or a target such as `500M`), or disable scheduled checks with
+  `holo config set backup_verify_days 0`.
 - If `holo backup schedule show` shows `failed`, read the log with
   `journalctl --user -u holo-backup`.
