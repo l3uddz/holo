@@ -7606,6 +7606,8 @@ fn backup_show_closed_pipe_and_parallel_restore_plan_cat_tree() {
     assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--overwrite-config"]);
     assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--dry-run"]);
     assert_restore_version_probe_sigint(&fx);
+    assert_restore_mise_shim_sigint(&fx);
+    assert_restore_dry_run_docker_ps_sigint(&fx);
 }
 
 fn assert_closed_pipe_backup_commands(fx: &Fixture) {
@@ -7872,9 +7874,93 @@ fn assert_restore_version_probe_sigint(fx: &Fixture) {
     fx.write("bin/restic", &wrapper);
     fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
 
-    let child = fx
-        .holo()
-        .args(["restore", FIRST_RUN, "--dry-run"])
+    let mut cmd = fx.holo();
+    cmd.args(["restore", FIRST_RUN, "--dry-run"]);
+    assert_stalled_probe_sigint(
+        &mut cmd,
+        &pid_file,
+        "restic version",
+        "`restic version` failed",
+    );
+    let _ = fs::remove_file(fx.path("bin/restic"));
+    assert_dry_run_lock_released(fx, "restic version");
+}
+
+fn assert_restore_mise_shim_sigint(fx: &Fixture) {
+    let pid_file = fx.path("mise-probe.pid");
+    let shims_dir = fx.path("mise/shims");
+    fs::create_dir_all(&shims_dir).unwrap();
+    let shim = shims_dir.join("restic");
+    fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_mise = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = which ] && [ \"$2\" = restic ]; then\n\
+           printf '%s\\n' \"$$\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+           exec sleep 30\n\
+         fi\n\
+         exit 1\n",
+        pid_file.display(),
+    );
+    fx.write("bin/mise", &fake_mise);
+    fs::set_permissions(fx.path("bin/mise"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = fx.holo();
+    cmd.env(
+        "PATH",
+        common::path_with_dirs(&[
+            &shims_dir,
+            &fx.path("bin"),
+            fake_bin(),
+            restic_bin().parent().unwrap(),
+            rclone_bin().parent().unwrap(),
+        ]),
+    )
+    .args(["restore", FIRST_RUN, "--dry-run"]);
+    assert_stalled_probe_sigint(
+        &mut cmd,
+        &pid_file,
+        "mise which restic",
+        "`mise which restic` failed",
+    );
+    let _ = fs::remove_file(fx.path("bin/mise"));
+    assert_dry_run_lock_released(fx, "mise which restic");
+}
+
+fn assert_restore_dry_run_docker_ps_sigint(fx: &Fixture) {
+    let pid_file = fx.path("docker-ps.pid");
+    let fake_docker = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = ps ]; then\n\
+           printf '%s\\n' \"$$\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+           exec sleep 30\n\
+         fi\n\
+         exec '{1}/docker' \"$@\"\n",
+        pid_file.display(),
+        fake_bin().display(),
+    );
+    fx.write("bin/docker", &fake_docker);
+    fs::set_permissions(fx.path("bin/docker"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = fx.holo();
+    cmd.args(["restore", FIRST_RUN, "--dry-run"]);
+    assert_stalled_probe_sigint(
+        &mut cmd,
+        &pid_file,
+        "docker ps",
+        "timed out waiting for docker ps",
+    );
+    let _ = fs::remove_file(fx.path("bin/docker"));
+    assert_dry_run_lock_released(fx, "docker ps");
+}
+
+fn assert_stalled_probe_sigint(
+    cmd: &mut Command,
+    pid_file: &Path,
+    label: &str,
+    forbidden_err: &str,
+) {
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7883,8 +7969,8 @@ fn assert_restore_version_probe_sigint(fx: &Fixture) {
     while Instant::now() < deadline && !pid_file.exists() {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(pid_file.exists(), "restic version probe did not start");
-    let raw_pid: i32 = fs::read_to_string(&pid_file)
+    assert!(pid_file.exists(), "{label} probe did not start");
+    let raw_pid: i32 = fs::read_to_string(pid_file)
         .unwrap()
         .trim()
         .parse()
@@ -7895,20 +7981,22 @@ fn assert_restore_version_probe_sigint(fx: &Fixture) {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         sent.elapsed() < Duration::from_secs(5),
-        "dry-run restore hung after SIGINT during `restic version`: {:?}\n{err}",
+        "dry-run restore hung after SIGINT during `{label}`: {:?}\n{err}",
         sent.elapsed()
     );
-    assert_eq!(out.status.code(), Some(130), "{err}");
+    assert_eq!(out.status.code(), Some(130), "{label}:\n{err}");
     assert!(
-        err.contains("restore interrupted") && !err.contains("`restic version` failed"),
-        "{err}"
+        err.contains("restore interrupted") && !err.contains(forbidden_err),
+        "{label}:\n{err}"
     );
     let probe_pid = Pid::from_raw(raw_pid).unwrap();
     assert!(
         rustix::process::test_kill_process(probe_pid).is_err(),
-        "stalled `restic version` child {raw_pid} survived SIGINT"
+        "stalled `{label}` child {raw_pid} survived SIGINT"
     );
-    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_dry_run_lock_released(fx: &Fixture, label: &str) {
     let follow_up = fx
         .holo()
         .args(["restore", FIRST_RUN, "--dry-run"])
@@ -7916,7 +8004,7 @@ fn assert_restore_version_probe_sigint(fx: &Fixture) {
         .unwrap();
     assert!(
         follow_up.status.success(),
-        "backup lock must be released after version-probe SIGINT:\n{}",
+        "backup lock must be released after `{label}` SIGINT:\n{}",
         String::from_utf8_lossy(&follow_up.stderr)
     );
 }

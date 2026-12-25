@@ -6,6 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
@@ -335,7 +336,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         let result =
             Plan::build(args, config, &restic, &loaded, remap, Some(&interrupt)).and_then(|plan| {
                 interrupt.check()?;
-                plan.preview(config, args.discard_old)?;
+                plan.preview(config, args.discard_old, &interrupt)?;
                 plan.check_space_dry_run()?;
                 Ok(plan.status())
             });
@@ -873,14 +874,14 @@ impl Plan {
         }
     }
 
-    fn preview(&self, current: &Config, discard: bool) -> Result<()> {
+    fn preview(&self, current: &Config, discard: bool, interrupt: &Interrupt) -> Result<()> {
         if let Some(config) = &self.config {
             config.report();
         }
         if self.apps.is_empty() {
             return Ok(());
         }
-        dry_run(current, &self.apps, &self.data, discard)
+        dry_run(current, &self.apps, &self.data, discard, interrupt)
     }
 }
 
@@ -1210,8 +1211,16 @@ fn plan_apps(
     Ok((apps, space))
 }
 
-fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
-    let containers = Containers::read(config)?;
+const DRY_RUN_DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn dry_run(
+    config: &Config,
+    apps: &[AppRestore],
+    data: &Path,
+    discard: bool,
+    interrupt: &Interrupt,
+) -> Result<()> {
+    let containers = Containers::read_cancellable(config, interrupt, DRY_RUN_DOCKER_TIMEOUT)?;
     for app in apps {
         let paths = &app.paths;
         note!(

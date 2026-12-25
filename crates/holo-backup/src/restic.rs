@@ -232,7 +232,7 @@ fn is_owned_dir(path: &Path) -> bool {
 }
 
 /// Finds `restic` on `PATH`, resolving `mise` shims to the real executable.
-pub(crate) fn find_binary() -> Result<PathBuf> {
+pub(crate) fn find_binary(cancel: Option<&CancelHandle>) -> Result<PathBuf> {
     let path_var = env::var_os("PATH").unwrap_or_default();
     let candidate = env::split_paths(&path_var)
         .map(|dir| dir.join("restic"))
@@ -241,13 +241,13 @@ pub(crate) fn find_binary() -> Result<PathBuf> {
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         })
         .context("restic is missing from PATH; install static restic 0.18.0 or newer")?;
-    let resolved = unwrap_mise_shim(&candidate)?;
+    let resolved = unwrap_mise_shim(&candidate, cancel)?;
     resolved
         .canonicalize()
         .with_context(|| format!("resolve restic binary {}", resolved.display()))
 }
 
-fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
+fn unwrap_mise_shim(candidate: &Path, cancel: Option<&CancelHandle>) -> Result<PathBuf> {
     let canonical = candidate
         .canonicalize()
         .unwrap_or_else(|_| candidate.to_path_buf());
@@ -271,9 +271,11 @@ fn unwrap_mise_shim(candidate: &Path) -> Result<PathBuf> {
     {
         cmd.env("MISE_DATA_DIR", mise_data);
     }
-    let output = cmd
-        .output()
-        .context("resolve restic through `mise which restic`")?;
+    let output = match cancel {
+        Some(handle) => handle.output(&mut cmd),
+        None => cmd.output(),
+    }
+    .context("resolve restic through `mise which restic`")?;
     ensure!(
         output.status.success(),
         "`mise which restic` failed; install restic 0.18.0 or newer"
@@ -1147,7 +1149,7 @@ impl Restic {
         drive_chunk_size: Option<&'static str>,
         cancel: Option<&CancelHandle>,
     ) -> Result<Self> {
-        let bin = find_binary()?;
+        let bin = find_binary(cancel)?;
         check_version(&bin, cancel)?;
         let password = resolve_password(config)?;
         Ok(Self {
