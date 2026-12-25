@@ -130,8 +130,8 @@ targets.
 - Scheduled runs (`holo backup create --scheduled`) automatically run
   `restic check` on due active repositories after clean maintenance using
   `backup_verify_days` (default `7`, `0` disables) and `backup_verify_data`
-  (default `rotate/20`, or `off`, `all`, `<p>%`, `<n><K|M|G|T>`), and include
-  the `Verify` line in Pushover summaries when configured.
+  (default `rotate/20`, or `rotate/<t>`, `off`, `all`, `<p>%`, `<n><K|M|G|T>`),
+  and include the `Verify` line in Pushover summaries when configured.
 
 ## Check
 

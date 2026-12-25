@@ -475,7 +475,8 @@ holo config set backup_verify_data rotate/20
 
 holo stores each repository's verification date and next slice in
 `backup-state.toml`, keyed by Restic's repository ID. Replacing a repository
-or changing the `rotate/<t>` denominator starts immediately at slice `1`. On
+makes verification immediately due at slice `1`; changing the `rotate/<t>`
+denominator resets rotation to slice `1` at the next due check. On
 a failed check, holo warns, keeps the failing slice due for the next run,
 still verifies the remote repository if local failed, and exits with 1. On
 `SIGINT` or `SIGTERM`, holo stops verification, keeps the saved backup run
@@ -514,7 +515,7 @@ Apps 2, added 4.2 MiB, 77.0 MiB total
 • app2 (added 0 B, 3.0 KiB total)
 Remote uploaded
 Cleanup removed 1 local run
-Verify passed (slice 1/20)
+Verify local and remote passed (slice 1/20)
 Free in backup_dir 59.2 GiB
 ```
 
@@ -526,9 +527,11 @@ Free in backup_dir 59.2 GiB
   start that app's containers again.
 - When scheduled verification runs, the `Verify` line reports the mode
   (`slice <n>/<t>`, `structure only`, `all data`, `<p>% data`, or
-  `<n><K|M|G|T> data`) and outcome (`passed`, `failed`, or per-repository
-  results when both local and remote repositories are active). When no
-  repository is due, holo omits the `Verify` line.
+  `<n><K|M|G|T> data`) and outcome: `passed (<mode>)` or `failed (<mode>)`
+  when one repository is active, `local and remote passed (<mode>)` when both
+  local and remote pass with the same mode, or semicolon-separated
+  per-repository results otherwise. When no repository is due, holo omits the
+  `Verify` line.
 - A verification failure sends `Backup failed on <host>` at priority 1. An
   interruption during verification sends `Backup interrupted on <host>` at
   priority 1 stating that the run was saved and verification was interrupted.
