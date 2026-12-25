@@ -344,7 +344,7 @@ fn collect_gfs_buckets<'a>(
     Ok(())
 }
 
-fn parse_run_timestamp(time: &str) -> Result<Timestamp> {
+pub(crate) fn parse_run_timestamp(time: &str) -> Result<Timestamp> {
     ensure!(
         is_timestamp(time.as_bytes()),
         "invalid backup run timestamp `{time}`"

@@ -4,6 +4,7 @@
 mod backup_run;
 pub(crate) mod maintenance;
 pub(crate) mod state;
+mod verify;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,9 @@ impl Create<'_> {
         if self.config.get(Key::BackupRemote).is_some() {
             let _ = RemotePolicy::from_config(self.config)?;
             let _ = retention::load_timezone(self.config.get(Key::Timezone))?;
+        }
+        if self.args.scheduled {
+            verify::validate_scheduled_policy(self.config)?;
         }
         Ok(())
     }
@@ -435,7 +439,7 @@ impl Create<'_> {
         let mut summary = notification.map(|n| &mut n.summary);
         let maint = maintain(&params, summary.as_deref_mut());
         if let Some(base) = base
-            && let Some(sum) = summary
+            && let Some(sum) = summary.as_deref_mut()
         {
             sum.free = manifest::free_space(base).ok();
         }
@@ -444,11 +448,55 @@ impl Create<'_> {
         } else {
             interrupt.finish("backup", maint)?
         };
-        let code = ExitCode::from(u8::from(done.app_failed || maint_failed));
+        let mut failed = done.app_failed || maint_failed;
+        if self.args.scheduled && !failed && !interrupt.cancelled() {
+            failed |= self.run_scheduled_verify(
+                target,
+                restic,
+                &done.manifest.host,
+                &done.manifest.time,
+                interrupt,
+                summary,
+            )?;
+        }
+        let code = ExitCode::from(u8::from(failed));
         if code == ExitCode::SUCCESS {
             restic.cleanup_cache(self.config, interrupt);
         }
         Ok(code)
+    }
+
+    fn run_scheduled_verify(
+        &self,
+        target: &RepoTarget,
+        restic: &Restic,
+        host: &str,
+        run_time: &str,
+        interrupt: &Interrupt,
+        summary: Option<&mut crate::notify::Summary>,
+    ) -> Result<bool> {
+        let remote_owned = if target.is_remote() || self.config.get(Key::BackupRemote).is_none() {
+            None
+        } else {
+            Some(repo::remote_repo(self.config, host)?)
+        };
+        let (local_target, remote_target) = if target.is_remote() {
+            (None, Some(target))
+        } else {
+            (Some(target), remote_owned.as_ref())
+        };
+        verify::run_scheduled(
+            &verify::VerifyParams {
+                config: self.config,
+                restic,
+                host,
+                run_time,
+                local_target,
+                remote_target,
+                interrupt,
+            },
+            summary,
+        )
     }
 }
 

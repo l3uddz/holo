@@ -1855,6 +1855,483 @@ mod notifications {
         assert!(body.contains("<b>Remote</b> upload failed"), "{body}");
         assert!(!body.contains("<b>Remote</b> uploaded"), "{body}");
     }
+
+    fn setup_pushover_fixture() -> (Fixture, Server) {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.write(
+            "config/env.toml",
+            &format!(
+                "PUSHOVER_APP_TOKEN = \"{APP}\"\n\
+                 PUSHOVER_USER_KEY = \"{USER}\"\n\
+                 RESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"
+            ),
+        );
+        (fx, Server::accepting())
+    }
+
+    fn scheduled_direct_cmd(
+        fx: &Fixture,
+        server: &Server,
+        time: &str,
+        days: &str,
+        data: &str,
+    ) -> Command {
+        let mut cmd = fx.remote_create_at(time);
+        cmd.arg("--scheduled")
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_TIMEZONE", "UTC")
+            .env("HOLO_BACKUP_VERIFY_DAYS", days)
+            .env("HOLO_BACKUP_VERIFY_DATA", data)
+            .env("HOLO_PUSHOVER_API", server.origin());
+        cmd
+    }
+
+    fn read_state_file(fx: &Fixture) -> String {
+        fs::read_to_string(fx.path("config/backup-state.toml")).unwrap_or_default()
+    }
+
+    #[test]
+    fn scheduled_verify_rotation_jitter_manual_preserve_and_modes() {
+        let (fx, server) = setup_pushover_fixture();
+        let log = fx.path("verify-calls.log");
+        install_restic_logger(&fx, &log);
+
+        let state_after_first = assert_first_scheduled_direct_verify(&fx, &server, &log);
+        assert_manual_runs_preserve_verify_state(&fx, &log, &state_after_first);
+        assert_within_interval_skips_and_jitter_advances(&fx, &server, &log);
+        assert_verify_future_and_wrap(&fx, &server, &log);
+        assert_verify_all_data_modes(&server);
+    }
+
+    fn assert_first_scheduled_direct_verify(fx: &Fixture, server: &Server, log: &Path) -> String {
+        assert_ok(
+            &scheduled_direct_cmd(fx, server, "20261219T060400Z", "7", "rotate/20")
+                .output()
+                .unwrap(),
+            "first scheduled direct run",
+        );
+        let msgs = server.received(2);
+        assert_eq!(msgs[1].form["title"], "Backup finished on server1");
+        assert_eq!(msgs[1].form["priority"], "0");
+        assert!(
+            msgs[1].form["message"].contains("<b>Verify</b> passed (slice 1/20)"),
+            "{}",
+            msgs[1].form["message"]
+        );
+        let st = read_state_file(fx);
+        assert!(
+            st.contains("last_date = \"2026-12-19\"")
+                && st.contains("next_slice = 2")
+                && st.contains("slice_total = 20"),
+            "{st}"
+        );
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains(" check --retry-lock 30s --read-data-subset 1/20")
+        );
+        st
+    }
+
+    fn assert_within_interval_skips_and_jitter_advances(fx: &Fixture, server: &Server, log: &Path) {
+        let _ = fs::remove_file(log);
+        assert_ok(
+            &scheduled_direct_cmd(fx, server, "20261222T060000Z", "7", "rotate/20")
+                .output()
+                .unwrap(),
+            "within-interval scheduled run",
+        );
+        let skip_msgs = server.received(2);
+        assert!(!skip_msgs[1].form["message"].contains("<b>Verify</b>"));
+        assert!(!fs::read_to_string(log).unwrap().contains(" check "));
+
+        // 6d 23h 56m after 2026-12-19 06:04 UTC -> 7 calendar days -> runs slice 2/20.
+        let _ = fs::remove_file(log);
+        assert_ok(
+            &scheduled_direct_cmd(fx, server, "20261226T060000Z", "7", "rotate/20")
+                .output()
+                .unwrap(),
+            "weekly jitter rollover",
+        );
+        let week_msgs = server.received(2);
+        assert!(week_msgs[1].form["message"].contains("<b>Verify</b> passed (slice 2/20)"));
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains(" check --retry-lock 30s --read-data-subset 2/20")
+        );
+    }
+
+    fn assert_manual_runs_preserve_verify_state(fx: &Fixture, log: &Path, expected_state: &str) {
+        let _ = fs::remove_file(log);
+        assert_ok(
+            &fx.remote_create_at("20261221T060000Z")
+                .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+                .env("HOLO_HOSTNAME", "server1")
+                .output()
+                .unwrap(),
+            "intervening manual direct run",
+        );
+        assert!(!fs::read_to_string(log).unwrap().contains(" check "));
+        let after_manual = read_state_file(fx);
+        assert!(
+            after_manual.contains("last_date = \"2026-12-19\""),
+            "{after_manual}"
+        );
+        assert!(after_manual.contains("next_slice = 2"), "{after_manual}");
+
+        assert_ok(
+            &fx.remote()
+                .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+                .env("HOLO_HOSTNAME", "server1")
+                .args(["backup", "verify"])
+                .output()
+                .unwrap(),
+            "manual verify",
+        );
+        let after_verify = read_state_file(fx);
+        assert!(
+            after_verify.contains("last_date = \"2026-12-19\"")
+                && after_verify.contains("next_slice = 2")
+                && expected_state.contains("repo_id = "),
+            "{after_verify}"
+        );
+    }
+
+    fn assert_verify_future_and_wrap(fx: &Fixture, server: &Server, log: &Path) {
+        let state_path = fx.path("config/backup-state.toml");
+        let current = read_state_file(fx);
+        let tol = current.replace("last_date = \"2026-12-26\"", "last_date = \"2026-12-28\"");
+        fs::write(&state_path, &tol).unwrap();
+        let _ = fs::remove_file(log);
+        assert_ok(
+            &scheduled_direct_cmd(fx, server, "20261227T060000Z", "7", "rotate/20")
+                .output()
+                .unwrap(),
+            "1-day future tolerance",
+        );
+        let _ = server.received(2);
+        assert!(!fs::read_to_string(log).unwrap().contains(" check "));
+
+        let future = current
+            .replace("last_date = \"2026-12-26\"", "last_date = \"2027-01-20\"")
+            .replace("next_slice = 3", "next_slice = 20");
+        fs::write(&state_path, &future).unwrap();
+        let _ = fs::remove_file(log);
+        assert_ok(
+            &scheduled_direct_cmd(fx, server, "20261228T060000Z", "7", "rotate/20")
+                .output()
+                .unwrap(),
+            "future self-heal wrap",
+        );
+        let wrap_msgs = server.received(2);
+        assert!(wrap_msgs[1].form["message"].contains("<b>Verify</b> passed (slice 20/20)"));
+        let wrapped = read_state_file(fx);
+        assert!(
+            wrapped.contains("last_date = \"2026-12-28\"") && wrapped.contains("next_slice = 1"),
+            "{wrapped}"
+        );
+    }
+
+    fn assert_verify_all_data_modes(server: &Server) {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.write(
+            "config/env.toml",
+            &format!(
+                "PUSHOVER_APP_TOKEN = \"{APP}\"\n\
+                 PUSHOVER_USER_KEY = \"{USER}\"\n\
+                 RESTIC_PASSWORD = \"{RESTIC_PASS}\"\n"
+            ),
+        );
+        let log = fx.path("mode-calls.log");
+        install_restic_logger(&fx, &log);
+        let mode_cases = [
+            (
+                "20261229T060000Z",
+                "rotate/12",
+                " check --retry-lock 30s --read-data-subset 1/12",
+                "passed (slice 1/12)",
+            ),
+            (
+                "20261230T060000Z",
+                "off",
+                " check --retry-lock 30s",
+                "passed (structure only)",
+            ),
+            (
+                "20261231T060000Z",
+                "all",
+                " check --retry-lock 30s --read-data",
+                "passed (all data)",
+            ),
+            (
+                "20270101T060000Z",
+                "5%",
+                " check --retry-lock 30s --read-data-subset 5%",
+                "passed (5% data)",
+            ),
+            (
+                "20270102T060000Z",
+                "500M",
+                " check --retry-lock 30s --read-data-subset 500M",
+                "passed (500M data)",
+            ),
+        ];
+        for (time, data, expected_flag, expected_msg) in mode_cases {
+            let _ = fs::remove_file(&log);
+            assert_ok(
+                &fx.create_at(time)
+                    .arg("--scheduled")
+                    .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+                    .env("HOLO_BACKUP_NOTIFY", "pushover")
+                    .env("HOLO_HOSTNAME", "server1")
+                    .env("HOLO_TIMEZONE", "UTC")
+                    .env("HOLO_BACKUP_VERIFY_DAYS", "1")
+                    .env("HOLO_BACKUP_VERIFY_DATA", data)
+                    .env("HOLO_PUSHOVER_API", server.origin())
+                    .output()
+                    .unwrap(),
+                data,
+            );
+            let m = server.received(2);
+            assert!(
+                m[1].form["message"].contains(&format!("<b>Verify</b> {expected_msg}")),
+                "{data}: {}",
+                m[1].form["message"]
+            );
+            let calls = fs::read_to_string(&log).unwrap();
+            assert!(calls.contains(expected_flag), "{data}: {calls}");
+            if data == "off" {
+                assert!(!calls.contains("--read-data"), "{calls}");
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_verify_dual_repo_id_change_failure_and_signal() {
+        let (fx, server) = setup_pushover_fixture();
+        let run_dual = |time: &str| {
+            fx.remote_create_at(time)
+                .arg("--scheduled")
+                .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+                .env("HOLO_BACKUP_NOTIFY", "pushover")
+                .env("HOLO_HOSTNAME", "server1")
+                .env("HOLO_TIMEZONE", "UTC")
+                .env("HOLO_BACKUP_VERIFY_DAYS", "7")
+                .env("HOLO_BACKUP_VERIFY_DATA", "rotate/20")
+                .env("HOLO_PUSHOVER_API", server.origin())
+                .output()
+                .unwrap()
+        };
+
+        // 1. Both local and remote verify on first dual-repo scheduled run.
+        assert_ok(&run_dual("20261201T060000Z"), "first dual scheduled run");
+        let msgs = server.received(2);
+        assert!(
+            msgs[1].form["message"].contains("<b>Verify</b> local and remote passed (slice 1/20)"),
+            "{}",
+            msgs[1].form["message"]
+        );
+
+        // 2. Replace ONLY remote repo with a brand-new repo ID while local is
+        //    still within its 7-day interval -> only remote verifies at slice 1/20.
+        fs::remove_dir_all(fx.remote_repo("server1")).unwrap();
+        assert_ok(&run_dual("20261203T060000Z"), "replaced remote repo run");
+        let repl_msgs = server.received(2);
+        assert!(
+            repl_msgs[1].form["message"].contains("<b>Verify</b> remote passed (slice 1/20)"),
+            "{}",
+            repl_msgs[1].form["message"]
+        );
+        assert!(!repl_msgs[1].form["message"].contains("local passed"));
+
+        // 3. Local check failure still verifies remote, exits 1, keeps local slice due.
+        assert_dual_local_failure_continues_to_remote(&fx, &server);
+
+        // 4. SIGTERM during remote check after local pass exits 130, keeps local pass.
+        assert_signal_during_remote_verify_exits_130(&fx, &server);
+    }
+
+    fn assert_dual_local_failure_continues_to_remote(fx: &Fixture, server: &Server) {
+        let script = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" check \"*)\n\
+                 case \" $* \" in\n\
+                   *\" rclone:\"*) ;;\n\
+                   *) echo 'corrupt local pack' >&2; exit 1 ;;\n\
+                 esac\n\
+                 ;;\n\
+             esac\n\
+             exec '{}' \"$@\"\n",
+            restic_bin().display()
+        );
+        fx.write("bin/restic", &script);
+        fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = fx
+            .remote_create_at("20261212T060000Z")
+            .arg("--scheduled")
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_TIMEZONE", "UTC")
+            .env("HOLO_BACKUP_VERIFY_DAYS", "7")
+            .env("HOLO_BACKUP_VERIFY_DATA", "rotate/20")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        let msgs = server.received(2);
+        assert_eq!(msgs[1].form["title"], "Backup failed on server1");
+        assert_eq!(msgs[1].form["priority"], "1");
+        assert!(
+            msgs[1].form["message"]
+                .contains("<b>Verify</b> local failed (slice 2/20); remote passed (slice 2/20)"),
+            "{}",
+            msgs[1].form["message"]
+        );
+        let st = read_state_file(fx);
+        assert!(
+            st.contains("last_date = \"2026-12-01\""),
+            "local state must stay unchanged: {st}"
+        );
+        assert!(
+            st.contains("last_date = \"2026-12-12\""),
+            "remote state must advance: {st}"
+        );
+        let _ = fs::remove_file(fx.path("bin/restic"));
+    }
+
+    fn assert_signal_during_remote_verify_exits_130(fx: &Fixture, server: &Server) {
+        let ready = fx.path("remote-check.ready");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" rclone:\"*\" check \"*)\n\
+                 : > '{}'\n\
+                 sleep 30\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             exec '{}' \"$@\"\n",
+            ready.display(),
+            restic_bin().display()
+        );
+        fx.write("bin/restic", &script);
+        fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let child = fx
+            .remote_create_at("20261220T060000Z")
+            .arg("--scheduled")
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_TIMEZONE", "UTC")
+            .env("HOLO_BACKUP_VERIFY_DAYS", "7")
+            .env("HOLO_BACKUP_VERIFY_DATA", "rotate/20")
+            .env("HOLO_PUSHOVER_API", server.origin())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remote check"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(130), "{err}");
+        assert!(
+            err.contains("verification interrupted; the backup run was saved"),
+            "{err}"
+        );
+        assert_interrupted_verify_pushover_and_state(fx, server);
+        let _ = fs::remove_file(fx.path("bin/restic"));
+    }
+
+    fn assert_interrupted_verify_pushover_and_state(fx: &Fixture, server: &Server) {
+        let msgs = server.received(2);
+        assert_eq!(msgs[1].form["title"], "Backup interrupted on server1");
+        assert_eq!(msgs[1].form["priority"], "1");
+        let body = &msgs[1].form["message"];
+        assert!(
+            body.starts_with("the run was saved; verification was interrupted\n")
+                && body.contains("<b>Verify</b> local passed (slice 2/20)")
+                && !body.contains("remote failed"),
+            "{body}"
+        );
+        let st = read_state_file(fx);
+        assert!(
+            st.contains("last_date = \"2026-12-20\"") && st.contains("last_date = \"2026-12-12\""),
+            "expected local pass saved and remote unchanged: {st}"
+        );
+    }
+
+    #[test]
+    fn scheduled_verify_old_schedule_notes_and_timezone_gating() {
+        let fx = Fixture::with_systemd();
+        fx.app("alpha");
+        fx.schedule("daily").assert().success();
+
+        // Pre---scheduled unit without Pushover warns when verification is enabled.
+        fx.schedule("show")
+            .env("FAKE_EXEC_START", "/usr/bin/holo backup create")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("skips automatic verification"))
+            .stderr(predicate::str::contains(
+                "run holo backup schedule daily --at 03:00 again",
+            ));
+
+        // Pre---scheduled unit with Pushover + verification names both.
+        fx.schedule("show")
+            .env("FAKE_EXEC_START", "/usr/bin/holo backup create")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(
+                "skips notifications and automatic verification",
+            ));
+
+        // Pre---scheduled unit with both off emits no reinstall note.
+        fx.schedule("show")
+            .env("FAKE_EXEC_START", "/usr/bin/holo backup create")
+            .env("HOLO_BACKUP_VERIFY_DAYS", "0")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("older holo").not());
+
+        // Local-only host with unloadable timezone: fails upfront when enabled,
+        // succeeds without verification when disabled.
+        fx.create_at(FIRST_RUN)
+            .arg("--scheduled")
+            .env("HOLO_TIMEZONE", "Mars/Base")
+            .env("HOLO_BACKUP_VERIFY_DAYS", "7")
+            .assert()
+            .code(1);
+        assert!(!fx.local_repo().exists(), "must fail before creating repo");
+
+        assert_ok(
+            &fx.create_at(FIRST_RUN)
+                .arg("--scheduled")
+                .env("HOLO_TIMEZONE", "Mars/Base")
+                .env("HOLO_BACKUP_VERIFY_DAYS", "0")
+                .output()
+                .unwrap(),
+            "disabled verification with unloadable timezone",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
