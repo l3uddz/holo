@@ -54,6 +54,8 @@ pub(crate) struct BackupPayload {
     pub host: String,
     pub tags: Vec<String>,
     pub parent: Option<String>,
+    #[serde(default)]
+    pub no_cache: bool,
 }
 
 /// Reflink-seeding options embedded in [`RestorePayload`].
@@ -543,6 +545,9 @@ fn build_backup_command_with(payload: &BackupPayload, paths: &HelperPaths) -> Co
     if payload.use_bridge {
         add_bridge_options(&mut cmd, paths);
     }
+    if payload.no_cache {
+        cmd.arg("--no-cache");
+    }
     cmd.args([
         "backup",
         &paths.backup_target,
@@ -755,6 +760,7 @@ mod tests {
             host: "nuc".to_owned(),
             tags: vec!["holo".to_owned(), "kind:app".to_owned()],
             parent: Some("abc123".to_owned()),
+            no_cache: false,
         };
         let cmd = build_backup_command_with(&payload, &HelperPaths::container(&payload.app_root));
         let args: Vec<String> = cmd
@@ -778,6 +784,19 @@ mod tests {
             "{joined}"
         );
         assert!(joined.contains("--parent abc123"), "{joined}");
+        assert!(!args.iter().any(|a| a == "--no-cache"), "{args:?}");
+
+        let mut no_cache_payload = payload;
+        no_cache_payload.no_cache = true;
+        let nc_cmd = build_backup_command_with(
+            &no_cache_payload,
+            &HelperPaths::container(&no_cache_payload.app_root),
+        );
+        let nc_args: Vec<String> = nc_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(nc_args.iter().any(|a| a == "--no-cache"), "{nc_args:?}");
     }
 
     fn restore_cmd_args(payload: &RestorePayload, dry_run: bool) -> Vec<String> {

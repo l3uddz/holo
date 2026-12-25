@@ -383,6 +383,11 @@ fn prepare_restic(args: &RestoreArgs, config: &Config, interrupt: &Interrupt) ->
         });
         interrupt.check()?;
         let restic = prepared?;
+        let restic = if args.dry_run {
+            restic.with_no_cache()
+        } else {
+            restic.with_prepared_temp_dir()?
+        };
         if !args.scope.config {
             restic.ensure_static()?;
             let exe = std::env::current_exe()?

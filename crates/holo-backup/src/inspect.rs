@@ -76,8 +76,12 @@ pub(crate) fn rm(config: &Config, run: &str, remote_flag: bool) -> Result<ExitCo
     check_run_name(run)?;
     let _lock = BackupLock::take(config.path())?;
     let interrupt = Interrupt::new(config)?;
-    let result = run_rm(config, run, remote_flag, &interrupt);
-    interrupt.finish("remove", result)
+    let (code, restic) =
+        interrupt.finish("remove", run_rm(config, run, remote_flag, &interrupt))?;
+    if code == ExitCode::SUCCESS {
+        restic.cleanup_cache(config, &interrupt);
+    }
+    Ok(code)
 }
 
 fn run_rm(
@@ -85,7 +89,7 @@ fn run_rm(
     run: &str,
     remote_flag: bool,
     interrupt: &Interrupt,
-) -> Result<ExitCode> {
+) -> Result<(ExitCode, Restic)> {
     let host = manifest::host_name(config)?;
     let (target, leftover) = repo::select_active(config, &host, remote_flag, false)?;
     warn_leftover_local(config, leftover.as_deref());
@@ -97,7 +101,8 @@ fn run_rm(
     } else {
         None
     };
-    let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
+    let restic =
+        Restic::prepare(config, repo::cache_dir(), chunk_size, None)?.with_prepared_temp_dir()?;
     let repo_arg = target.restic_arg();
     repo::validate_existing(&restic, config, &target, interrupt)?;
     let snaps = restic
@@ -125,7 +130,7 @@ fn run_rm(
         "removed run {run} from {}",
         restic::sanitize(config, None, restic.password(), &repo_arg)
     );
-    Ok(ExitCode::SUCCESS)
+    Ok((ExitCode::SUCCESS, restic))
 }
 
 /// Result of resolving a published run, including any candidates that failed

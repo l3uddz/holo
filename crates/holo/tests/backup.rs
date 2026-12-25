@@ -5355,6 +5355,10 @@ fn bearer_token_command_failure_redacts_command_and_multiline_output() {
     // Bridge path (`backup_keep_local = 0` with `-v`): JSON `{...}`, `Warning:`,
     // `Fatal:`, and trailing lines from a failing `bearer_token_command` must
     // never leak through `bridge::record_stderr_text` debug logs.
+    assert_bridge_bearer_redaction_and_b2_hard_delete();
+}
+
+fn assert_bridge_bearer_redaction_and_b2_hard_delete() {
     let fx_bridge = Fixture::new();
     fx_bridge.app("alpha");
     let bridge_tok = fx_bridge.path("bridge-tok");
@@ -8063,4 +8067,293 @@ fn assert_parallel_restore_cat_tree_deterministic_error(fx: &Fixture) {
         "expected deterministic earliest-app error (alpha): {err}"
     );
     let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn age_dir_40_days(path: &Path) {
+    let status = Command::new("touch")
+        .args(["-d", "40 days ago"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "touch -d failed for {}", path.display());
+}
+
+fn install_restic_logger(fx: &Fixture, log: &Path) {
+    let script = format!(
+        "#!/bin/sh\n\
+         printf 'TMPDIR=%s ARGS=%s\\n' \"${{TMPDIR:-}}\" \"$*\" >> '{}'\n\
+         exec '{}' \"$@\"\n",
+        log.display(),
+        restic_bin().display()
+    );
+    fx.write("bin/restic", &script);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn host_restic_tmpdir_retry_lock_and_dry_run_isolation() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    assert_ok(&fx.create_at(FIRST_RUN).output().unwrap(), "first create");
+
+    let log = fx.path("restic-calls.log");
+    install_restic_logger(&fx, &log);
+    let tmp_root = fx.path("xdg-cache/holo/restic-tmp");
+    let runtime_dir = fx.path("xdg-runtime");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_prune_host_tmpdir(&fx, &log, &tmp_root, Some(&runtime_dir));
+    assert_prune_host_tmpdir(&fx, &log, &tmp_root, None);
+    assert_verify_passes_retry_lock(&fx, &log, &tmp_root);
+    assert_dry_runs_with_absent_cache(&fx, &log, &tmp_root);
+    assert_dry_runs_preserve_stale_cache(&fx, &tmp_root);
+    assert_unlocked_readers_leave_restic_tmp_and_stale_cache(&fx, &tmp_root);
+}
+
+fn assert_ok(out: &std::process::Output, label: &str) {
+    assert!(
+        out.status.success(),
+        "{label} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_prune_host_tmpdir(fx: &Fixture, log: &Path, tmp_root: &Path, runtime_dir: Option<&Path>) {
+    let _ = fs::remove_file(log);
+    let mut cmd = fx.holo();
+    cmd.args(["backup", "prune"]);
+    match runtime_dir {
+        Some(dir) => cmd.env("XDG_RUNTIME_DIR", dir),
+        None => cmd.env_remove("XDG_RUNTIME_DIR"),
+    };
+    assert_ok(&cmd.output().unwrap(), "prune");
+    let entries = fs::read_to_string(log).unwrap();
+    let prune_line = entries
+        .lines()
+        .find(|line| line.contains(" prune "))
+        .unwrap();
+    let tmp_prefix = format!("TMPDIR={}/host-", tmp_root.display());
+    assert!(prune_line.starts_with(&tmp_prefix), "{prune_line}");
+    let child_tmp = prune_line
+        .strip_prefix("TMPDIR=")
+        .unwrap()
+        .split_once(" ARGS=")
+        .unwrap()
+        .0;
+    let pass_arg = prune_line
+        .split("--password-file ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(
+        !pass_arg.starts_with(child_tmp),
+        "{pass_arg} vs {child_tmp}"
+    );
+    if let Some(dir) = runtime_dir {
+        assert!(
+            pass_arg.starts_with(&dir.display().to_string()),
+            "{pass_arg}"
+        );
+    }
+    assert!(!Path::new(child_tmp).exists(), "{child_tmp} survived exit");
+}
+
+fn assert_verify_passes_retry_lock(fx: &Fixture, log: &Path, tmp_root: &Path) {
+    let _ = fs::remove_file(log);
+    assert_ok(
+        &fx.holo().args(["backup", "verify"]).output().unwrap(),
+        "verify",
+    );
+    let verify_log = fs::read_to_string(log).unwrap();
+    assert!(
+        verify_log.contains(" check --retry-lock 30s")
+            && verify_log.contains(&format!("TMPDIR={}/host-", tmp_root.display())),
+        "{verify_log}"
+    );
+}
+
+fn run_all_dry_runs(fx: &Fixture, cache_dir: &Path) {
+    for args in [
+        &["backup", "create", "--dry-run"][..],
+        &["backup", "prune", "--dry-run"][..],
+        &["restore", FIRST_RUN, "--dry-run"][..],
+    ] {
+        let out = fx
+            .holo()
+            .env("RESTIC_CACHE_DIR", cache_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&out, &format!("dry run {args:?}"));
+    }
+}
+
+fn assert_dry_runs_with_absent_cache(fx: &Fixture, log: &Path, tmp_root: &Path) {
+    let absent_cache = fx.path("absent-cache");
+    let _ = fs::remove_dir_all(tmp_root);
+    let _ = fs::remove_file(log);
+    run_all_dry_runs(fx, &absent_cache);
+    assert!(!absent_cache.exists(), "dry run must not create cache dir");
+    assert!(!tmp_root.exists(), "dry run must not create restic-tmp");
+    let dry_log = fs::read_to_string(log).unwrap();
+    let dry_calls: Vec<&str> = dry_log
+        .lines()
+        .filter(|line| !line.ends_with("ARGS=version"))
+        .collect();
+    assert!(!dry_calls.is_empty(), "expected dry-run restic calls");
+    for line in dry_calls {
+        assert!(line.contains("--no-cache"), "missing --no-cache: {line}");
+        assert!(line.starts_with("TMPDIR= "), "dry run set TMPDIR: {line}");
+    }
+}
+
+fn assert_dry_runs_preserve_stale_cache(fx: &Fixture, tmp_root: &Path) {
+    let stale_root = fx.path("dry-stale-cache");
+    let stale_repo =
+        stale_root.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    fs::create_dir_all(&stale_repo).unwrap();
+    fs::write(stale_repo.join("marker"), "keep").unwrap();
+    age_dir_40_days(&stale_repo);
+    let mtime_before = fs::metadata(&stale_repo).unwrap().modified().unwrap();
+    let _ = fs::remove_dir_all(tmp_root);
+    run_all_dry_runs(fx, &stale_root);
+    assert!(!stale_root.join(".holo-cache.lock").exists());
+    assert!(!tmp_root.exists());
+    assert_eq!(
+        fs::read_to_string(stale_repo.join("marker")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        fs::metadata(&stale_repo).unwrap().modified().unwrap(),
+        mtime_before
+    );
+}
+
+fn assert_unlocked_readers_leave_restic_tmp_and_stale_cache(fx: &Fixture, tmp_root: &Path) {
+    let reader_cache = fx.path("reader-cache");
+    let stale_repo =
+        reader_cache.join("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    fs::create_dir_all(&stale_repo).unwrap();
+    age_dir_40_days(&stale_repo);
+    let _ = fs::remove_dir_all(tmp_root);
+    for args in [&["backup", "ls"][..], &["backup", "show"][..]] {
+        let out = fx
+            .holo()
+            .env("RESTIC_CACHE_DIR", &reader_cache)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&out, &format!("reader {args:?}"));
+    }
+    assert!(!tmp_root.exists(), "readers must not create restic-tmp");
+    assert!(stale_repo.exists(), "readers must not delete stale cache");
+}
+
+#[test]
+fn stale_cache_cleanup_warns_on_partial_removal_and_coordinates_locks() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    assert_ok(&fx.create_at(FIRST_RUN).output().unwrap(), "first create");
+
+    let cache = fx.path("restic-cache");
+    assert_shared_lock_skips_and_uncontended_cleans(&fx, &cache);
+    assert_partial_cleanup_warns_on_exit_zero(&fx, &cache);
+    assert_exclusive_lock_falls_back_to_no_cache(&fx, &cache);
+    assert_symlinked_cache_lock_falls_back_safely(&fx, &cache);
+}
+
+fn assert_shared_lock_skips_and_uncontended_cleans(fx: &Fixture, cache: &Path) {
+    let stale_repo = cache.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let stale_check = cache.join("restic-check-cache-99999");
+    fs::create_dir_all(&stale_repo).unwrap();
+    fs::create_dir_all(&stale_check).unwrap();
+    age_dir_40_days(&stale_repo);
+    age_dir_40_days(&stale_check);
+
+    let shared = holo_sys::lock::FileLock::try_shared(&cache.join(".holo-cache.lock"))
+        .unwrap()
+        .unwrap();
+    assert_ok(
+        &fx.holo().args(["backup", "prune"]).output().unwrap(),
+        "busy prune",
+    );
+    assert!(stale_repo.exists() && stale_check.exists());
+    drop(shared);
+
+    assert_ok(
+        &fx.holo().args(["backup", "prune"]).output().unwrap(),
+        "clean prune",
+    );
+    assert!(!stale_repo.exists(), "stale repo cache should be removed");
+    assert!(!stale_check.exists(), "stale check cache should be removed");
+}
+
+fn assert_partial_cleanup_warns_on_exit_zero(fx: &Fixture, cache: &Path) {
+    let locked_dir = cache.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    fs::create_dir_all(&locked_dir).unwrap();
+    fs::write(locked_dir.join("stuck"), "x").unwrap();
+    age_dir_40_days(&locked_dir);
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let warn_out = fx.holo().args(["backup", "prune"]).output().unwrap();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = fs::remove_dir_all(&locked_dir);
+    let warn_err = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(warn_out.status.success(), "{warn_err}");
+    assert!(
+        warn_err.contains("restic cache cleanup warning"),
+        "expected cleanup stderr warning on exit 0: {warn_err}"
+    );
+}
+
+fn assert_exclusive_lock_falls_back_to_no_cache(fx: &Fixture, cache: &Path) {
+    let log = fx.path("contention.log");
+    install_restic_logger(fx, &log);
+    let excl = holo_sys::lock::FileLock::try_exclusive(&cache.join(".holo-cache.lock"))
+        .unwrap()
+        .unwrap();
+    for args in [&["backup", "ls"][..], &["backup", "show"][..]] {
+        assert_ok(&fx.holo().args(args).output().unwrap(), "contended reader");
+    }
+    assert_ok(
+        &fx.create_at(SECOND_RUN).output().unwrap(),
+        "contended backup create",
+    );
+    drop(excl);
+    let contention_log = fs::read_to_string(&log).unwrap();
+    let contended_calls: Vec<&str> = contention_log
+        .lines()
+        .filter(|line| !line.ends_with("ARGS=version"))
+        .collect();
+    assert!(
+        contended_calls
+            .iter()
+            .any(|line| line.contains("--no-cache backup apps/alpha")),
+        "expected containerized helper backup with --no-cache: {contention_log}"
+    );
+    assert!(
+        contended_calls
+            .iter()
+            .all(|line| line.contains("--no-cache")),
+        "expected --no-cache on contended calls: {contention_log}"
+    );
+}
+
+fn assert_symlinked_cache_lock_falls_back_safely(fx: &Fixture, cache: &Path) {
+    use std::os::unix::fs::symlink;
+
+    let _ = fs::remove_file(cache.join(".holo-cache.lock"));
+    let decoy = fx.path("decoy-lock");
+    fs::write(&decoy, "").unwrap();
+    symlink(&decoy, cache.join(".holo-cache.lock")).unwrap();
+    assert_ok(
+        &fx.create_at(THIRD_RUN).output().unwrap(),
+        "symlink lock backup create",
+    );
+    assert_ok(
+        &fx.holo().args(["backup", "ls"]).output().unwrap(),
+        "symlink lock ls",
+    );
 }

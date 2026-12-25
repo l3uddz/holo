@@ -29,23 +29,27 @@ use crate::table;
 pub(crate) fn upload(config: &Config) -> Result<ExitCode> {
     let _lock = BackupLock::take(config.path())?;
     let interrupt = Interrupt::new(config)?;
-    let result = run_upload(config, &interrupt);
-    interrupt.finish_upload(result)
+    let (code, restic) = interrupt.finish_upload(run_upload(config, &interrupt))?;
+    if code == ExitCode::SUCCESS {
+        restic.cleanup_cache(config, &interrupt);
+    }
+    Ok(code)
 }
 
-fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
+fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<(ExitCode, Restic)> {
     let host = manifest::host_name(config)?;
     let policy = RemotePolicy::from_config(config)?;
     let tz = retention::load_timezone(config.get(Key::Timezone))?;
     let remote_target = repo::remote_repo(config, &host)?;
     ensure_rclone_on_path()?;
     let chunk_size = rclone::drive_chunk_size(config, interrupt)?;
-    let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
+    let restic =
+        Restic::prepare(config, repo::cache_dir(), chunk_size, None)?.with_prepared_temp_dir()?;
 
     let keep_local = repo::keep_local_count(config)?;
     if keep_local == 0 {
         note!("no local runs await upload (backup_keep_local is 0); applying remote retention");
-        return apply_remote_only_retention(
+        let code = apply_remote_only_retention(
             config,
             &restic,
             &remote_target,
@@ -53,14 +57,15 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
             policy,
             &tz,
             interrupt,
-        );
+        )?;
+        return Ok((code, restic));
     }
 
     let local_path = repo::local_repo_path(config)?;
     let local_target = RepoTarget::Local(local_path);
     if !repo::validate_existing(&restic, config, &local_target, interrupt)? {
         note!("no local runs of host {host} await upload; applying remote retention");
-        return apply_remote_only_retention(
+        let code = apply_remote_only_retention(
             config,
             &restic,
             &remote_target,
@@ -68,7 +73,8 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
             policy,
             &tz,
             interrupt,
-        );
+        )?;
+        return Ok((code, restic));
     }
     let sync = sync_local_to_remote(&restic, config, &host, &local_target, interrupt, None)?;
     let has_incomplete = !sync.unconfirmed_remote.is_empty() || !sync.damaged_local.is_empty();
@@ -93,7 +99,7 @@ fn run_upload(config: &Config, interrupt: &Interrupt) -> Result<ExitCode> {
             interrupt,
         )?;
     }
-    Ok(ExitCode::from(u8::from(failed)))
+    Ok((ExitCode::from(u8::from(failed)), restic))
 }
 
 fn apply_remote_only_retention(
@@ -202,7 +208,8 @@ pub(crate) fn verify_cmd(
     if target.is_remote() {
         ensure_rclone_on_path()?;
     }
-    let restic = Restic::prepare(config, repo::cache_dir(), None, None)?;
+    let restic =
+        Restic::prepare(config, repo::cache_dir(), None, None)?.with_prepared_temp_dir()?;
     step!(
         "verifying backup repository {}",
         crate::restic::sanitize(config, None, restic.password(), &target.restic_arg())
@@ -217,6 +224,7 @@ pub(crate) fn verify_cmd(
         )
     });
     interrupt.finish("verify", res)?;
+    restic.cleanup_cache(config, &interrupt);
     done!("backup repository passed verification");
     Ok(ExitCode::SUCCESS)
 }
@@ -242,6 +250,11 @@ pub(crate) fn prune_cmd(
         None
     };
     let restic = Restic::prepare(config, repo::cache_dir(), chunk_size, None)?;
+    let restic = if dry_run {
+        restic.with_no_cache()
+    } else {
+        restic.with_prepared_temp_dir()?
+    };
     let display_repo =
         crate::restic::sanitize(config, None, restic.password(), &target.restic_arg());
     if dry_run {
@@ -266,6 +279,7 @@ pub(crate) fn prune_cmd(
     )?;
     if !dry_run {
         state::clear_prune_pending(config, target.is_remote())?;
+        restic.cleanup_cache(config, &interrupt);
     }
     report_prune_result(&output, dry_run);
     Ok(ExitCode::SUCCESS)

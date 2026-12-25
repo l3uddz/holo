@@ -83,7 +83,7 @@ impl Create<'_> {
 
     fn run_dry_run(&self) -> Result<ExitCode> {
         self.validate_policy()?;
-        let restic = Restic::prepare(self.config, repo::cache_dir(), None, None)?;
+        let restic = Restic::prepare(self.config, repo::cache_dir(), None, None)?.with_no_cache();
         restic.ensure_static()?;
         let password = restic.password();
         let mask = |err: anyhow::Error| {
@@ -186,12 +186,13 @@ impl Create<'_> {
             Some(lock) => lock,
             None => BackupLock::take(self.config.path())?,
         };
+        crate::restic::ensure_private_dir(restic.cache_dir())?;
+        let temp_dir = interrupt.finish("backup", backup_run::prepare_temp_root())?;
+        let restic = restic.with_temp_dir(temp_dir.clone());
         let (host, base, staged, manifest, resolved) =
             self.load_and_verify_plan(&restic, &target, &local_groups, interrupt)?;
         let existing_runs =
             self.prepare_target_repo(&restic, &target, &host_name, &manifest.time, interrupt)?;
-        crate::restic::ensure_private_dir(restic.cache_dir())?;
-        let temp_dir = interrupt.finish("backup", backup_run::prepare_temp_root())?;
         let was_pending = interrupt.finish(
             "backup",
             state::mark_prune_pending(self.config, target.is_remote()),
@@ -443,7 +444,11 @@ impl Create<'_> {
         } else {
             interrupt.finish("backup", maint)?
         };
-        Ok(ExitCode::from(u8::from(done.app_failed || maint_failed)))
+        let code = ExitCode::from(u8::from(done.app_failed || maint_failed));
+        if code == ExitCode::SUCCESS {
+            restic.cleanup_cache(self.config, interrupt);
+        }
+        Ok(code)
     }
 }
 
