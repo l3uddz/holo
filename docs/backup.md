@@ -174,7 +174,8 @@ holo backup verify --read-data
 - `--retry-lock 30s` waits up to 30 seconds for a transient repository lock to
   clear before reporting a lock error.
 - Without `--read-data` or `--read-data-subset`, Restic verifies repository
-  structure, indexes, and trees without checking pack files.
+  structure, indexes, and trees, and checks pack presence and sizes without
+  reading stored pack data.
 - `--read-data-subset 5%` (or `1/10`) samples pack files; `--read-data` reads
   and verifies every pack file.
 - Manual `holo backup verify` does not change scheduled verification progress

@@ -557,7 +557,7 @@ impl Summary {
         let single_repo = self.direct || self.upload == Upload::NoRemote;
         if single_repo && let [only] = self.verify.as_slice() {
             let status = if only.passed { "passed" } else { "failed" };
-            return Some(format!("{status} ({})", escape(&only.mode)));
+            return Some(format!("{status} ({})", format_verify_mode(&only.mode)));
         }
         if let [first, second] = self.verify.as_slice()
             && first.passed
@@ -565,7 +565,10 @@ impl Summary {
             && first.mode == second.mode
             && first.scope != second.scope
         {
-            return Some(format!("local and remote passed ({})", escape(&first.mode)));
+            return Some(format!(
+                "local and remote passed ({})",
+                format_verify_mode(&first.mode)
+            ));
         }
         let parts: Vec<String> = self
             .verify
@@ -575,12 +578,28 @@ impl Summary {
                 format!(
                     "{} {status} ({})",
                     entry.scope.as_str(),
-                    escape(&entry.mode)
+                    format_verify_mode(&entry.mode)
                 )
             })
             .collect();
         Some(parts.join("; "))
     }
+}
+
+const MAX_VERIFY_MODE_CHARS: usize = 32;
+
+/// Bounds a verification mode label before Pushover HTML assembly so an
+/// arbitrarily long fractional percentage cannot push later repository statuses
+/// or `Free in backup_dir` past `BODY_LIMIT`.
+fn format_verify_mode(mode: &str) -> String {
+    let masked = holo_log::mask_text(mode);
+    let bounded = if chars(&masked) <= MAX_VERIFY_MODE_CHARS {
+        masked
+    } else {
+        let prefix: String = masked.chars().take(MAX_VERIFY_MODE_CHARS - 1).collect();
+        format!("{prefix}…")
+    };
+    escape_html(&bounded)
 }
 
 /// Joins whole items that fit in `room` characters, and names the rest
@@ -622,8 +641,11 @@ fn label(name: &str, value: &str) -> String {
 /// Masks registered secrets and escapes text for Pushover's HTML mode so
 /// secrets containing `&`, `<`, or `>` are redacted before HTML encoding.
 fn escape(text: &str) -> String {
-    holo_log::mask_text(text)
-        .replace('&', "&amp;")
+    escape_html(&holo_log::mask_text(text))
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -960,6 +982,47 @@ mod tests {
             "{long_body}"
         );
         assert!(long_body.contains("• … "), "{long_body}");
+    }
+
+    #[test]
+    fn bounds_long_verify_mode_labels_across_all_branches() {
+        let huge_mode = format!("5.{}% data", "0".repeat(900));
+
+        let mut single = summary();
+        single.direct = true;
+        single.upload = Upload::Direct;
+        single.record_verify(VerifyScope::Remote, true, huge_mode.clone());
+        let (_, single_body) = single.message(&Ok(ExitCode::SUCCESS));
+        assert!(chars(&single_body) <= BODY_LIMIT);
+        assert!(
+            single_body.contains("<b>Verify</b> passed (5.000")
+                && single_body.contains("…)\n<b>Free in backup_dir</b> "),
+            "{single_body}"
+        );
+
+        let mut both_ok = summary();
+        both_ok.record_verify(VerifyScope::Local, true, huge_mode.clone());
+        both_ok.record_verify(VerifyScope::Remote, true, huge_mode.clone());
+        let (_, both_body) = both_ok.message(&Ok(ExitCode::SUCCESS));
+        assert!(chars(&both_body) <= BODY_LIMIT);
+        assert!(
+            both_body.contains("<b>Verify</b> local and remote passed (5.000")
+                && both_body.contains("…)\n<b>Free in backup_dir</b> "),
+            "{both_body}"
+        );
+
+        let mut mixed = summary();
+        mixed.record_verify(VerifyScope::Local, true, huge_mode.clone());
+        mixed.record_verify(VerifyScope::Remote, false, huge_mode);
+        let (action, mixed_body) = mixed.message(&Ok(ExitCode::from(1)));
+        assert_eq!(action, "failed");
+        assert!(chars(&mixed_body) <= BODY_LIMIT);
+        assert!(
+            mixed_body.contains("<b>Verify</b> local passed (5.000")
+                && mixed_body.contains("…); remote failed (5.000")
+                && mixed_body.contains("\n<b>Free in backup_dir</b> "),
+            "{mixed_body}"
+        );
     }
 
     fn reject(listener: &TcpListener, body: &str) {
