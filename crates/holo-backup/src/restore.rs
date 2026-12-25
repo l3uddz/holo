@@ -306,22 +306,19 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     }
     let _lock = BackupLock::take(config.path())?;
     let env_pass = std::env::var("RESTIC_PASSWORD").unwrap_or_default();
-    let interrupt = if args.dry_run {
-        crate::run::prepare(config, &env_pass, true)?;
-        None
-    } else {
-        let interrupt = Interrupt::new(config)?;
-        interrupt.finish("restore", crate::run::prepare(config, &env_pass, false))?;
-        Some(interrupt)
-    };
-    let restic = prepare_restic(args, config, interrupt.as_ref())?;
-    let loaded = load_restore_run(args, config, &restic, interrupt.as_ref())?;
+    let interrupt = Interrupt::new(config)?;
+    interrupt.finish(
+        "restore",
+        crate::run::prepare(config, &env_pass, args.dry_run),
+    )?;
+    let restic = prepare_restic(args, config, Some(&interrupt))?;
+    let loaded = load_restore_run(args, config, &restic, Some(&interrupt))?;
     let mut extra_secrets = load_archived_secrets(
         &restic,
         config,
         &loaded.target,
         &loaded.group,
-        interrupt.as_ref(),
+        Some(&interrupt),
     )?;
     if !restic.password().is_empty() {
         extra_secrets.push(restic.password().to_owned());
@@ -334,17 +331,20 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         },
         to: Owner::current(config),
     };
-    let res = if let Some(interrupt) = interrupt {
+    let res = if args.dry_run {
+        let result =
+            Plan::build(args, config, &restic, &loaded, remap, Some(&interrupt)).and_then(|plan| {
+                interrupt.check()?;
+                plan.preview(config, args.discard_old)?;
+                plan.check_space_dry_run()?;
+                Ok(plan.status())
+            });
+        interrupt.finish("restore", result)
+    } else {
         let result = restore(args, config, &restic, &loaded, remap, &interrupt);
         interrupt.finish("restore", result).map(|(status, hint)| {
             print_hint(config, hint);
             status
-        })
-    } else {
-        Plan::build(args, config, &restic, &loaded, remap, None).and_then(|plan| {
-            plan.preview(config, args.discard_old)?;
-            plan.check_space_dry_run()?;
-            Ok(plan.status())
         })
     };
     // Mask errors BEFORE `_archived_mask` drops so rotated archived secrets are

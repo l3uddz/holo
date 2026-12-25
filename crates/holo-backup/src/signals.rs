@@ -444,24 +444,22 @@ fn cancel_rclone(state: &State, signal: i32) {
 }
 
 fn signal_host_restic(state: &State, signal: Signal) {
-    let pids: Vec<Pid> = state
-        .host_restic
-        .lock()
-        .map_or_default(|tracked| tracked.values().copied().collect());
-    for pid in pids {
-        // Signal only the restic PID (not its process group) so any rclone
-        // subprocess spawned by restic stays alive while restic unlocks.
-        let _ = kill_process(pid, signal);
+    if let Ok(tracked) = state.host_restic.lock() {
+        for &pid in tracked.values() {
+            // Hold the lock across the syscall so Ticket::wait cannot drop its
+            // entry and reap the PID before the signal is delivered. Signal
+            // only the restic PID (not its process group) so any rclone
+            // subprocess spawned by restic stays alive while restic unlocks.
+            let _ = kill_process(pid, signal);
+        }
     }
 }
 
 fn force_kill_host_restic(state: &State) {
-    let pids: Vec<Pid> = state
-        .host_restic
-        .lock()
-        .map_or_default(|tracked| tracked.values().copied().collect());
-    for pid in pids {
-        kill_group(pid, Signal::KILL);
+    if let Ok(tracked) = state.host_restic.lock() {
+        for &pid in tracked.values() {
+            kill_group(pid, Signal::KILL);
+        }
     }
 }
 
@@ -1289,39 +1287,53 @@ mod tests {
         assert!(err.is::<Cancelled>(), "{err:#}");
     }
 
+    fn spawn_sleep(interrupt: &Interrupt) -> (Child, Ticket<'_>) {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        interrupt.spawn_restic(&mut cmd).unwrap()
+    }
+
+    fn assert_children_signaled(children: Vec<(Child, Ticket<'_>)>, expected: Signal) {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for (child, ticket) in children {
+            assert_eq!(
+                ticket.wait(child).unwrap().signal(),
+                Some(expected.as_raw())
+            );
+        }
+    }
+
     #[test]
     fn spawn_restic_tracks_and_signals_multiple_concurrent_children() {
-        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        use std::os::unix::process::CommandExt as _;
+
+        // Ensure spawned children inherit default SIGINT disposition even when
+        // the test runner itself runs with SIGINT ignored.
+        let mut sigint_guard =
+            ConditionalDefaults::register(&[SIGINT], "reset ignored SIGINT for test").unwrap();
+        sigint_guard.suppress();
 
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
         let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
 
-        let mut first_cmd = Command::new("sleep");
-        first_cmd.arg("30").process_group(0);
-        let mut second_cmd = Command::new("sleep");
-        second_cmd.arg("30").process_group(0);
-
-        let (first_child, first_ticket) = interrupt.spawn_restic(&mut first_cmd).unwrap();
-        let (second_child, second_ticket) = interrupt.spawn_restic(&mut second_cmd).unwrap();
+        // Both concurrent children must be tracked and receive SIGINT.
+        let initial: Vec<_> = (0..2).map(|_| spawn_sleep(&interrupt)).collect();
         assert_eq!(interrupt.state.host_restic.lock().unwrap().len(), 2);
-
-        // Dropping one ticket must leave the sibling child tracked and signalable.
         signal_host_restic(&interrupt.state, Signal::INT);
-        let first_status = first_ticket.wait(first_child).unwrap();
-        assert_eq!(first_status.signal(), Some(Signal::INT.as_raw()));
-        let second_status = second_ticket.wait(second_child).unwrap();
-        assert_eq!(second_status.signal(), Some(Signal::INT.as_raw()));
+        assert_children_signaled(initial, Signal::INT);
         assert!(interrupt.state.host_restic.lock().unwrap().is_empty());
 
-        // Dropping ticket 1 while child 2 is still alive keeps child 2 in host_restic.
+        // Dropping one ticket must leave its live siblings tracked, and
+        // escalation must SIGKILL every active concurrent child.
         let mut short_cmd = Command::new("true");
         short_cmd.process_group(0);
-        let mut live_cmd = Command::new("sleep");
-        live_cmd.arg("30").process_group(0);
         let (short_child, short_ticket) = interrupt.spawn_restic(&mut short_cmd).unwrap();
-        let (live_child, live_ticket) = interrupt.spawn_restic(&mut live_cmd).unwrap();
-        let live_pid = Pid::from_child(&live_child);
+        let live: Vec<_> = (0..2).map(|_| spawn_sleep(&interrupt)).collect();
+        let live_pids: Vec<Pid> = live.iter().map(|(c, _)| Pid::from_child(c)).collect();
         assert!(short_ticket.wait(short_child).unwrap().success());
         assert_eq!(
             interrupt
@@ -1332,13 +1344,11 @@ mod tests {
                 .values()
                 .copied()
                 .collect::<Vec<_>>(),
-            vec![live_pid]
+            live_pids
         );
         force_kill_host_restic(&interrupt.state);
-        assert_eq!(
-            live_ticket.wait(live_child).unwrap().signal(),
-            Some(Signal::KILL.as_raw())
-        );
+        assert_children_signaled(live, Signal::KILL);
         assert!(interrupt.state.host_restic.lock().unwrap().is_empty());
+        sigint_guard.restore();
     }
 }

@@ -3570,8 +3570,29 @@ mod tests {
             );
         }
 
-        // 3. Cancellation short-circuits with Cancelled.
-        let cancel_err = run_bounded_parallel(&items, 2, || true, |_| Ok(())).unwrap_err();
+        // 3. Cancellation mid-flight returns Cancelled and skips queued items.
+        let cancelled = AtomicBool::new(false);
+        let started = AtomicUsize::new(0);
+        let cancel_barrier = Barrier::new(2);
+        let cancel_err = run_bounded_parallel(
+            &items,
+            2,
+            || cancelled.load(Ordering::Acquire),
+            |&idx| {
+                started.fetch_add(1, Ordering::AcqRel);
+                if idx < 2 {
+                    cancel_barrier.wait();
+                    cancelled.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
         assert!(cancel_err.is::<Cancelled>(), "{cancel_err:#}");
+        assert_eq!(
+            started.load(Ordering::Acquire),
+            2,
+            "queued items after cancellation must not start"
+        );
     }
 }

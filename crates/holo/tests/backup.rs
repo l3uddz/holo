@@ -7595,13 +7595,16 @@ fn find_run_app_snap(repo: &Path, app: &str, run: &str) -> String {
 #[test]
 fn backup_show_closed_pipe_and_parallel_restore_plan_cat_tree() {
     let fx = Fixture::new();
-    for app in ["alpha", "beta", "gamma"] {
+    let apps = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    for app in apps {
         fx.app(app);
     }
     fx.create_at(FIRST_RUN).assert().success();
     assert_closed_pipe_backup_commands(&fx);
-    assert_parallel_restore_cat_tree_overlap(&fx);
+    assert_parallel_restore_cat_tree_overlap(&fx, &apps);
     assert_parallel_restore_cat_tree_deterministic_error(&fx);
+    assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--overwrite-config"]);
+    assert_parallel_restore_cat_tree_sigint(&fx, &["restore", FIRST_RUN, "--dry-run"]);
 }
 
 fn assert_closed_pipe_backup_commands(fx: &Fixture) {
@@ -7639,21 +7642,43 @@ fn assert_closed_pipe_backup_commands(fx: &Fixture) {
     }
 }
 
-fn assert_parallel_restore_cat_tree_overlap(fx: &Fixture) {
+fn assert_parallel_restore_cat_tree_overlap(fx: &Fixture, apps: &[&str]) {
+    let expected_snaps: std::collections::BTreeSet<String> = apps
+        .iter()
+        .map(|app| find_run_app_snap(&fx.path("backups/repo"), app, FIRST_RUN))
+        .collect();
     let active_dir = fx.path("cat-active");
     fs::create_dir_all(&active_dir).unwrap();
-    let overlap_file = fx.path("cat-overlap");
+    let release_file = fx.path("cat-release");
+    let counts_file = fx.path("cat-counts");
+    let checks_log = fx.path("cat-checks.log");
     let parallel_wrapper = format!(
         "#!/bin/sh\n\
          case \" $* \" in\n\
            *\" cat tree \"*\":/apps \"*)\n\
+             pass=''\n\
+             prev=''\n\
+             target=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = '-p' ] || [ \"$prev\" = '--password-file' ]; then pass=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+               target=\"$a\"\n\
+             done\n\
+             printf '%s %s\\n' \"$target\" \"$pass\" >> '{}'\n\
              active='{}/'\"$$\"\n\
              : > \"$active\"\n\
              i=0\n\
-             while [ \"$i\" -lt 60 ]; do\n\
-               if [ -f '{}' ]; then break; fi\n\
+             while [ \"$i\" -lt 80 ]; do\n\
                count=$(ls -1 '{}' 2>/dev/null | wc -l)\n\
-               if [ \"$count\" -ge 2 ]; then : > '{}'; break; fi\n\
+               printf '%s\\n' \"$count\" >> '{}'\n\
+               if [ -f '{}' ]; then break; fi\n\
+               if [ \"$count\" -ge 4 ]; then\n\
+                 sleep 0.15\n\
+                 count=$(ls -1 '{}' 2>/dev/null | wc -l)\n\
+                 printf '%s\\n' \"$count\" >> '{}'\n\
+                 : > '{}'\n\
+                 break\n\
+               fi\n\
                sleep 0.05\n\
                i=$((i + 1))\n\
              done\n\
@@ -7661,10 +7686,14 @@ fn assert_parallel_restore_cat_tree_overlap(fx: &Fixture) {
              ;;\n\
          esac\n\
          exec '{}' \"$@\"\n",
+        checks_log.display(),
         active_dir.display(),
-        overlap_file.display(),
         active_dir.display(),
-        overlap_file.display(),
+        counts_file.display(),
+        release_file.display(),
+        active_dir.display(),
+        counts_file.display(),
+        release_file.display(),
         restic_bin().display(),
     );
     fx.write("bin/restic", &parallel_wrapper);
@@ -7679,11 +7708,152 @@ fn assert_parallel_restore_cat_tree_overlap(fx: &Fixture) {
         "{}",
         String::from_utf8_lossy(&dry.stderr)
     );
-    assert!(
-        overlap_file.exists(),
-        "expected concurrent `restic cat tree` executions during multi-app restore planning"
+    let logged = fs::read_to_string(&checks_log).unwrap();
+    let mut checked_snaps = std::collections::BTreeSet::new();
+    let mut pass_files = std::collections::BTreeSet::new();
+    for line in logged.lines() {
+        let mut parts = line.split_whitespace();
+        let target = parts.next().unwrap();
+        let pass = parts.next().unwrap();
+        checked_snaps.insert(target.strip_suffix(":/apps").unwrap().to_owned());
+        pass_files.insert(pass.to_owned());
+    }
+    assert_eq!(
+        checked_snaps, expected_snaps,
+        "every planned app snapshot must be checked:\n{logged}"
+    );
+    assert_eq!(
+        pass_files.len(),
+        1,
+        "parallel root checks must share one password file:\n{logged}"
+    );
+    let peak = fs::read_to_string(&counts_file)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        peak, 4,
+        "expected peak concurrency bounded at 4 workers across 5 apps, got {peak}"
     );
     let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_parallel_restore_cat_tree_sigint(fx: &Fixture, args: &[&str]) {
+    let label = args.join("-");
+    let run_tmp = fx.path(&format!("sigint-tmp-{label}"));
+    let pids_dir = fx.path(&format!("sigint-pids-{label}"));
+    let signaled_dir = fx.path(&format!("sigint-hit-{label}"));
+    let pass_log = fx.path(&format!("sigint-pass-{label}.log"));
+    for dir in [&run_tmp, &pids_dir, &signaled_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+           *\" cat tree \"*\":/apps \"*)\n\
+             pass=''\n\
+             prev=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = '-p' ] || [ \"$prev\" = '--password-file' ]; then pass=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             printf '%s\\n' \"$pass\" >> '{}'\n\
+             child=''\n\
+             trap '[ -n \"$child\" ] && kill \"$child\" 2>/dev/null; : > '\"'{}/'\"'\"$$\"; exit 130' INT\n\
+             sleep 30 &\n\
+             child=$!\n\
+             : > '{}/'\"$$\"\n\
+             wait \"$child\"\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         exec '{}' \"$@\"\n",
+        pass_log.display(),
+        signaled_dir.display(),
+        pids_dir.display(),
+        restic_bin().display(),
+    );
+    fx.write("bin/restic", &wrapper);
+    fs::set_permissions(fx.path("bin/restic"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = fx
+        .holo()
+        .env("TMPDIR", &run_tmp)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let ready = fs::read_dir(&pids_dir).unwrap().count();
+        if ready >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let started: Vec<i32> = fs::read_dir(&pids_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
+        .collect();
+    assert!(
+        started.len() >= 2,
+        "{label}: expected >= 2 concurrent cat tree children before SIGINT, got {started:?}"
+    );
+    let holo_pid = Pid::from_child(&child);
+    kill_process(holo_pid, Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{label}:\n{err}");
+    assert!(
+        err.contains("restore interrupted"),
+        "{label}: expected interrupted notice:\n{err}"
+    );
+    assert_cat_tree_sigint_cleanup(&label, &pids_dir, &signaled_dir, &pass_log, &run_tmp);
+    let _ = fs::remove_file(fx.path("bin/restic"));
+}
+
+fn assert_cat_tree_sigint_cleanup(
+    label: &str,
+    pids_dir: &Path,
+    signaled_dir: &Path,
+    pass_log: &Path,
+    run_tmp: &Path,
+) {
+    let all_pids: Vec<i32> = fs::read_dir(pids_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
+        .collect();
+    for raw_pid in all_pids {
+        let pid = Pid::from_raw(raw_pid).unwrap();
+        assert!(
+            rustix::process::test_kill_process(pid).is_err(),
+            "{label}: cat tree child {raw_pid} survived SIGINT"
+        );
+        assert!(
+            signaled_dir.join(raw_pid.to_string()).exists(),
+            "{label}: cat tree child {raw_pid} did not receive SIGINT"
+        );
+    }
+    for pass in fs::read_to_string(pass_log).unwrap().lines() {
+        assert!(
+            !Path::new(pass).exists(),
+            "{label}: password file leaked after SIGINT: {pass}"
+        );
+    }
+    let leaked_tmp: Vec<String> = fs::read_dir(run_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with("holo-restic-pass-") || name.starts_with("holo-config-restore-")
+        })
+        .collect();
+    assert!(
+        leaked_tmp.is_empty(),
+        "{label}: temp directories leaked in TMPDIR after SIGINT: {leaked_tmp:?}"
+    );
 }
 
 fn assert_parallel_restore_cat_tree_deterministic_error(fx: &Fixture) {
