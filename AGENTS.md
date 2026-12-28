@@ -236,7 +236,9 @@ Cargo workspace; run commands from the repository root.
 - `book.toml` configures the site that `mise run docs` builds from `docs/`.
   `.github/workflows/pages.yml` deploys it to GitHub Pages.
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
-  calls them, and `.github/workflows/docker.yml` calls `test:docker`. `.github/workflows/release.yml` runs on a `v<version>` tag: it
+  calls them, `.github/workflows/docker.yml` calls `test:docker`, and
+  `.github/workflows/mutants.yml` calls `mutants`. `.cargo/mutants.toml` and
+  `scripts/mutants.sh` configure and drive two-pass `cargo-mutants` runs. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
   publishes the archive and `SHA256SUMS` that `mise run dist` builds. Release
   asset names carry no version, so `holo update` can always fetch `latest`.
@@ -447,6 +449,16 @@ needs no Docker:
   tracks a recent stable release.
 - `mise run build-musl`: builds the static release target, which needs
   `musl-tools` for `ring`.
+
+`.github/workflows/mutants.yml` runs `mise run mutants` on every pull request.
+It uses `cargo-mutants --in-diff` (configured in `.cargo/mutants.toml` with
+the debug-less `[profile.mutants]` profile and `error_values` enabled) via
+`scripts/mutants.sh`: Pass 1 runs each affected crate's unit tests, and Pass 2
+re-tests only surviving mutants (`--iterate --baseline=skip`) against the
+mapped integration test binaries in `crates/holo/tests/` (using `cargo-nextest`
+fail-fast for `holo-backup` survivors). Run `mise run mutants` locally before
+pushing changes to Rust code, or `mise run mutants:pkg <crate>` to audit one
+crate in full.
 
 `.github/workflows/docker.yml` runs `mise run test:docker` against real
 daemons: the newest Docker release, once with the classic image store and

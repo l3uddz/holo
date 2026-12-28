@@ -1,0 +1,50 @@
+# Incremental mutation testing of code changed in pull requests.
+# Uses `cargo-mutants --in-diff` through `mise run mutants` so newly added or
+# changed code is checked without re-mutating the entire workspace on every PR.
+name: Mutants
+
+on:
+  pull_request:
+  push:
+    # Warms the main-branch mise tool cache so new PRs inherit cargo-mutants
+    # without recompiling; exits cleanly with no diff on push to main.
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          cache_key_prefix: mise-mutants-v1
+          cache_save_post: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+      - name: Run mutation tests on PR diff
+        env:
+          MUTANTS_BASE: origin/${{ github.base_ref || 'main' }}
+          MUTANTS_IN_PLACE: "1"
+        run: mise run mutants
+      - name: Upload mutation results
+        if: always() && hashFiles('mutants.out/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-out
+          path: mutants.out

@@ -89,6 +89,10 @@ todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
 
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
 [profile.release]
 lto = true
 codegen-units = 1

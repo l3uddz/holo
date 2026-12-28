@@ -85,11 +85,12 @@ reviews:
         default and validation and that docs/ and openspec/specs/ describe it.
     - path: ".github/workflows/**"
       instructions: >-
-        ci.yml and docker.yml must call mise tasks rather than repeat their
-        commands. The ruleset on main requires the jobs check, test, deny,
-        msrv, build-musl, docker (classic) and docker (containerd); flag a
-        renamed or removed job. release.yml must check the tag against the
-        workspace version, and the release asset names must carry no version.
+        ci.yml, docker.yml and mutants.yml must call mise tasks rather than
+        repeat their commands. The ruleset on main requires the jobs check,
+        test, deny, msrv, build-musl, docker (classic) and docker
+        (containerd); flag a renamed or removed job. release.yml must check the
+        tag against the workspace version, and the release asset names must
+        carry no version.
     - path: "mise.toml"
       instructions: >-
         CI runs these tasks. Flag a change that makes mise run ci differ from
