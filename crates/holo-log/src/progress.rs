@@ -627,6 +627,50 @@ mod tests {
         cmd
     }
 
+    fn run_until_marker(
+        mut child: std::process::Child,
+        mut reader: impl io::Read + Send + 'static,
+        marker: &str,
+        timeout: Duration,
+    ) -> String {
+        let stdin = child.stdin.take();
+        let (tx, rx) = mpsc::channel();
+        let reader_thread = thread::spawn(move || {
+            let mut buf = [0_u8; 1024];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = tx.send(buf[..n].to_vec());
+            }
+        });
+
+        let mut raw = Vec::new();
+        let deadline = Instant::now() + timeout;
+        let mut saw_marker = false;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(chunk) = rx.recv_timeout(left) else {
+                break;
+            };
+            raw.extend_from_slice(&chunk);
+            if String::from_utf8_lossy(&raw).contains(marker) {
+                saw_marker = true;
+                break;
+            }
+        }
+        // Closing stdin unblocks the child so it drops `Progress` and exits.
+        drop(stdin);
+        let status = child.wait().unwrap();
+        for chunk in rx {
+            raw.extend_from_slice(&chunk);
+        }
+        reader_thread.join().unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(status.success(), "child failed ({status}): {text:?}");
+        assert!(saw_marker, "timed out waiting for {marker:?} in {text:?}");
+        text
+    }
+
     #[test]
     fn progress_reports_journal_updates_and_interval_env_in_child() {
         let zero = spawn_probe("interval")
@@ -643,23 +687,40 @@ mod tests {
             .unwrap();
         assert!(one.status.success());
         let one_out = String::from_utf8(one.stdout).unwrap();
-        assert!(one_out.contains("INTERVAL=1\n"), "{one_out}");
+        #[cfg(debug_assertions)]
+        {
+            assert!(one_out.contains("INTERVAL=1\n"), "{one_out}");
 
-        let journal = spawn_probe("journal")
-            .env("HOLO_TEST_PROGRESS_MS", "20")
-            .output()
-            .unwrap();
-        assert!(journal.status.success(), "{:?}", journal.status);
-        let stderr = String::from_utf8(journal.stderr).unwrap();
-        assert!(stderr.contains("2.0 KiB of 4.0 KiB"), "{stderr}");
-        assert!(stderr.contains("direct-write\n"), "{stderr}");
+            let mut child = spawn_probe("journal")
+                .env("HOLO_TEST_PROGRESS_MS", "20")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr_pipe = child.stderr.take().unwrap();
+            let stderr = run_until_marker(
+                child,
+                stderr_pipe,
+                "2.0 KiB of 4.0 KiB",
+                Duration::from_secs(3),
+            );
+            assert!(stderr.contains("direct-write\n"), "{stderr}");
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(one_out.contains("INTERVAL=30000\n"), "{one_out}");
+
+            let direct = spawn_probe("write").output().unwrap();
+            assert!(direct.status.success(), "{:?}", direct.status);
+            let stderr = String::from_utf8(direct.stderr).unwrap();
+            assert!(stderr.contains("direct-write\n"), "{stderr}");
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn progress_draws_and_clears_terminal_line_in_child() {
-        use std::io::Read as _;
-
         use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
         use rustix::termios::{Winsize, tcsetwinsize};
 
@@ -681,61 +742,61 @@ mod tests {
             },
         )
         .unwrap();
-        let mut master = std::fs::File::from(master);
+        let master = std::fs::File::from(master);
         let slave = std::fs::File::from(slave);
 
-        let mut child = spawn_probe("terminal")
+        let child = spawn_probe("terminal")
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(slave)
             .spawn()
             .unwrap();
-        let status = child.wait().unwrap();
-        assert!(status.success(), "{status}");
-
-        let mut raw = Vec::new();
-        let mut buf = [0_u8; 1024];
-        loop {
-            match master.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => raw.extend_from_slice(&buf[..n]),
-            }
-        }
-        let text = String::from_utf8_lossy(&raw);
-        assert!(text.contains("\r\x1b[2K    2.0 KiB of 4.0 KiB"), "{text:?}");
+        let text = run_until_marker(
+            child,
+            master,
+            "\r\x1b[2K    2.0 KiB of 4.0 KiB",
+            Duration::from_secs(3),
+        );
         assert!(text.ends_with("\r\x1b[2K"), "{text:?}");
+    }
+
+    fn run_level_probe() {
+        for (level, expected) in [
+            (LevelFilter::WARN, false),
+            (LevelFilter::INFO, true),
+            (LevelFilter::DEBUG, false),
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_writer(io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let progress = Progress::start("copy", Total::Unknown);
+                assert_eq!(progress.0.is_some(), expected, "{level}");
+            });
+        }
     }
 
     #[test]
     #[ignore = "helper run in a child process by progress tests"]
     fn child_progress_probe() {
-        use std::io::Write as _;
+        use std::io::{Read as _, Write as _};
 
         match std::env::var("HOLO_PROGRESS_CHILD").as_deref() {
-            Ok("levels") => {
-                for (level, expected) in [
-                    (LevelFilter::WARN, false),
-                    (LevelFilter::INFO, true),
-                    (LevelFilter::DEBUG, false),
-                ] {
-                    let subscriber = tracing_subscriber::fmt()
-                        .with_max_level(level)
-                        .with_writer(io::sink)
-                        .finish();
-                    tracing::subscriber::with_default(subscriber, || {
-                        let progress = Progress::start("copy", Total::Unknown);
-                        assert_eq!(progress.0.is_some(), expected, "{level}");
-                    });
-                }
-            }
+            Ok("levels") => run_level_probe(),
             Ok("interval") => {
                 println!("INTERVAL={}", report_interval().as_millis());
+            }
+            Ok("write") => {
+                let written = LogWriter.write(b"direct-write\n").unwrap();
+                assert_eq!(written, 13);
             }
             Ok("journal") => {
                 crate::init(LevelFilter::INFO);
                 let progress = Progress::start("copy", Total::Unknown);
                 progress.set(2048);
                 progress.set_total(Total::Exact(4096));
-                thread::sleep(Duration::from_millis(200));
+                let _ = io::stdin().read_to_end(&mut Vec::new());
                 drop(progress);
                 let written = LogWriter.write(b"direct-write\n").unwrap();
                 assert_eq!(written, 13);
@@ -744,7 +805,7 @@ mod tests {
                 crate::init(LevelFilter::INFO);
                 let progress = Progress::start("copy", Total::Exact(4096));
                 progress.set(2048);
-                thread::sleep(Duration::from_millis(450));
+                let _ = io::stdin().read_to_end(&mut Vec::new());
                 drop(progress);
             }
             other => panic!("unexpected HOLO_PROGRESS_CHILD={other:?}"),

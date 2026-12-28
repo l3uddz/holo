@@ -301,6 +301,31 @@ pub(crate) mod tests {
         );
         install(dir, "nobinary", Some(GOOD));
         fs::remove_file(binary(&dir.join("nobinary"), "nobinary")).unwrap();
+        fs::write(dir.join("file"), "").unwrap();
+        install(dir, ".good.add-x", Some(GOOD));
+
+        assert!(matches!(
+            read(dir, "good").unwrap(),
+            Some(State::Installed(..))
+        ));
+        assert_eq!(read(dir, "absent").unwrap(), None);
+        let listed = list(dir).unwrap();
+        let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["badrecord", "file", "good", "nobinary", "norecord"]);
+        for (name, state) in &listed {
+            assert_eq!(
+                matches!(state, State::Installed(..)),
+                name == "good",
+                "{name}: {state:?}"
+            );
+        }
+        assert_eq!(list(&dir.join("missing")).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn rejects_non_executable_or_directory_binaries_and_non_directory_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         install(dir, "noexec", Some(GOOD));
         fs::set_permissions(
             binary(&dir.join("noexec"), "noexec"),
@@ -312,37 +337,16 @@ pub(crate) mod tests {
         fs::remove_file(&dirbin).unwrap();
         fs::create_dir(&dirbin).unwrap();
         fs::set_permissions(&dirbin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(dir.join("file"), "").unwrap();
-        install(dir, ".good.add-x", Some(GOOD));
 
-        assert!(matches!(
-            read(dir, "good").unwrap(),
-            Some(State::Installed(..))
-        ));
-        assert_eq!(read(dir, "absent").unwrap(), None);
-        let listed = list(dir).unwrap();
-        let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "badrecord",
-                "dirbin",
-                "file",
-                "good",
-                "nobinary",
-                "noexec",
-                "norecord"
-            ]
-        );
-        for (name, state) in &listed {
-            assert_eq!(
-                matches!(state, State::Installed(..)),
-                name == "good",
-                "{name}: {state:?}"
+        for name in ["noexec", "dirbin"] {
+            assert!(
+                matches!(read(dir, name).unwrap(), Some(State::Broken(_))),
+                "{name}"
             );
         }
-        assert_eq!(list(&dir.join("missing")).unwrap(), Vec::new());
-        let err = list(&dir.join("file")).unwrap_err();
+        let not_a_dir = dir.join("file");
+        fs::write(&not_a_dir, "").unwrap();
+        let err = list(&not_a_dir).unwrap_err();
         assert!(err.to_string().contains("cannot read"), "{err:#}");
     }
 
