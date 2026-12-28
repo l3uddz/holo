@@ -1,3 +1,5 @@
 /target
 /dist
 /book
+/mutants.out
+/mutants.out.old

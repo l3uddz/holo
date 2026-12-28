@@ -1,0 +1,10 @@
+# Configuration for cargo-mutants (<https://mutants.rs/>).
+# Run `mise run mutants` (diff against origin/main) or `mise run mutants:pkg <crate>`.
+
+profile = "mutants"
+additional_cargo_args = ["--locked"]
+error_values = ["::anyhow::anyhow!(\"mutated\")"]
+exclude_globs = [
+    # Debug-only test seam simulating btrfs ioctls on ext4/tmpfs CI runners.
+    "crates/holo-sys/src/btrfs_fake.rs",
+]

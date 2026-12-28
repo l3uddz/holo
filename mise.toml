@@ -27,6 +27,19 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 description = "Run all tests"
 run = "cargo test --workspace --locked"
 
+[tasks.mutants]
+description = "Run mutation tests on changes against the base branch"
+# Installed at task scope so unrelated CI jobs (`check`, `deny`, `pages`, ...)
+# don't compile `cargo-mutants`. Using `cargo:` avoids the GLIBC 2.39
+# requirement of the upstream Linux release binary.
+tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154" }
+run = "scripts/mutants.sh --diff"
+
+[tasks."mutants:pkg"]
+description = "Run mutation tests on one workspace crate"
+tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154" }
+run = "scripts/mutants.sh --package"
+
 [tasks."test:docker"]
 description = "Run the tests against a real Docker daemon; they change Docker on this host"
 # Not part of `test` or `ci`: only the docker.yml workflow runs it. One test

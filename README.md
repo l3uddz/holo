@@ -72,12 +72,15 @@ in plain English and lists the words holo uses.
 ```sh
 mise run check   # fmt, clippy, docs, typos, links, actionlint
 mise run test
+mise run mutants # mutation tests on changes against origin/main
 mise run deny    # advisories, licenses, bans, sources
 mise run msrv    # build on the minimum supported Rust version
 mise run build-musl  # build the static release target
-mise run ci      # all of the above
+mise run ci      # all of the above (except mutants)
 mise run dist    # release archive and SHA256SUMS in dist/
 ```
+
+`mise run mutants` runs `cargo-mutants` in two passes on code changed against `origin/main` (unit tests first, then mapped integration tests for surviving mutants). Run `mise run mutants:pkg <crate>` to test one crate in full. The [mutants.yml](.github/workflows/mutants.yml) workflow runs `mise run mutants` on pull requests.
 
 `mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon (background service). It creates and removes containers, images, and networks on that host. For that reason, only the [docker.yml](.github/workflows/docker.yml) workflow runs it on throwaway CI runners.
 
