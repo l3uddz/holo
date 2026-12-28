@@ -326,20 +326,22 @@ impl Screen {
     }
 }
 
-fn draw(text: &str) {
-    let stderr = io::stderr();
-    let columns = rustix::termios::tcgetwinsize(&stderr)
-        .map_or(80, |size| if size.ws_col == 0 { 80 } else { size.ws_col });
+fn fit_line(text: &str, columns: u16) -> String {
+    let columns = if columns == 0 { 80 } else { columns };
     let masked = crate::mask_text(text);
     let line = format!("{}{masked}", Mark::Detail.prefix(false));
     // Leave the final column empty so the line cannot wrap. A byte limit
     // also leaves room for terminals that show the middle dot as wide.
-    let mut end = line.len().min(usize::from(columns).saturating_sub(1));
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = line.floor_char_boundary(line.len().min(usize::from(columns).saturating_sub(1)));
+    line[..end].to_owned()
+}
+
+fn draw(text: &str) {
+    let stderr = io::stderr();
+    let columns = rustix::termios::tcgetwinsize(&stderr).map_or(80, |size| size.ws_col);
+    let line = fit_line(text, columns);
     if let Ok(mut screen) = SCREEN.lock() {
-        let _ = screen.draw(&mut stderr.lock(), line[..end].to_owned(), Instant::now());
+        let _ = screen.draw(&mut stderr.lock(), line, Instant::now());
     }
 }
 
@@ -383,7 +385,8 @@ impl io::Write for LogWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
+        // Stderr is unbuffered, so flush is a no-op.
+        Ok(())
     }
 }
 
@@ -420,6 +423,11 @@ mod tests {
                 Total::Exact(done + 3661),
                 1,
                 "12.4 GiB of 12.4 GiB · 1 B/s · about 1:01:01 left",
+            ),
+            (
+                Total::Exact(done + 3721),
+                1,
+                "12.4 GiB of 12.4 GiB · 1 B/s · about 1:02:01 left",
             ),
         ] {
             assert_eq!(progress_text(done, total, speed, WINDOW), expected);
@@ -573,5 +581,173 @@ mod tests {
             output,
             "    alpha: 600 B · 20 B/s\n    beta: 300 B · 10 B/s\n    1.2 KiB · 20 B/s\n"
         );
+    }
+
+    #[test]
+    fn next_sample_in_caps_wait_at_one_second_and_tracks_remaining_interval() {
+        let start = Instant::now();
+        let long = Meter::new(start, Duration::from_secs(30));
+        assert_eq!(long.next_sample_in(start), Duration::from_secs(1));
+
+        let short = Meter::new(start, Duration::from_millis(200));
+        assert_eq!(
+            short.next_sample_in(start + Duration::from_millis(50)),
+            Duration::from_millis(150)
+        );
+    }
+
+    #[test]
+    fn fit_line_uses_default_width_and_truncates_at_utf8_boundary() {
+        let wide = fit_line(&"a".repeat(90), 0);
+        assert_eq!(wide.len(), 79);
+        assert_eq!(fit_line("10 B · 5 B/s", 11), "    10 B ");
+    }
+
+    #[test]
+    fn progress_starts_only_at_info_level() {
+        let output = spawn_probe("levels").output().unwrap();
+        assert!(
+            output.status.success(),
+            "status={:?}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn spawn_probe(mode: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "progress::tests::child_progress_probe",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOLO_PROGRESS_CHILD", mode)
+        .env_remove("HOLO_TEST_PROGRESS_MS");
+        cmd
+    }
+
+    #[test]
+    fn progress_reports_journal_updates_and_interval_env_in_child() {
+        let zero = spawn_probe("interval")
+            .env("HOLO_TEST_PROGRESS_MS", "0")
+            .output()
+            .unwrap();
+        assert!(zero.status.success());
+        let zero_out = String::from_utf8(zero.stdout).unwrap();
+        assert!(zero_out.contains("INTERVAL=30000\n"), "{zero_out}");
+
+        let one = spawn_probe("interval")
+            .env("HOLO_TEST_PROGRESS_MS", "1")
+            .output()
+            .unwrap();
+        assert!(one.status.success());
+        let one_out = String::from_utf8(one.stdout).unwrap();
+        assert!(one_out.contains("INTERVAL=1\n"), "{one_out}");
+
+        let journal = spawn_probe("journal")
+            .env("HOLO_TEST_PROGRESS_MS", "20")
+            .output()
+            .unwrap();
+        assert!(journal.status.success(), "{:?}", journal.status);
+        let stderr = String::from_utf8(journal.stderr).unwrap();
+        assert!(stderr.contains("2.0 KiB of 4.0 KiB"), "{stderr}");
+        assert!(stderr.contains("direct-write\n"), "{stderr}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn progress_draws_and_clears_terminal_line_in_child() {
+        use std::io::Read as _;
+
+        use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+        use rustix::termios::{Winsize, tcsetwinsize};
+
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .unwrap();
+        tcsetwinsize(
+            &slave,
+            Winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let mut master = std::fs::File::from(master);
+        let slave = std::fs::File::from(slave);
+
+        let mut child = spawn_probe("terminal")
+            .stdout(std::process::Stdio::null())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 1024];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("\r\x1b[2K    2.0 KiB of 4.0 KiB"), "{text:?}");
+        assert!(text.ends_with("\r\x1b[2K"), "{text:?}");
+    }
+
+    #[test]
+    #[ignore = "helper run in a child process by progress tests"]
+    fn child_progress_probe() {
+        use std::io::Write as _;
+
+        match std::env::var("HOLO_PROGRESS_CHILD").as_deref() {
+            Ok("levels") => {
+                for (level, expected) in [
+                    (LevelFilter::WARN, false),
+                    (LevelFilter::INFO, true),
+                    (LevelFilter::DEBUG, false),
+                ] {
+                    let subscriber = tracing_subscriber::fmt()
+                        .with_max_level(level)
+                        .with_writer(io::sink)
+                        .finish();
+                    tracing::subscriber::with_default(subscriber, || {
+                        let progress = Progress::start("copy", Total::Unknown);
+                        assert_eq!(progress.0.is_some(), expected, "{level}");
+                    });
+                }
+            }
+            Ok("interval") => {
+                println!("INTERVAL={}", report_interval().as_millis());
+            }
+            Ok("journal") => {
+                crate::init(LevelFilter::INFO);
+                let progress = Progress::start("copy", Total::Unknown);
+                progress.set(2048);
+                progress.set_total(Total::Exact(4096));
+                thread::sleep(Duration::from_millis(200));
+                drop(progress);
+                let written = LogWriter.write(b"direct-write\n").unwrap();
+                assert_eq!(written, 13);
+            }
+            Ok("terminal") => {
+                crate::init(LevelFilter::INFO);
+                let progress = Progress::start("copy", Total::Exact(4096));
+                progress.set(2048);
+                thread::sleep(Duration::from_millis(450));
+                drop(progress);
+            }
+            other => panic!("unexpected HOLO_PROGRESS_CHILD={other:?}"),
+        }
     }
 }

@@ -8,3 +8,7 @@ exclude_globs = [
     # Debug-only test seam simulating btrfs ioctls on ext4/tmpfs CI runners.
     "crates/holo-sys/src/btrfs_fake.rs",
 ]
+exclude_re = [
+    # On x86_64-linux (the only CI/release target), cfg!(all(target_arch = "x86_64", target_os = "linux")) is compile-time true.
+    "^crates/holo-update/src/release\\.rs:\\d+:\\d+: replace check_target -> Result<\\(\\)> with Ok\\(\\(\\)\\)$",
+]

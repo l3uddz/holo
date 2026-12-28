@@ -175,4 +175,20 @@ mod tests {
             assert!(text.contains(phrase), "{phrase}");
         }
     }
+
+    #[test]
+    fn write_separates_multiple_topics_with_a_blank_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let args = AgentArgs {
+            command: None,
+            topics: vec![Topic::Stacks, Topic::Services],
+        };
+        let mut out = Vec::new();
+        write(&args, &config, "0.1.0", &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n{}", Topic::Stacks.text(), Topic::Services.text())
+        );
+    }
 }

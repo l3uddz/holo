@@ -388,7 +388,10 @@ mod tests {
             seen[0].authorization.as_deref(),
             Some("Bearer cf-test-token")
         );
-        assert!(!format!("{client:?}").contains("cf-test-token"));
+        let debug = format!("{client:?}");
+        assert!(debug.contains("Client"), "{debug}");
+        assert!(debug.contains("/client/v4"), "{debug}");
+        assert!(!debug.contains("cf-test-token"), "{debug}");
     }
 
     #[test]
@@ -578,5 +581,42 @@ mod tests {
             "http://127.0.0.1:9"
         );
         assert!(api_origin(|_| Some("https://example.com".to_owned())).is_err());
+    }
+
+    #[test]
+    fn rejects_non_2xx_or_unsuccessful_envelopes() {
+        for (status, body) in [
+            (
+                200,
+                json!({"success": false, "errors": [{"code": 1001}], "result": {}}),
+            ),
+            (500, json!({"success": true, "result": {}})),
+        ] {
+            let fake = Fake::start();
+            fake.route("GET", "/client/v4/zones", Reply::json(status, body));
+            let err = fake.client().get("/zones", "listing zones").unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<ApiError>().map(|e| e.status),
+                Some(status),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_responses_above_two_kib_and_rejects_above_body_limit() {
+        let fake = Fake::start();
+        let medium = "x".repeat(4096);
+        fake.route("GET", "/client/v4/medium", Reply::ok(json!(medium)));
+        let got = fake.client().get("/medium", "reading medium").unwrap();
+        assert_eq!(got.as_str().map(str::len), Some(4096));
+
+        let oversized = "x".repeat(1_048_577);
+        fake.route("GET", "/client/v4/huge", Reply::ok(json!(oversized)));
+        let err = fake.client().get("/huge", "reading huge").unwrap_err();
+        assert!(
+            err.to_string().contains("larger than 1048576 bytes"),
+            "{err:#}"
+        );
     }
 }

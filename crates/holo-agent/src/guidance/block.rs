@@ -216,6 +216,10 @@ mod tests {
                 "<!-- holo-agent-guidance -->\n".to_owned(),
                 "a start line holo cannot read",
             ),
+            (
+                "<!-- holo-agent-guidance version=+1 -->\n".to_owned(),
+                "a start line holo cannot read",
+            ),
         ] {
             assert_eq!(find(&text), Found::Malformed(reason), "{text:?}");
         }
@@ -252,6 +256,9 @@ mod tests {
         assert!(has_marker(b"\xff<!-- holo-agent-guidance version=1 -->"));
         assert!(has_marker(b"\xff<!-- /holo-agent-guidance -->"));
         assert!(!has_marker(b"\xff plain notes"));
+        assert!(!has_marker(
+            b"\xff plain notes long enough to exceed both guidance markers"
+        ));
     }
 
     #[test]
@@ -310,7 +317,7 @@ mod tests {
             "git worktree",
             "only when the user asks",
         ] {
-            assert!(TEXT.contains(phrase), "{phrase}");
+            assert!(text().contains(phrase), "{phrase}");
         }
     }
 }

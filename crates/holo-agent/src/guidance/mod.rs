@@ -740,4 +740,42 @@ mod tests {
         assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
         assert!(!fx.repo.join(AGENTS).exists());
     }
+
+    #[test]
+    fn offers_for_plain_agents_md_up_to_file_limit_only() {
+        let fx = OfferFixture::new();
+        let exact = vec![b'a'; usize::try_from(FILE_LIMIT).unwrap()];
+        fs::write(fx.repo.join(AGENTS), &exact).unwrap();
+        assert!(lacks_block(&fx.repo));
+        assert_eq!(fx.offer(Some(false)).len(), 1);
+
+        let oversized = vec![b'a'; usize::try_from(FILE_LIMIT).unwrap() + 1];
+        fs::write(fx.repo.join(AGENTS), &oversized).unwrap();
+        assert!(!lacks_block(&fx.repo));
+    }
+
+    #[test]
+    fn linked_agents_md_handles_up_to_date_and_oversized_targets() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join(AGENTS);
+
+        let current = tmp.path().join("current.md");
+        fs::write(&current, block()).unwrap();
+        std::os::unix::fs::symlink(&current, &link).unwrap();
+        assert_eq!(
+            linked_status(&link, true).unwrap(),
+            Some((VERSION, GuidanceStatus::UpToDate))
+        );
+
+        let mut oversized =
+            "<!-- holo-agent-guidance version=0 -->\nold\n<!-- /holo-agent-guidance -->\n"
+                .as_bytes()
+                .to_vec();
+        oversized.resize(usize::try_from(FILE_LIMIT).unwrap() + 1, b'a');
+        let big = tmp.path().join("big.md");
+        fs::write(&big, oversized).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&big, &link).unwrap();
+        assert_eq!(linked_status(&link, true).unwrap(), None);
+    }
 }

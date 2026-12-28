@@ -177,12 +177,7 @@ impl Client {
         // Once a redirect leaves the API origin, never re-attach API headers even
         // if a subsequent redirect bounces back to it.
         let mut on_api = may_send_token(&uri, &self.api);
-        let total = if accept == Accept::Json || limit <= JSON_LIMIT {
-            METADATA_TIMEOUT
-        } else {
-            DOWNLOAD_TIMEOUT
-        };
-        let deadline = Instant::now() + total;
+        let deadline = Instant::now() + request_timeout(accept, limit);
         for _ in 0..=MAX_REDIRECTS {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -278,6 +273,17 @@ impl Client {
             .timeout_global(Some(timeout))
             .build()
             .call()
+    }
+}
+
+/// Selects the overall deadline for a GitHub request: metadata calls and
+/// small assets use the shorter metadata timeout, while larger archives get
+/// the download timeout.
+fn request_timeout(accept: Accept, limit: u64) -> Duration {
+    if accept == Accept::Json || limit <= JSON_LIMIT {
+        METADATA_TIMEOUT
+    } else {
+        DOWNLOAD_TIMEOUT
     }
 }
 
@@ -531,6 +537,15 @@ mod tests {
             next.to_string(),
             "https://api.github.com/repos/a/b/releases/other?page=2"
         );
+        for non_scheme in ["1:release", "a_b:release"] {
+            let relative = headers(&[("location", non_scheme)]);
+            let next = next_hop(&here, &relative, Accept::Json, &api).unwrap();
+            assert_eq!(
+                next.to_string(),
+                format!("https://api.github.com/repos/a/b/releases/{non_scheme}"),
+                "{non_scheme}"
+            );
+        }
 
         let err = next_hop(&here, &HeaderMap::new(), Accept::Binary, &api).unwrap_err();
         assert!(err.to_string().contains("no location"), "{err}");
@@ -773,5 +788,48 @@ mod tests {
         assert_eq!(body, b"ok");
         api_handle.join().unwrap();
         other_handle.join().unwrap();
+    }
+
+    #[test]
+    fn selects_metadata_or_download_timeout() {
+        for (accept, limit, expected) in [
+            (Accept::Json, JSON_LIMIT + 1, METADATA_TIMEOUT),
+            (Accept::Binary, JSON_LIMIT, METADATA_TIMEOUT),
+            (Accept::Binary, JSON_LIMIT + 1, DOWNLOAD_TIMEOUT),
+        ] {
+            assert_eq!(
+                request_timeout(accept, limit),
+                expected,
+                "{accept:?} {limit}"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn reads_release_json_larger_than_two_kib() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let padding = "x".repeat(4096);
+        let payload = format!(r#"{{"tag_name":"v1.2.3","body":"{padding}","assets":[]}}"#);
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let client = Client {
+            agent: agent(true).unwrap(),
+            api: Origin::of(&uri(&base)).unwrap(),
+            base,
+            token: None,
+            user_agent: "holo/test".to_owned(),
+        };
+        let release = client.latest("a/b").unwrap();
+        assert_eq!(release.tag, "v1.2.3");
+        handle.join().unwrap();
     }
 }

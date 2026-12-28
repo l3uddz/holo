@@ -29,6 +29,12 @@ pub(crate) const NO_PLUGINS: &str = "no plugins are installed";
 /// The largest record holo reads.
 const RECORD_LIMIT: u64 = 4096;
 
+/// Open flags for `release.toml`: never follow symlinks and never block on FIFOs.
+const RECORD_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
 /// Where managed plugins live: `$XDG_DATA_HOME/holo/plugins`, or
 /// `$HOME/.local/share/holo/plugins`. `None` when neither is set.
 pub(crate) fn dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -134,11 +140,7 @@ pub(crate) fn read(dir: &Path, name: &str) -> Result<Option<State>> {
 /// so symlinks are never followed and FIFOs cannot block.
 fn read_record(path: &Path) -> Result<String> {
     let cannot = || format!("cannot read {}", path.display());
-    let fd = match rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
+    let fd = match rustix::fs::open(path, RECORD_FLAGS, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::LOOP) => bail!("{} is not a regular file", path.display()),
         Err(err) => return Err(io::Error::from(err)).with_context(cannot),
@@ -299,6 +301,17 @@ pub(crate) mod tests {
         );
         install(dir, "nobinary", Some(GOOD));
         fs::remove_file(binary(&dir.join("nobinary"), "nobinary")).unwrap();
+        install(dir, "noexec", Some(GOOD));
+        fs::set_permissions(
+            binary(&dir.join("noexec"), "noexec"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        install(dir, "dirbin", Some(GOOD));
+        let dirbin = binary(&dir.join("dirbin"), "dirbin");
+        fs::remove_file(&dirbin).unwrap();
+        fs::create_dir(&dirbin).unwrap();
+        fs::set_permissions(&dirbin, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(dir.join("file"), "").unwrap();
         install(dir, ".good.add-x", Some(GOOD));
 
@@ -309,7 +322,18 @@ pub(crate) mod tests {
         assert_eq!(read(dir, "absent").unwrap(), None);
         let listed = list(dir).unwrap();
         let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["badrecord", "file", "good", "nobinary", "norecord"]);
+        assert_eq!(
+            names,
+            [
+                "badrecord",
+                "dirbin",
+                "file",
+                "good",
+                "nobinary",
+                "noexec",
+                "norecord"
+            ]
+        );
         for (name, state) in &listed {
             assert_eq!(
                 matches!(state, State::Installed(..)),
@@ -318,6 +342,37 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(list(&dir.join("missing")).unwrap(), Vec::new());
+        let err = list(&dir.join("file")).unwrap_err();
+        assert!(err.to_string().contains("cannot read"), "{err:#}");
+    }
+
+    #[test]
+    fn read_record_refuses_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join(RECORD);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (tx, rx) = mpsc::channel();
+        let path = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_record(&path));
+        });
+        let Ok(result) = rx.recv_timeout(Duration::from_secs(1)) else {
+            // Unblock the reader thread before failing.
+            let _ = rustix::fs::open(&fifo, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
+            let _ = handle.join();
+            panic!("read_record blocked on FIFO");
+        };
+        handle.join().unwrap();
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("is not a regular file"), "{err:#}");
     }
 
     #[test]

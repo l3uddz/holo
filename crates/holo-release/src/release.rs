@@ -244,7 +244,11 @@ mod tests {
         let err = check_sum(good.as_bytes(), "holo.tar.gz", b"changed").unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
 
-        let big = vec![b'a'; 64 * 1024 + 1];
+        let mut exact = good.into_bytes();
+        exact.resize(65_536, b'\n');
+        check_sum(&exact, "holo.tar.gz", archive).unwrap();
+
+        let big = vec![b'a'; 65_537];
         let err = check_sum(&big, "holo.tar.gz", archive).unwrap_err();
         assert!(err.to_string().contains("larger than"), "{err}");
     }
