@@ -32,12 +32,12 @@ description = "Run mutation tests on changes against the base branch"
 # Installed at task scope so unrelated CI jobs (`check`, `deny`, `pages`, ...)
 # don't compile `cargo-mutants`. Using `cargo:` avoids the GLIBC 2.39
 # requirement of the upstream Linux release binary.
-tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154" }
+tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154", jq = "1.8.1" }
 run = "scripts/mutants.sh --diff"
 
 [tasks."mutants:pkg"]
 description = "Run mutation tests on one workspace crate"
-tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154" }
+tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154", jq = "1.8.1" }
 run = "scripts/mutants.sh --package"
 
 [tasks."test:docker"]
