@@ -87,8 +87,8 @@ reviews:
       instructions: >-
         ci.yml, docker.yml and mutants.yml must call mise tasks rather than
         repeat their commands. The ruleset on main requires the jobs check,
-        test, deny, msrv, build-musl, docker (classic) and docker
-        (containerd); flag a renamed or removed job. release.yml must check the
+        test, deny, msrv, build-musl, docker (classic), docker (containerd)
+        and mutants; flag a renamed or removed job. release.yml must check the
         tag against the workspace version, and the release asset names must
         carry no version.
     - path: "mise.toml"
