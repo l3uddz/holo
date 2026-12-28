@@ -102,6 +102,7 @@ has_build_timeout=0
 has_list=0
 has_package=0
 has_shard=0
+has_config=0
 has_no_config=0
 baseline_profile=""
 list_filter_args=()
@@ -110,6 +111,8 @@ pass2_run_args=()
 requested_packages=()
 baseline_feature_args=()
 baseline_extra_cargo_args=()
+baseline_extra_cargo_test_args=()
+baseline_passthrough_args=()
 
 i=0
 in_test_args=0
@@ -118,6 +121,7 @@ while [ "$i" -lt "${#extra_args[@]}" ]; do
     if [ "$in_test_args" -eq 1 ]; then
         pass1_run_args+=("$arg")
         pass2_run_args+=("$arg")
+        baseline_passthrough_args+=("$arg")
         i=$((i + 1))
         continue
     fi
@@ -255,6 +259,39 @@ while [ "$i" -lt "${#extra_args[@]}" ]; do
             pass2_run_args+=("$arg")
             baseline_extra_cargo_args+=("${arg#-C}")
             ;;
+        --cargo-test-arg)
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
+                i=$((i + 1))
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
+                baseline_extra_cargo_test_args+=("${extra_args[$i]}")
+            fi
+            ;;
+        --cargo-test-arg=*)
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            baseline_extra_cargo_test_args+=("${arg#--cargo-test-arg=}")
+            ;;
+        --config)
+            has_config=1
+            list_filter_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
+                i=$((i + 1))
+                list_filter_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
+            fi
+            ;;
+        --config=*)
+            has_config=1
+            list_filter_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            ;;
         --no-config)
             has_no_config=1
             list_filter_args+=("$arg")
@@ -305,7 +342,7 @@ while [ "$i" -lt "${#extra_args[@]}" ]; do
             requested_packages+=("${arg#--package=}")
             ;;
         # Forward other pure filter/config options to both discovery and execution.
-        -f|--file|-e|--exclude|-F|--re|-E|--exclude-re|--skip-calls|--skip-calls-defaults|--config|--error)
+        -f|--file|-e|--exclude|-F|--re|-E|--exclude-re|--skip-calls|--skip-calls-defaults|--error)
             list_filter_args+=("$arg")
             pass1_run_args+=("$arg")
             pass2_run_args+=("$arg")
@@ -316,7 +353,7 @@ while [ "$i" -lt "${#extra_args[@]}" ]; do
                 pass2_run_args+=("${extra_args[$i]}")
             fi
             ;;
-        -f*|-e*|-F*|-E*|--file=*|--exclude=*|--re=*|--exclude-re=*|--skip-calls=*|--skip-calls-defaults=*|--config=*|--error=*)
+        -f*|-e*|-F*|-E*|--file=*|--exclude=*|--re=*|--exclude-re=*|--skip-calls=*|--skip-calls-defaults=*|--error=*)
             list_filter_args+=("$arg")
             pass1_run_args+=("$arg")
             pass2_run_args+=("$arg")
@@ -341,6 +378,13 @@ fi
 # which shifts shard indices between Pass 1 and Pass 2 and can drop survivors.
 if [ "$has_shard" -eq 1 ] && [ "$has_list" -eq 0 ]; then
     printf 'error: --shard/--sharding cannot be used with the two-pass runner because cargo-mutants applies --iterate before sharding; invoke `cargo mutants` directly for single-pass sharding\n' >&2
+    exit 1
+fi
+
+# Pass 2's manual baseline assumes `.cargo/mutants.toml` (or `--no-config`)
+# rather than parsing arbitrary custom config files.
+if [ "$has_config" -eq 1 ] && [ "$has_list" -eq 0 ]; then
+    printf 'error: --config cannot be used with the two-pass runner (supported with --list); invoke `cargo mutants --config ...` directly\n' >&2
     exit 1
 fi
 
@@ -519,7 +563,11 @@ esac
 
 # Serialize concurrent `--in-place` runs across the entire checkout/worktree,
 # even if they point at different MUTANTS_OUT_DIR locations.
-if [ "$is_in_place" -eq 1 ] && command -v flock >/dev/null 2>&1; then
+if [ "$is_in_place" -eq 1 ]; then
+    if ! command -v flock >/dev/null 2>&1; then
+        printf 'error: flock is required for --in-place runs to prevent concurrent source mutations\n' >&2
+        exit 1
+    fi
     git_dir=$(git rev-parse --absolute-git-dir)
     inplace_lock="$git_dir/holo-mutants-inplace.lock"
     exec {inplace_lock_fd}>"$inplace_lock"
@@ -597,14 +645,21 @@ run_pass2_stage() {
     if [ ${#baseline_extra_cargo_args[@]} -gt 0 ]; then
         baseline_cmd+=("${baseline_extra_cargo_args[@]}")
     fi
+    if [ ${#baseline_extra_cargo_test_args[@]} -gt 0 ]; then
+        baseline_cmd+=("${baseline_extra_cargo_test_args[@]}")
+    fi
+    if [ ${#baseline_passthrough_args[@]} -gt 0 ]; then
+        baseline_cmd+=("${baseline_passthrough_args[@]}")
+    fi
+
+    if ! command -v timeout >/dev/null 2>&1; then
+        printf 'error: timeout (GNU coreutils) is required to bound Pass 2 baseline runs\n' >&2
+        return 1
+    fi
 
     local baseline_timeout="${MUTANTS_BASELINE_TIMEOUT:-$((build_timeout + timeout_secs))}"
     local base_rc=0
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --signal=TERM --kill-after=10 "$baseline_timeout" "${baseline_cmd[@]}" || base_rc=$?
-    else
-        "${baseline_cmd[@]}" || base_rc=$?
-    fi
+    timeout --signal=TERM --kill-after=10 "$baseline_timeout" "${baseline_cmd[@]}" || base_rc=$?
     if [ "$base_rc" -eq 130 ] || [ "$base_rc" -eq 143 ]; then
         exit "$base_rc"
     fi
