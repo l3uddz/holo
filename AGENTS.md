@@ -485,8 +485,7 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   this: changes land only through a pull request with a merge commit and one
   approval, the eight CI checks (`check`, `test`, `deny`, `msrv`,
   `build-musl`, `docker (classic)`, `docker (containerd)` and `mutants`) must
-  pass, and
-  force pushes and deletion are blocked. A push dismisses the earlier
+  pass, and force pushes and deletion are blocked. A push dismisses the earlier
   approvals, so every new commit needs a new approval. Renaming a CI job
   means updating the ruleset.
 - CodeRabbit reviews pull requests with the settings in `.coderabbit.yaml`.

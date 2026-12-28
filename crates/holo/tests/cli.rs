@@ -7974,26 +7974,25 @@ fn docker_up_prompts_for_guidance_on_terminal_and_respects_answer() {
         let slave = fs::File::from(slave);
 
         let mut cmd = fx.std_holo();
-        let mut child = cmd
+        let child = cmd
             .envs(GIT_TEST_ENV)
+            .env("GIT_CEILING_DIRECTORIES", fx.sandbox.root())
             .args(["docker", "up"])
             .stdin(slave.try_clone().unwrap())
             .stdout(Stdio::null())
             .stderr(slave)
             .spawn()
             .unwrap();
+        let mut running = Running {
+            child,
+            stderr: fx.path("guidance-pty-stderr"),
+        };
 
         let deadline = Instant::now() + CHILD_TIMEOUT;
         read_pty_until(&mut master, b"[y/N] ", deadline);
         master.write_all(reply.as_bytes()).unwrap();
         master.flush().unwrap();
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "holo timed out for {reply:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let status = running.exit_status(deadline);
         assert!(status.success(), "reply={reply:?}: {status}");
         assert_eq!(
             fx.path("AGENTS.md").exists(),
@@ -8028,6 +8027,7 @@ fn docker_up_notes_guidance_when_only_stdin_is_a_terminal() {
     let output = fx
         .std_holo()
         .envs(GIT_TEST_ENV)
+        .env("GIT_CEILING_DIRECTORIES", fx.sandbox.root())
         .args(["docker", "up"])
         .stdin(slave)
         .stdout(Stdio::piped())

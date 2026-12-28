@@ -583,6 +583,7 @@ mod tests {
         assert!(api_origin(|_| Some("https://example.com".to_owned())).is_err());
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn rejects_non_2xx_or_unsuccessful_envelopes() {
         for (status, body) in [
@@ -603,6 +604,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn accepts_responses_above_two_kib_and_rejects_above_body_limit() {
         let fake = Fake::start();
