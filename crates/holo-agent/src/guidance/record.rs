@@ -150,4 +150,48 @@ mod tests {
         );
         assert_eq!(record_path(env(&[("XDG_STATE_HOME", "")])), None);
     }
+
+    #[test]
+    fn record_load_and_save_handle_existing_files_and_reject_invalid_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_path = tmp.path().join("state/offered");
+
+        // Creating and then updating an existing regular record file persists all entries.
+        let mut record = Record::load(rec_path.clone()).unwrap();
+        let first = tmp.path().join("stacks-a");
+        let second = tmp.path().join("stacks-b");
+        record.add(&first).unwrap();
+        record.add(&second).unwrap();
+        let reloaded = Record::load(rec_path).unwrap();
+        assert!(reloaded.contains(&first));
+        assert!(reloaded.contains(&second));
+
+        // Saving refuses a symbolic link with a link-specific message.
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, "keep\n").unwrap();
+        let link = tmp.path().join("linked-record");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = Record::empty(link).add(&first).unwrap_err();
+        assert!(format!("{err:#}").contains("is a link"), "{err:#}");
+
+        // Saving refuses a directory as a non-regular file.
+        let dir = tmp.path().join("dir-record");
+        fs::create_dir(&dir).unwrap();
+        let err = Record::empty(dir).add(&first).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not a regular file"),
+            "{err:#}"
+        );
+
+        // Non-NotFound parent errors (ENOTDIR) fail both save and load.
+        let not_a_dir = tmp.path().join("not-a-dir");
+        fs::write(&not_a_dir, "file").unwrap();
+        let impossible = not_a_dir.join("offered");
+        let save_err = Record::empty(impossible.clone()).add(&first).unwrap_err();
+        assert!(
+            format!("{save_err:#}").contains("failed to inspect"),
+            "{save_err:#}"
+        );
+        assert!(Record::load(impossible).is_err());
+    }
 }

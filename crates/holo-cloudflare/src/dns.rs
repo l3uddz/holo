@@ -275,12 +275,23 @@ mod tests {
             "/client/v4/zones/z1/dns_records/r1",
             Reply::ok(record("r1", "plex.example.com")),
         );
+        fake.route(
+            "GET",
+            "/client/v4/zones/z1/dns_records/r3",
+            Reply::json(500, json!({"success": false})),
+        );
         let client = fake.client();
         assert_eq!(
             client.record(ZONE, "r1").unwrap().map(|r| r.name),
             Some("plex.example.com".to_owned())
         );
         assert_eq!(client.record(ZONE, "r2").unwrap(), None);
+        let err = client.record(ZONE, "r3").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ApiError>().map(|e| e.status),
+            Some(500),
+            "{err:#}"
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub(crate) fn extract(archive: &[u8], binary: &str) -> Result<Vec<u8>> {
             continue;
         }
         ensure!(found.is_none(), "the archive has more than one `{binary}`");
-        found = Some(read_binary(entry, binary)?);
+        found = Some(read_binary(entry, binary, BINARY_LIMIT)?);
     }
     // tar stops at its end marker, but gzip checks its trailer only at the
     // end of the stream, and bytes after the marker count towards the limit.
@@ -44,16 +44,16 @@ pub(crate) fn extract(archive: &[u8], binary: &str) -> Result<Vec<u8>> {
     found.with_context(|| format!("the archive has no `{binary}`"))
 }
 
-fn read_binary(entry: impl Read, binary: &str) -> Result<Vec<u8>> {
+fn read_binary(entry: impl Read, binary: &str, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     entry
-        .take(BINARY_LIMIT + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .context("failed to read the archive")?;
     ensure!(!bytes.is_empty(), "`{binary}` in the archive is empty");
     ensure!(
-        u64::try_from(bytes.len()).is_ok_and(|len| len <= BINARY_LIMIT),
-        "`{binary}` in the archive is larger than {BINARY_LIMIT} bytes"
+        u64::try_from(bytes.len()).is_ok_and(|len| len <= limit),
+        "`{binary}` in the archive is larger than {limit} bytes"
     );
     Ok(bytes)
 }
@@ -188,5 +188,20 @@ mod tests {
         let mut multi = gzip(&tar[..mid]);
         multi.extend_from_slice(&gzip(&tar[mid..]));
         assert_eq!(extract(&multi, "holo").unwrap(), b"#!/bin/sh\n#x");
+    }
+
+    #[test]
+    fn read_binary_enforces_exact_and_over_limit_boundaries() {
+        assert_eq!(read_binary(&b"abcd"[..], "holo", 4).unwrap(), b"abcd");
+        let err = read_binary(&b"abcde"[..], "holo", 4).unwrap_err();
+        assert!(err.to_string().contains("larger than 4 bytes"), "{err:#}");
+    }
+
+    #[test]
+    fn extracts_binary_larger_than_one_mib() {
+        let payload = vec![b'x'; 1_100_000];
+        let tar_gz = archive(&[("holo", &payload)]);
+        let extracted = extract(&tar_gz, "holo").unwrap();
+        assert_eq!(extracted.len(), payload.len());
     }
 }

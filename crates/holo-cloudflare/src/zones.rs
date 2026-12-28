@@ -263,4 +263,39 @@ mod tests {
         let err = fake.client().zone_for("plex.example.com").unwrap_err();
         assert!(err.to_string().contains("invalid ID"), "{err:#}");
     }
+
+    #[test]
+    fn validates_hostnames_at_label_and_length_boundaries() {
+        let max_label = format!("{}.com", "a".repeat(63));
+        let over_label = format!("{}.com", "a".repeat(64));
+        let max_name = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(61),
+            "b".repeat(61),
+            "c".repeat(61),
+            "d".repeat(63)
+        );
+        let over_name = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(62),
+            "b".repeat(61),
+            "c".repeat(61),
+            "d".repeat(63)
+        );
+        assert_eq!(max_name.len(), 253);
+        assert_eq!(over_name.len(), 254);
+
+        for (name, expected) in [
+            ("my-app.example.com", true),
+            (max_label.as_str(), true),
+            (max_name.as_str(), true),
+            (".example.com", false),
+            (over_label.as_str(), false),
+            ("bad_label.example.com", false),
+            ("localhost", false),
+            (over_name.as_str(), false),
+        ] {
+            assert_eq!(is_hostname(name), expected, "{name}");
+        }
+    }
 }

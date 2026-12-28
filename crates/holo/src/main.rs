@@ -356,4 +356,33 @@ mod tests {
         let errors = holo_tui::check(&super::command_tree());
         assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
+
+    #[test]
+    fn without_hidden_keeps_visible_arg_groups_and_drops_hidden_only_groups() {
+        let source = clap::Command::new("demo")
+            .arg(clap::Arg::new("visible").long("visible"))
+            .arg(clap::Arg::new("secret").long("secret").hide(true))
+            .group(
+                clap::ArgGroup::new("mixed")
+                    .args(["visible", "secret"])
+                    .multiple(true)
+                    .required(true),
+            )
+            .group(clap::ArgGroup::new("hidden_only").args(["secret"]));
+
+        let filtered = super::without_hidden(&source);
+        let groups: Vec<_> = filtered.get_groups().collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].get_id(), "mixed");
+        let group_args: Vec<_> = groups[0].get_args().map(clap::Id::as_str).collect();
+        assert_eq!(group_args, ["visible"]);
+        assert!(groups[0].is_required_set());
+        assert!(groups[0].clone().is_multiple());
+        assert!(filtered.clone().try_get_matches_from(["demo"]).is_err());
+        assert!(
+            filtered
+                .try_get_matches_from(["demo", "--visible", "ok"])
+                .is_ok()
+        );
+    }
 }

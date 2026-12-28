@@ -2579,6 +2579,27 @@ fn unknown_or_unsafe_plugin_names_fail() {
 }
 
 #[test]
+fn unrunnable_plugin_reports_exec_failure_instead_of_unknown_command() {
+    let fx = Fixture::new();
+    let plugin_dir = fx.path("data/holo/plugins/badfmt");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("release.toml"),
+        "repo = \"example/holo-badfmt\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let bad = plugin_dir.join("holo-badfmt");
+    fs::write(&bad, b"\x7fELFnot-an-elf").unwrap();
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+    fx.holo()
+        .arg("badfmt")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to run `holo-badfmt`"))
+        .stderr(predicate::str::contains("unknown command").not());
+}
+
+#[test]
 fn config_set_get_list_unset_and_path() {
     let fx = Fixture::unregistered();
     fx.holo()
@@ -7927,6 +7948,97 @@ fn docker_up_notes_the_guidance_offer_once_without_a_terminal() {
         .assert()
         .success()
         .stderr(predicate::str::contains(&note).not());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn docker_up_prompts_for_guidance_on_terminal_and_respects_answer() {
+    use std::io::Write as _;
+
+    use rustix::fs::{OFlags, fcntl_setfl};
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+
+    for (reply, writes_guidance) in [("y\n", true), ("yes\n", true), ("n\n", false)] {
+        let fx = Fixture::new();
+        fx.set("stacks_dir", &fx.sandbox.root().display().to_string());
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .unwrap();
+        fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
+        let mut master = fs::File::from(master);
+        let slave = fs::File::from(slave);
+
+        let mut cmd = fx.std_holo();
+        let child = cmd
+            .envs(GIT_TEST_ENV)
+            .env("GIT_CEILING_DIRECTORIES", fx.sandbox.root())
+            .args(["docker", "up"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        let mut running = Running {
+            child,
+            stderr: fx.path("guidance-pty-stderr"),
+        };
+
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        read_pty_until(&mut master, b"[y/N] ", deadline);
+        master.write_all(reply.as_bytes()).unwrap();
+        master.flush().unwrap();
+        let status = running.exit_status(deadline);
+        assert!(status.success(), "reply={reply:?}: {status}");
+        assert_eq!(
+            fx.path("AGENTS.md").exists(),
+            writes_guidance,
+            "reply={reply:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn docker_up_notes_guidance_when_only_stdin_is_a_terminal() {
+    use std::io::Write as _;
+
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+
+    let fx = Fixture::new();
+    fx.set("stacks_dir", &fx.sandbox.root().display().to_string());
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+    unlockpt(&master).unwrap();
+    let slave = ioctl_tiocgptpeer(
+        &master,
+        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+    )
+    .unwrap();
+    let mut master = fs::File::from(master);
+    let slave = fs::File::from(slave);
+    // Pre-queue a response so a broken `is_terminal` check cannot block on stdin.
+    master.write_all(b"n\n").unwrap();
+    master.flush().unwrap();
+
+    let output = fx
+        .std_holo()
+        .envs(GIT_TEST_ENV)
+        .env("GIT_CEILING_DIRECTORIES", fx.sandbox.root())
+        .args(["docker", "up"])
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("run `holo agent init`"), "{stderr}");
+    assert!(!stderr.contains("[y/N]"), "{stderr}");
+    assert!(!fx.path("AGENTS.md").exists());
 }
 
 #[test]

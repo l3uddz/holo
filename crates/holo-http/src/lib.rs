@@ -250,6 +250,15 @@ mod tests {
             Origin::of(&uri("https://API.example.com:443/x")),
             Some(api.clone())
         );
+        let plain = Origin::of(&uri("http://api.example.com")).unwrap();
+        assert_eq!(
+            Origin::of(&uri("http://API.example.com:80/x")),
+            Some(plain.clone())
+        );
+        assert_ne!(
+            Origin::of(&uri("http://api.example.com:8080/x")).as_ref(),
+            Some(&plain)
+        );
         for url in [
             "https://api.example.com:8443/x",
             "http://api.example.com/x",
@@ -258,6 +267,53 @@ mod tests {
             assert_ne!(Origin::of(&uri(url)).as_ref(), Some(&api), "{url}");
         }
         assert!(Origin::of(&uri("ftp://example.com/x")).is_none());
+    }
+
+    #[test]
+    fn describes_request_errors_without_leaking_details() {
+        let cases = [
+            (
+                ureq::Error::Timeout(ureq::Timeout::Global),
+                "the request timed out",
+            ),
+            (ureq::Error::HostNotFound, "the host was not found"),
+            (ureq::Error::ConnectionFailed, "the connection failed"),
+            (
+                ureq::Error::BodyExceedsLimit(4096),
+                "it is larger than 4096 bytes",
+            ),
+            (
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "https://secret.example.com/?token=leak",
+                )),
+                "broken pipe",
+            ),
+            (
+                ureq::Error::Tls("handshake rejected"),
+                "TLS failed: handshake rejected",
+            ),
+            (
+                ureq::Error::ConnectProxyFailed("http://proxy.example.com".to_owned()),
+                "the proxy failed",
+            ),
+            (ureq::Error::InvalidProxyUrl, "the proxy failed"),
+            (ureq::Error::TooManyRedirects, "the request failed"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(describe(&err), expected, "{err:?}");
+        }
+        let rustls_err = ureq::Error::Rustls(rustls::Error::InvalidMessage(
+            rustls::InvalidMessage::InvalidEmptyPayload,
+        ));
+        let text = describe(&rustls_err);
+        assert!(text.starts_with("TLS failed: "), "{text}");
+    }
+
+    #[test]
+    fn loads_non_empty_native_root_certificates() {
+        let roots = native_roots().unwrap();
+        assert!(!roots.is_empty());
     }
 
     #[test]

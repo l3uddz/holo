@@ -42,6 +42,7 @@ const COPIES: &[&str] = &[
     "noexec",
     "locked-update",
     "lock-handoff",
+    "lock-resume",
     "missing-sum-line",
 ];
 
@@ -108,7 +109,8 @@ impl Fixture {
     /// The holo at `program`, as [`Fixture::holo`] runs it.
     fn holo_at(&self, program: &Path) -> Command {
         let mut cmd = self.sandbox.holo_at(program, &[&bins().join("path")]);
-        cmd.env("HOLO_GITHUB_API", self.github.api.base())
+        cmd.current_dir(self.sandbox.root())
+            .env("HOLO_GITHUB_API", self.github.api.base())
             .env("DOCKER_LOG", self.docker_log());
         cmd
     }
@@ -1395,9 +1397,13 @@ fn a_backup_lock_blocks_plugin_changes_but_allows_listing() {
 #[test]
 fn a_self_update_reacquires_the_backup_lock_in_the_new_process() {
     let fx = Fixture::new();
-    // A script stands in for a newer release, then runs the installed
-    // version in resume mode so it takes the same lock through holo.
-    let script = format!("#!/bin/sh\nHOLO_UPDATE_HANDOFF={VERSION} exec \"$RESUME\" \"$@\"\n");
+    let marker = fx.path("handoff-ran");
+    // A script stands in for a newer release, then runs an isolated copy in
+    // resume mode so it takes the same lock through holo without risking an
+    // infinite self-update loop if resume handling breaks.
+    let script = format!(
+        "#!/bin/sh\nif [ -e \"$MARKER\" ]; then exit 99; fi\n: > \"$MARKER\"\nHOLO_UPDATE_HANDOFF={VERSION} exec \"$RESUME\" \"$@\"\n"
+    );
     fx.github.publish(
         "l3uddz/holo",
         NEWER,
@@ -1423,7 +1429,8 @@ fn a_self_update_reacquires_the_backup_lock_in_the_new_process() {
     );
     fx.holo_at(&copy("lock-handoff"))
         .arg("update")
-        .env("RESUME", assert_cmd::cargo::cargo_bin!("holo"))
+        .env("MARKER", &marker)
+        .env("RESUME", copy("lock-resume"))
         .assert()
         .success()
         .stderr(predicate::str::contains("finishing the update"));
@@ -1681,8 +1688,17 @@ fn update_refreshes_an_older_guidance_block_and_keeps_the_rest() {
         .arg("update")
         .assert()
         .success()
-        .stderr(predicate::str::contains("is up to date"))
+        .stderr(predicate::str::contains(format!(
+            "agent guidance in {}: version",
+            agents.display()
+        )))
         .stderr(predicate::str::contains("updated holo's agent guidance").not());
+
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("agent guidance in").not());
 }
 
 #[test]
@@ -1816,6 +1832,38 @@ fn update_never_writes_through_a_linked_agents_md() {
         guidance_block(0)
     );
     assert!(agents.is_symlink());
+}
+
+#[test]
+fn plugin_add_downloads_and_extracts_archive_larger_than_one_mib() {
+    let fx = Fixture::new();
+    // Incompressible payload so the gzipped archive itself exceeds 1 MiB.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut payload = vec![0_u8; 1_100_000];
+    for chunk in payload.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *chunk = state.to_le_bytes();
+    }
+    fx.github.publish(
+        "example/holo-large",
+        "v1.0.0",
+        "holo-large",
+        &[("holo-large", &payload)],
+        Sums::Good,
+        false,
+    );
+    fx.holo()
+        .args(["plugin", "add", "large", "example/holo-large"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::metadata(fx.plugins().join("large/holo-large"))
+            .unwrap()
+            .len(),
+        payload.len() as u64
+    );
 }
 
 #[test]
