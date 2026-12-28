@@ -30,8 +30,8 @@ run = "cargo test --workspace --locked"
 [tasks.mutants]
 description = "Run mutation tests on changes against the base branch"
 # Installed at task scope so unrelated CI jobs (`check`, `deny`, `pages`, ...)
-# don't compile `cargo-mutants`. Using `cargo:` avoids the GLIBC 2.39
-# requirement of the upstream Linux release binary.
+# don't compile `cargo-mutants`. Using `cargo:` compiles from crates.io when
+# `cargo-binstall` is absent, supporting older glibc hosts such as Ubuntu 22.04.
 tools = { "cargo:cargo-mutants" = "27.1.0", cargo-nextest = "0.9.154", jq = "1.8.1" }
 run = "scripts/mutants.sh --diff"
 

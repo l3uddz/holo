@@ -24,7 +24,7 @@ Environment variables:
   MUTANTS_OUT_DIR           Output root directory (default: mutants.out)
   MUTANTS_BUILD_TIMEOUT     Build timeout in seconds for Pass 2 (default: 300)
   MUTANTS_PASS2_TIMEOUT     Test timeout in seconds for fast Pass 2 stages (default: 120)
-  MUTANTS_BACKUP_TIMEOUT    Test timeout in seconds for backup nextest stage (default: 900)
+  MUTANTS_BACKUP_TIMEOUT    Test timeout in seconds for backup nextest stage (default: 1800)
   MUTANTS_BASELINE_TIMEOUT  Timeout in seconds for Pass 2 baseline runs (default: build + stage timeout)
 EOF
     exit 1
@@ -36,147 +36,253 @@ single_pkg=""
 extra_args=()
 
 while [ $# -gt 0 ]; do
-    case "$1" in
-        --diff)
-            [ -z "$mode" ] || usage
-            mode="diff"
-            shift
-            ;;
-        --base)
-            [ $# -ge 2 ] || usage
-            base_ref="$2"
-            shift 2
-            ;;
-        --base=*)
-            base_ref="${1#--base=}"
-            shift
-            ;;
-        --package)
-            [ -z "$mode" ] || usage
-            [ $# -ge 2 ] || usage
-            mode="package"
-            single_pkg="$2"
-            shift 2
-            ;;
-        --workspace)
-            [ -z "$mode" ] || usage
-            mode="workspace"
-            shift
-            ;;
-        -h|--help)
-            usage
-            ;;
-        *)
-            extra_args=("$@")
-            break
-            ;;
-    esac
+    if [ -z "$mode" ]; then
+        case "$1" in
+            --diff)
+                mode="diff"
+                shift
+                ;;
+            --package)
+                [ $# -ge 2 ] || usage
+                mode="package"
+                single_pkg="$2"
+                shift 2
+                ;;
+            --package=*)
+                mode="package"
+                single_pkg="${1#--package=}"
+                [ -n "$single_pkg" ] || usage
+                shift
+                ;;
+            --workspace)
+                mode="workspace"
+                shift
+                ;;
+            -h|--help)
+                usage
+                ;;
+            *)
+                usage
+                ;;
+        esac
+    else
+        case "$1" in
+            --base)
+                [ "$mode" = "diff" ] || { extra_args=("$@"); break; }
+                [ $# -ge 2 ] || usage
+                base_ref="$2"
+                shift 2
+                ;;
+            --base=*)
+                [ "$mode" = "diff" ] || { extra_args=("$@"); break; }
+                base_ref="${1#--base=}"
+                shift
+                ;;
+            -h|--help)
+                usage
+                ;;
+            *)
+                extra_args=("$@")
+                break
+                ;;
+        esac
+    fi
 done
 
 [ -n "$mode" ] || usage
 
 # Inspect caller-supplied cargo-mutants flags before `--` so we don't pass
-# duplicate/conflicting options or combine `--in-place` with `--jobs`.
+# duplicate/conflicting options, can validate package filters, and can match
+# build/feature flags in Pass 2 baseline verification.
 has_in_place=0
 has_jobs=0
 has_iterate=0
-has_baseline=0
 has_timeout=0
 has_build_timeout=0
 has_list=0
 has_package=0
 has_shard=0
+has_no_config=0
+baseline_profile=""
 list_filter_args=()
-run_args=()
+pass1_run_args=()
+pass2_run_args=()
+requested_packages=()
+baseline_feature_args=()
+baseline_extra_cargo_args=()
 
 i=0
 in_test_args=0
 while [ "$i" -lt "${#extra_args[@]}" ]; do
     arg="${extra_args[$i]}"
     if [ "$in_test_args" -eq 1 ]; then
-        run_args+=("$arg")
+        pass1_run_args+=("$arg")
+        pass2_run_args+=("$arg")
         i=$((i + 1))
         continue
     fi
     case "$arg" in
         --)
             in_test_args=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         --in-place)
             has_in_place=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         -j|--jobs)
             has_jobs=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
-                run_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
             fi
             ;;
         -j*|--jobs=*)
             has_jobs=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         --iterate)
             has_iterate=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
+        # Forward caller --baseline only to Pass 1; Pass 2 always validates its
+        # own matching baseline and invokes cargo-mutants with --baseline=skip
+        # because cargo-mutants 27.1.0 runs its built-in baseline against the
+        # mutated package instead of --test-package.
         --baseline)
-            has_baseline=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
-                run_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
             fi
             ;;
         --baseline=*)
-            has_baseline=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
             ;;
         -t|--timeout|--timeout-multiplier)
             has_timeout=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
-                run_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
             fi
             ;;
         -t*|--timeout=*|--timeout-multiplier=*)
             has_timeout=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         --build-timeout|--build-timeout-multiplier)
             has_build_timeout=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
-                run_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
             fi
             ;;
         --build-timeout=*|--build-timeout-multiplier=*)
             has_build_timeout=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            ;;
+        --profile)
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
+                i=$((i + 1))
+                baseline_profile="${extra_args[$i]}"
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
+            fi
+            ;;
+        --profile=*)
+            baseline_profile="${arg#--profile=}"
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            ;;
+        --features)
+            list_filter_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
+                i=$((i + 1))
+                list_filter_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
+                baseline_feature_args+=(--features "${extra_args[$i]}")
+            fi
+            ;;
+        --features=*)
+            list_filter_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            baseline_feature_args+=("$arg")
+            ;;
+        --all-features|--no-default-features)
+            list_filter_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            baseline_feature_args+=("$arg")
+            ;;
+        -C|--cargo-arg)
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
+                i=$((i + 1))
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
+                baseline_extra_cargo_args+=("${extra_args[$i]}")
+            fi
+            ;;
+        --cargo-arg=*)
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            baseline_extra_cargo_args+=("${arg#--cargo-arg=}")
+            ;;
+        -C*)
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
+            baseline_extra_cargo_args+=("${arg#-C}")
+            ;;
+        --no-config)
+            has_no_config=1
+            list_filter_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         --list|--list-files)
             has_list=1
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         --shard|--sharding)
             has_shard=1
             list_filter_args+=("$arg")
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
                 list_filter_args+=("${extra_args[$i]}")
-                run_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
             fi
             ;;
         --shard=*|--sharding=*)
             has_shard=1
             list_filter_args+=("$arg")
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         # Forward package filters only to discovery `--list --json`, not into per-package runs.
         -p|--package)
@@ -185,32 +291,51 @@ while [ "$i" -lt "${#extra_args[@]}" ]; do
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
                 list_filter_args+=("${extra_args[$i]}")
+                requested_packages+=("${extra_args[$i]}")
             fi
             ;;
-        -p*|--package=*)
+        -p*)
             has_package=1
             list_filter_args+=("$arg")
+            requested_packages+=("${arg#-p}")
+            ;;
+        --package=*)
+            has_package=1
+            list_filter_args+=("$arg")
+            requested_packages+=("${arg#--package=}")
             ;;
         # Forward other pure filter/config options to both discovery and execution.
-        -f|--file|-e|--exclude|-F|--re|-E|--exclude-re|--features|--skip-calls|--skip-calls-defaults|--config|--error)
+        -f|--file|-e|--exclude|-F|--re|-E|--exclude-re|--skip-calls|--skip-calls-defaults|--config|--error)
             list_filter_args+=("$arg")
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             if [ $((i + 1)) -lt "${#extra_args[@]}" ]; then
                 i=$((i + 1))
                 list_filter_args+=("${extra_args[$i]}")
-                run_args+=("${extra_args[$i]}")
+                pass1_run_args+=("${extra_args[$i]}")
+                pass2_run_args+=("${extra_args[$i]}")
             fi
             ;;
-        -f*|-e*|-F*|-E*|--file=*|--exclude=*|--re=*|--exclude-re=*|--features=*|--skip-calls=*|--skip-calls-defaults=*|--config=*|--error=*|--all-features|--no-default-features|--no-config)
+        -f*|-e*|-F*|-E*|--file=*|--exclude=*|--re=*|--exclude-re=*|--skip-calls=*|--skip-calls-defaults=*|--config=*|--error=*)
             list_filter_args+=("$arg")
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
         *)
-            run_args+=("$arg")
+            pass1_run_args+=("$arg")
+            pass2_run_args+=("$arg")
             ;;
     esac
     i=$((i + 1))
 done
+
+if [ -z "$baseline_profile" ]; then
+    if [ "$has_no_config" -eq 1 ]; then
+        baseline_profile="test"
+    else
+        baseline_profile="mutants"
+    fi
+fi
 
 # cargo-mutants removes `--iterate` exclusions before applying `--shard`,
 # which shifts shard indices between Pass 1 and Pass 2 and can drop survivors.
@@ -219,34 +344,103 @@ if [ "$has_shard" -eq 1 ] && [ "$has_list" -eq 0 ]; then
     exit 1
 fi
 
+if [ "$mode" = "package" ] && [ "$has_package" -eq 1 ]; then
+    printf 'error: --package cannot be combined with extra -p/--package filters\n' >&2
+    exit 1
+fi
+
+is_in_place=0
 mode_args=()
-if [ "$has_in_place" -eq 0 ] && [ "${MUTANTS_IN_PLACE:-0}" = "1" ]; then
+if [ "$has_in_place" -eq 1 ]; then
+    is_in_place=1
+elif [ "${MUTANTS_IN_PLACE:-0}" = "1" ]; then
     if [ "$has_jobs" -eq 1 ]; then
         printf 'error: MUTANTS_IN_PLACE=1 cannot be combined with -j/--jobs\n' >&2
         exit 1
     fi
+    is_in_place=1
     mode_args+=(--in-place)
-elif [ "$has_in_place" -eq 0 ] && [ "$has_jobs" -eq 0 ] && [ -z "${CARGO_MUTANTS_JOBS:-}" ]; then
+elif [ "$has_jobs" -eq 0 ] && [ -z "${CARGO_MUTANTS_JOBS:-}" ]; then
     mode_args+=(-j "${MUTANTS_JOBS:-2}")
 fi
 
 out_root="${MUTANTS_OUT_DIR:-mutants.out}"
 build_timeout="${MUTANTS_BUILD_TIMEOUT:-300}"
 pass2_timeout="${MUTANTS_PASS2_TIMEOUT:-120}"
-backup_timeout="${MUTANTS_BACKUP_TIMEOUT:-900}"
+backup_timeout="${MUTANTS_BACKUP_TIMEOUT:-1800}"
 
 diff_file=""
-diff_args=()
+inplace_lock_fd=""
 cleanup() {
     if [ -n "$diff_file" ]; then
         rm -f "$diff_file"
     fi
+    if [ -n "$inplace_lock_fd" ]; then
+        eval "exec ${inplace_lock_fd}>&-" || true
+    fi
 }
 trap cleanup EXIT
 
+require_jq() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf 'error: jq is required (run through `mise run mutants` or install jq)\n' >&2
+        exit 1
+    fi
+}
+
+workspace_packages=()
+load_workspace_packages() {
+    require_jq
+    local meta_json pkg_lines
+    meta_json=$(cargo metadata --no-deps --format-version=1)
+    pkg_lines=$(printf '%s\n' "$meta_json" | jq -r '.packages[].name' | sort -u)
+    workspace_packages=()
+    if [ -n "$pkg_lines" ]; then
+        mapfile -t workspace_packages <<< "$pkg_lines"
+    fi
+}
+
+validate_package_name() {
+    local want=$1
+    local known
+    for known in "${workspace_packages[@]}"; do
+        if [ "$known" = "$want" ]; then
+            return 0
+        fi
+    done
+    printf 'error: unknown workspace package %q (valid packages: %s)\n' "$want" "${workspace_packages[*]}" >&2
+    exit 1
+}
+
+validate_requested_packages() {
+    if [ "$mode" = "package" ]; then
+        load_workspace_packages
+        validate_package_name "$single_pkg"
+    elif [ ${#requested_packages[@]} -gt 0 ]; then
+        load_workspace_packages
+        local raw item
+        local -a parts
+        for raw in "${requested_packages[@]}"; do
+            IFS=',' read -r -a parts <<< "$raw"
+            for item in "${parts[@]}"; do
+                validate_package_name "$item"
+            done
+        done
+    fi
+}
+
+validate_requested_packages
+
+diff_args=()
 prepare_diff() {
     if ! git rev-parse --verify --quiet "$base_ref" >/dev/null; then
         printf 'error: base ref %s not found; fetch it or set MUTANTS_BASE\n' "$base_ref" >&2
+        exit 1
+    fi
+    local untracked_rs
+    untracked_rs=$(git ls-files --others --exclude-standard -- '*.rs')
+    if [ -n "$untracked_rs" ]; then
+        printf 'error: untracked Rust source files are not included in git diff:\n%s\nRun `git add` (or `git add -N`) before `mise run mutants`.\n' "$untracked_rs" >&2
         exit 1
     fi
     local merge_base
@@ -264,10 +458,7 @@ prepare_diff() {
 discover_packages() {
     local list_json=$1
     local pkg_lines
-    if ! command -v jq >/dev/null 2>&1; then
-        printf 'error: jq is required for package discovery (run through `mise run mutants` or install jq)\n' >&2
-        exit 1
-    fi
+    require_jq
     # Use command substitution rather than process substitution so failures in
     # `jq` or `sort` propagate under `set -euo pipefail`.
     pkg_lines=$(printf '%s\n' "$list_json" | jq -r 'if type != "array" then error("expected array") else .[] | .package // error("missing package") end' | sort -u)
@@ -283,7 +474,7 @@ if [ "$has_package" -eq 0 ]; then
 fi
 
 # Short-circuit pure listing commands directly to `cargo mutants`.
-# Avoid `exec` in diff mode so the EXIT trap removes `$diff_file`.
+# Avoid `exec` so the EXIT trap removes `$diff_file`.
 if [ "$has_list" -eq 1 ]; then
     case "$mode" in
         diff)
@@ -292,7 +483,7 @@ if [ "$has_list" -eq 1 ]; then
             exit $?
             ;;
         package)
-            cargo mutants -p "$single_pkg" "${run_args[@]}"
+            cargo mutants -p "$single_pkg" "${pass1_run_args[@]}"
             exit $?
             ;;
         workspace)
@@ -326,11 +517,53 @@ case "$mode" in
         ;;
 esac
 
+# Serialize concurrent `--in-place` runs across the entire checkout/worktree,
+# even if they point at different MUTANTS_OUT_DIR locations.
+if [ "$is_in_place" -eq 1 ] && command -v flock >/dev/null 2>&1; then
+    git_dir=$(git rev-parse --absolute-git-dir)
+    inplace_lock="$git_dir/holo-mutants-inplace.lock"
+    exec {inplace_lock_fd}>"$inplace_lock"
+    if ! flock -n "$inplace_lock_fd"; then
+        printf 'error: another --in-place mutation run is already active in this checkout\n' >&2
+        exit 1
+    fi
+fi
+
 pass1_target_arg() {
     case "$1" in
         holo) printf '%s' '--cargo-arg=--bin=holo' ;;
         *) printf '%s' '--cargo-arg=--lib' ;;
     esac
+}
+
+escape_regex() {
+    printf '%s\n' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+
+# Record any timed-out mutants from the latest stage into `$timeouts_file` and
+# append exact `-E` exclusions to `timeout_exclude_args` so subsequent Pass 2
+# stages test remaining `missed.txt` survivors without re-hanging on timeouts.
+collect_stage_timeouts() {
+    local pkg_out=$1
+    local timeouts_file=$2
+    local stage_timeouts="$pkg_out/mutants.out/timeout.txt"
+    [ -s "$stage_timeouts" ] || return 0
+
+    had_timeout=1
+    local line escaped
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if [ ! -f "$timeouts_file" ] || ! grep -Fqx -- "$line" "$timeouts_file"; then
+            printf '%s\n' "$line" >> "$timeouts_file"
+            escaped=$(escape_regex "$line")
+            timeout_exclude_args+=(-E "^${escaped}$")
+        fi
+    done < "$stage_timeouts"
+}
+
+has_survivors() {
+    local pkg_out=$1
+    [ -s "$pkg_out/mutants.out/missed.txt" ]
 }
 
 # Runs a Pass 2 iterate stage against selected targets in package `holo`.
@@ -349,9 +582,20 @@ run_pass2_stage() {
 
     local baseline_cmd=()
     if [ "$tool" = "nextest" ]; then
-        baseline_cmd=(cargo nextest run --cargo-profile=mutants --locked --package=holo "${target_args[@]}")
+        baseline_cmd=(cargo nextest run "--cargo-profile=$baseline_profile")
     else
-        baseline_cmd=(cargo test --profile=mutants --locked --package=holo "${target_args[@]}")
+        baseline_cmd=(cargo test "--profile=$baseline_profile")
+    fi
+    if [ "$has_no_config" -eq 0 ]; then
+        baseline_cmd+=(--locked)
+    fi
+    baseline_cmd+=(--package=holo)
+    if [ ${#baseline_feature_args[@]} -gt 0 ]; then
+        baseline_cmd+=("${baseline_feature_args[@]}")
+    fi
+    baseline_cmd+=("${target_args[@]}")
+    if [ ${#baseline_extra_cargo_args[@]} -gt 0 ]; then
+        baseline_cmd+=("${baseline_extra_cargo_args[@]}")
     fi
 
     local baseline_timeout="${MUTANTS_BASELINE_TIMEOUT:-$((build_timeout + timeout_secs))}"
@@ -360,6 +604,9 @@ run_pass2_stage() {
         timeout --signal=TERM --kill-after=10 "$baseline_timeout" "${baseline_cmd[@]}" || base_rc=$?
     else
         "${baseline_cmd[@]}" || base_rc=$?
+    fi
+    if [ "$base_rc" -eq 130 ] || [ "$base_rc" -eq 143 ]; then
+        exit "$base_rc"
     fi
     if [ "$base_rc" -ne 0 ]; then
         printf 'error: [%s] unmutated baseline failed for %s (exit %d)\n' "$pkg" "$label" "$base_rc" >&2
@@ -370,6 +617,7 @@ run_pass2_stage() {
         -p "$pkg"
         --output "$pkg_out"
         --test-package holo
+        --baseline=skip
     )
     if [ ${#diff_args[@]} -gt 0 ]; then
         stage_args+=("${diff_args[@]}")
@@ -379,9 +627,6 @@ run_pass2_stage() {
     fi
     if [ "$has_iterate" -eq 0 ]; then
         stage_args+=(--iterate)
-    fi
-    if [ "$has_baseline" -eq 0 ]; then
-        stage_args+=(--baseline=skip)
     fi
     if [ "$has_timeout" -eq 0 ]; then
         stage_args+=(--timeout "$timeout_secs")
@@ -395,8 +640,11 @@ run_pass2_stage() {
     for t in "${target_args[@]}"; do
         stage_args+=("--cargo-arg=$t")
     done
-    if [ ${#run_args[@]} -gt 0 ]; then
-        stage_args+=("${run_args[@]}")
+    if [ ${#timeout_exclude_args[@]} -gt 0 ]; then
+        stage_args+=("${timeout_exclude_args[@]}")
+    fi
+    if [ ${#pass2_run_args[@]} -gt 0 ]; then
+        stage_args+=("${pass2_run_args[@]}")
     fi
 
     local rc=0
@@ -404,16 +652,44 @@ run_pass2_stage() {
     return "$rc"
 }
 
+run_pass2_if_needed() {
+    local pkg=$1
+    local pkg_out=$2
+    local timeouts_file=$3
+    local label=$4
+    local tool=$5
+    local timeout_secs=$6
+    shift 6
+
+    if [ "$stage_rc" -ne 2 ] && [ "$stage_rc" -ne 3 ]; then
+        return 0
+    fi
+    if ! has_survivors "$pkg_out"; then
+        return 0
+    fi
+
+    stage_rc=0
+    run_pass2_stage "$pkg" "$pkg_out" "$label" "$tool" "$timeout_secs" "$@" || stage_rc=$?
+    collect_stage_timeouts "$pkg_out" "$timeouts_file"
+}
+
 run_package_unlocked() {
     local pkg=$1
     local pkg_out=$2
+    local timeouts_file="$pkg_out/timeouts-all.txt"
     local pass1_target
     pass1_target=$(pass1_target_arg "$pkg")
 
+    # Remove only runner-owned output directories so a caller setting
+    # MUTANTS_OUT_DIR to an existing directory (e.g. `crates`) never loses source files.
+    rm -f -- "$timeouts_file"
     if [ "$has_iterate" -eq 0 ]; then
-        rm -rf "$pkg_out"
+        rm -rf -- "$pkg_out/mutants.out" "$pkg_out/mutants.out.old"
     fi
     mkdir -p "$pkg_out"
+
+    had_timeout=0
+    timeout_exclude_args=()
 
     printf '\n=== [%s] Pass 1: unit tests ===\n' "$pkg"
     local pass1_args=(
@@ -427,102 +703,118 @@ run_package_unlocked() {
     if [ ${#mode_args[@]} -gt 0 ]; then
         pass1_args+=("${mode_args[@]}")
     fi
-    if [ ${#run_args[@]} -gt 0 ]; then
-        pass1_args+=("${run_args[@]}")
+    if [ ${#pass1_run_args[@]} -gt 0 ]; then
+        pass1_args+=("${pass1_run_args[@]}")
     fi
 
-    local rc=0
-    cargo mutants "${pass1_args[@]}" || rc=$?
-    # Exit 0 = all caught/unviable; Exit 2 = missed mutants only (proceed to Pass 2);
-    # any other exit code (timeout=3, baseline=4, diff=5/6, usage=1) stops this crate.
-    if [ "$rc" -ne 2 ]; then
-        return "$rc"
+    stage_rc=0
+    cargo mutants "${pass1_args[@]}" || stage_rc=$?
+    collect_stage_timeouts "$pkg_out" "$timeouts_file"
+
+    # Exit 0 = all caught/unviable; Exit 2 = missed only; Exit 3 = timeout (may
+    # also have `missed.txt` survivors that should still run through Pass 2);
+    # any other exit code (baseline=4, diff=5/6, usage=1, software=70) stops.
+    if [ "$stage_rc" -eq 2 ] || [ "$stage_rc" -eq 3 ]; then
+        case "$pkg" in
+            holo)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "cli, update, system, templates tests" cargo "$pass2_timeout" \
+                    --test=cli --test=update --test=system --test=templates
+                ;;
+            holo-agent)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "holo bin, cli, update, templates tests" cargo "$pass2_timeout" \
+                    --bin=holo --test=cli --test=update --test=templates
+                ;;
+            holo-backup)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "system tests" cargo "$pass2_timeout" \
+                    --test=system
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "backup tests (nextest fail-fast)" nextest "$backup_timeout" \
+                    --test=backup
+                ;;
+            holo-cloudflare)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "dns tests" cargo "$pass2_timeout" \
+                    --test=dns
+                ;;
+            holo-config)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "cli, system, update, templates tests" cargo "$pass2_timeout" \
+                    --test=cli --test=system --test=update --test=templates
+                ;;
+            holo-docker-core)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "cli, images, templates, system tests" cargo "$pass2_timeout" \
+                    --test=cli --test=images --test=templates --test=system
+                ;;
+            holo-docker)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "cli, images, templates tests" cargo "$pass2_timeout" \
+                    --test=cli --test=images --test=templates
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "dns tests" cargo "$pass2_timeout" \
+                    --test=dns
+                ;;
+            holo-http)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "update, templates tests" cargo "$pass2_timeout" \
+                    --test=update --test=templates
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "dns tests" cargo "$pass2_timeout" \
+                    --test=dns
+                ;;
+            holo-log)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "cli, system tests" cargo "$pass2_timeout" \
+                    --test=cli --test=system
+                ;;
+            holo-release)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "update, templates tests" cargo "$pass2_timeout" \
+                    --test=update --test=templates
+                ;;
+            holo-sys)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "cli, system, update, templates tests" cargo "$pass2_timeout" \
+                    --test=cli --test=system --test=update --test=templates
+                ;;
+            holo-system)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "system, cli tests" cargo "$pass2_timeout" \
+                    --test=system --test=cli
+                ;;
+            holo-templates)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "templates, update, cli tests" cargo "$pass2_timeout" \
+                    --test=templates --test=update --test=cli
+                ;;
+            holo-tui)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "holo bin, cli tests" cargo "$pass2_timeout" \
+                    --bin=holo --test=cli
+                ;;
+            holo-update)
+                run_pass2_if_needed "$pkg" "$pkg_out" "$timeouts_file" \
+                    "update tests" cargo "$pass2_timeout" \
+                    --test=update
+                ;;
+            *)
+                printf 'note: no Pass 2 integration test mapping for %s\n' "$pkg" >&2
+                ;;
+        esac
     fi
 
-    rc=0
-    case "$pkg" in
-        holo)
-            run_pass2_stage "$pkg" "$pkg_out" "cli, update, system tests" cargo "$pass2_timeout" \
-                --test=cli --test=update --test=system || rc=$?
-            ;;
-        holo-agent)
-            run_pass2_stage "$pkg" "$pkg_out" "holo bin, cli, update, templates tests" cargo "$pass2_timeout" \
-                --bin=holo --test=cli --test=update --test=templates || rc=$?
-            ;;
-        holo-backup)
-            run_pass2_stage "$pkg" "$pkg_out" "system tests" cargo "$pass2_timeout" \
-                --test=system || rc=$?
-            if [ "$rc" -eq 2 ]; then
-                rc=0
-                run_pass2_stage "$pkg" "$pkg_out" "backup tests (nextest fail-fast)" nextest "$backup_timeout" \
-                    --test=backup || rc=$?
-            fi
-            ;;
-        holo-cloudflare)
-            run_pass2_stage "$pkg" "$pkg_out" "dns tests" cargo "$pass2_timeout" \
-                --test=dns || rc=$?
-            ;;
-        holo-config)
-            run_pass2_stage "$pkg" "$pkg_out" "cli, system, update tests" cargo "$pass2_timeout" \
-                --test=cli --test=system --test=update || rc=$?
-            ;;
-        holo-docker-core)
-            run_pass2_stage "$pkg" "$pkg_out" "cli, images, templates, system tests" cargo "$pass2_timeout" \
-                --test=cli --test=images --test=templates --test=system || rc=$?
-            ;;
-        holo-docker)
-            run_pass2_stage "$pkg" "$pkg_out" "cli, images, templates tests" cargo "$pass2_timeout" \
-                --test=cli --test=images --test=templates || rc=$?
-            if [ "$rc" -eq 2 ]; then
-                rc=0
-                run_pass2_stage "$pkg" "$pkg_out" "dns tests" cargo "$pass2_timeout" \
-                    --test=dns || rc=$?
-            fi
-            ;;
-        holo-http)
-            run_pass2_stage "$pkg" "$pkg_out" "update, templates tests" cargo "$pass2_timeout" \
-                --test=update --test=templates || rc=$?
-            if [ "$rc" -eq 2 ]; then
-                rc=0
-                run_pass2_stage "$pkg" "$pkg_out" "dns tests" cargo "$pass2_timeout" \
-                    --test=dns || rc=$?
-            fi
-            ;;
-        holo-log)
-            run_pass2_stage "$pkg" "$pkg_out" "cli tests" cargo "$pass2_timeout" \
-                --test=cli || rc=$?
-            ;;
-        holo-release)
-            run_pass2_stage "$pkg" "$pkg_out" "update, templates tests" cargo "$pass2_timeout" \
-                --test=update --test=templates || rc=$?
-            ;;
-        holo-sys)
-            run_pass2_stage "$pkg" "$pkg_out" "cli, system, update tests" cargo "$pass2_timeout" \
-                --test=cli --test=system --test=update || rc=$?
-            ;;
-        holo-system)
-            run_pass2_stage "$pkg" "$pkg_out" "system, cli tests" cargo "$pass2_timeout" \
-                --test=system --test=cli || rc=$?
-            ;;
-        holo-templates)
-            run_pass2_stage "$pkg" "$pkg_out" "templates, update, cli tests" cargo "$pass2_timeout" \
-                --test=templates --test=update --test=cli || rc=$?
-            ;;
-        holo-tui)
-            run_pass2_stage "$pkg" "$pkg_out" "holo bin tests" cargo "$pass2_timeout" \
-                --bin=holo || rc=$?
-            ;;
-        holo-update)
-            run_pass2_stage "$pkg" "$pkg_out" "update tests" cargo "$pass2_timeout" \
-                --test=update || rc=$?
-            ;;
-        *)
-            printf 'note: no Pass 2 integration test mapping for %s\n' "$pkg" >&2
-            rc=2
-            ;;
-    esac
+    if [ "$had_timeout" -eq 1 ]; then
+        printf '\nTimed-out mutants recorded for %s (%s):\n' "$pkg" "$timeouts_file" >&2
+        cat "$timeouts_file" >&2
+        if [ "$stage_rc" -eq 0 ] || [ "$stage_rc" -eq 2 ]; then
+            stage_rc=3
+        fi
+    fi
 
-    return "$rc"
+    return "$stage_rc"
 }
 
 run_package() {

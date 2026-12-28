@@ -5,6 +5,10 @@ name: Mutants
 
 on:
   pull_request:
+  push:
+    # Warms the main-branch mise tool cache so new PRs inherit cargo-mutants
+    # without recompiling; exits cleanly with no diff on push to main.
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ jobs:
   mutants:
     name: mutants
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +39,7 @@ jobs:
           key: mutants
       - name: Run mutation tests on PR diff
         env:
-          MUTANTS_BASE: origin/${{ github.base_ref }}
+          MUTANTS_BASE: origin/${{ github.base_ref || 'main' }}
           MUTANTS_IN_PLACE: "1"
         run: mise run mutants
       - name: Upload mutation results
