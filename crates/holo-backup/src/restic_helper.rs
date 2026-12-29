@@ -219,7 +219,7 @@ pub(crate) fn run_backup() -> Result<ExitCode> {
         &mounts,
         Some(&interrupted),
     )?;
-    if walk.interrupted || interrupted.load(Ordering::Acquire) {
+    if interrupted.load(Ordering::Acquire) {
         return Ok(ExitCode::from(130));
     }
     write_exclude_file(&paths.excludes, &walk.patterns)?;
@@ -240,32 +240,31 @@ pub(crate) fn run_backup() -> Result<ExitCode> {
 
 /// Debug-only hook to create a file or FIFO strictly between pre-walk and
 /// `restic` scanning so mutable-source race tests are 100% deterministic.
-#[cfg(debug_assertions)]
 fn inject_test_race_entry(walk_root: &Path) -> Result<()> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt as _;
-    let Some(spec) = std::env::var_os("HOLO_TEST_RACE_FILE") else {
-        return Ok(());
-    };
-    let raw = spec.as_bytes();
-    if let Some(fifo_rel) = raw.strip_prefix(b"fifo:") {
-        let target = walk_root.join(OsStr::from_bytes(fifo_rel));
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+    #[cfg(debug_assertions)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(spec) = std::env::var_os("HOLO_TEST_RACE_FILE") else {
+            return Ok(());
+        };
+        let raw = spec.as_bytes();
+        if let Some(fifo_rel) = raw.strip_prefix(b"fifo:") {
+            let target = walk_root.join(OsStr::from_bytes(fifo_rel));
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            rustix::fs::mkfifoat(rustix::fs::CWD, &target, rustix::fs::Mode::RUSR)?;
+        } else if let Some(sep) = raw.iter().position(|&b| b == b':') {
+            let target = walk_root.join(OsStr::from_bytes(&raw[..sep]));
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, &raw[sep + 1..])?;
         }
-        rustix::fs::mkfifoat(rustix::fs::CWD, &target, rustix::fs::Mode::RUSR)?;
-    } else if let Some(sep) = raw.iter().position(|&b| b == b':') {
-        let target = walk_root.join(OsStr::from_bytes(&raw[..sep]));
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, &raw[sep + 1..])?;
     }
-    Ok(())
-}
-
-#[cfg(not(debug_assertions))]
-const fn inject_test_race_entry(_walk_root: &Path) -> Result<()> {
+    #[cfg(not(debug_assertions))]
+    let _ = walk_root;
     Ok(())
 }
 
@@ -308,7 +307,7 @@ fn maybe_seed_stage(
     };
     emit_stdout_json(r#"{"holo_event":"phase","phase":"seed"}"#)?;
     test_pause_if_requested("seed", signals.flag())?;
-    let outcome = restore_seed::seed_from_live(
+    let _ = restore_seed::seed_from_live(
         &restore_seed::SeedRequest {
             live_root: &seed.live_dir,
             wrap_dir: &payload.wrap_dir,
@@ -323,7 +322,7 @@ fn maybe_seed_stage(
             ));
         },
     )?;
-    if outcome.interrupted || signals.is_interrupted() {
+    if signals.is_interrupted() {
         return Ok(Some(ExitCode::from(130)));
     }
     test_chmod_seeded_file(&payload.wrap_dir, &payload.app_name)?;
@@ -426,7 +425,8 @@ fn run_restore_extract_and_remap(
             gid: payload.to_gid,
         },
     };
-    if restore_post::remap_owners(&app_root, remap, signals.flag())? || signals.is_interrupted() {
+    let _ = restore_post::remap_owners(&app_root, remap, signals.flag())?;
+    if signals.is_interrupted() {
         return Ok(ExitCode::from(130));
     }
     Ok(ExitCode::SUCCESS)
@@ -438,47 +438,45 @@ fn emit_stdout_json(line: &str) -> Result<()> {
     out.flush().context("flush restore helper event")
 }
 
-#[cfg(debug_assertions)]
 fn test_chmod_seeded_file(wrap_dir: &Path, app_name: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let Some(rel) = std::env::var_os("HOLO_TEST_CHMOD_SEEDED_FILE") else {
-        return Ok(());
-    };
-    let target = wrap_dir.join("apps").join(app_name).join(rel);
-    ensure!(
-        target.is_file(),
-        "expected seeded file {} to exist before chmod test hook",
-        target.display()
-    );
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200))
-        .with_context(|| format!("chmod 0200 on seeded test file {}", target.display()))?;
+    #[cfg(debug_assertions)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(rel) = std::env::var_os("HOLO_TEST_CHMOD_SEEDED_FILE") else {
+            return Ok(());
+        };
+        let target = wrap_dir.join("apps").join(app_name).join(rel);
+        ensure!(
+            target.is_file(),
+            "expected seeded file {} to exist before chmod test hook",
+            target.display()
+        );
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200))
+            .with_context(|| format!("chmod 0200 on seeded test file {}", target.display()))?;
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (wrap_dir, app_name);
     Ok(())
 }
 
-#[cfg(not(debug_assertions))]
-const fn test_chmod_seeded_file(_wrap_dir: &Path, _app_name: &str) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(debug_assertions)]
 fn test_pause_if_requested(phase: &str, interrupted: &AtomicBool) -> Result<()> {
-    let Some(target) = std::env::var_os("HOLO_TEST_RESTORE_PAUSE") else {
-        return Ok(());
-    };
-    if target != phase {
-        return Ok(());
+    #[cfg(debug_assertions)]
+    {
+        let Some(target) = std::env::var_os("HOLO_TEST_RESTORE_PAUSE") else {
+            return Ok(());
+        };
+        if target != phase {
+            return Ok(());
+        }
+        if let Some(ready) = std::env::var_os("HOLO_TEST_RESTORE_PAUSE_READY") {
+            std::fs::write(ready, phase)?;
+        }
+        while !interrupted.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
-    if let Some(ready) = std::env::var_os("HOLO_TEST_RESTORE_PAUSE_READY") {
-        std::fs::write(ready, phase)?;
-    }
-    while !interrupted.load(Ordering::Acquire) {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    Ok(())
-}
-
-#[cfg(not(debug_assertions))]
-const fn test_pause_if_requested(_phase: &str, _interrupted: &AtomicBool) -> Result<()> {
+    #[cfg(not(debug_assertions))]
+    let _ = (phase, interrupted);
     Ok(())
 }
 
@@ -912,12 +910,146 @@ mod tests {
         drop(signals);
     }
 
+    #[test]
+    fn read_dry_run_stdout_forwards_only_status_messages() {
+        const PROBE_ENV: &str = "HOLO_TEST_RH_DRY_STDOUT_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let sample = concat!(
+                "{\"message_type\":\"status\",\"percent_done\":0.5}\n",
+                "{\"message_type\":\"verbose_status\",\"action\":\"restored\"}\n",
+                "{\"message_type\":\"summary\",\"total_files\":2,\"files_restored\":2,\"total_bytes\":512,\"bytes_restored\":512}\n",
+            );
+            let summary = read_dry_run_stdout(sample.as_bytes()).unwrap().unwrap();
+            assert_eq!((summary.files_restored, summary.total_bytes), (2, 512));
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic_helper::tests::read_dry_run_stdout_forwards_only_status_messages",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains(r#"{"message_type":"status","percent_done":0.5}"#),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("verbose_status"), "{stdout}");
+    }
+
+    #[test]
+    fn restore_signals_forwards_sigterm_to_registered_child_and_closes_on_drop() {
+        const PROBE_ENV: &str = "HOLO_TEST_RH_SIGNALS_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_restore_signals_probe();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new("/usr/bin/env")
+            .args([
+                "--default-signal=INT",
+                "--default-signal=TERM",
+                "--",
+            ])
+            .arg(&exe)
+            .args([
+                "--exact",
+                "restic_helper::tests::restore_signals_forwards_sigterm_to_registered_child_and_closes_on_drop",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_ready_sigint_child() -> ChildGuard {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'exit 42' INT; printf 'ready\\n'; while :; do /bin/sleep 0.05; done",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready_line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready_line)
+            .unwrap();
+        assert_eq!(ready_line.trim(), "ready");
+        ChildGuard(child)
+    }
+
+    fn wait_child_exit_code(child: &mut std::process::Child) -> Option<i32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "registered child was not signalled with SIGINT"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn run_restore_signals_probe() {
+        let signals = RestoreSignals::install().unwrap();
+        assert!(!signals.is_interrupted() && !signals.flag().load(Ordering::Acquire));
+
+        let mut child = spawn_ready_sigint_child();
+        let child_pid = Pid::from_child(&child.0);
+        signals.register_child(child_pid);
+        assert_eq!(*signals.active_child.lock().unwrap(), Some(child_pid));
+        signals.clear_child();
+        assert_eq!(*signals.active_child.lock().unwrap(), None);
+
+        signals.register_child(child_pid);
+        kill_process(rustix::process::getpid(), Signal::TERM).unwrap();
+        assert_eq!(wait_child_exit_code(&mut child.0), Some(42));
+        assert!(signals.is_interrupted() && signals.flag().load(Ordering::Acquire));
+
+        let handle = signals.handle.clone();
+        drop(signals);
+        assert!(handle.is_closed());
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn run_backup_and_run_restore_execute_end_to_end_with_fake_container() {
         const BACKUP_ENV: &str = "HOLO_TEST_RH_BACKUP_PROBE";
         const RESTORE_ENV: &str = "HOLO_TEST_RH_RESTORE_PROBE";
         const SHORTFALL_ENV: &str = "HOLO_TEST_RH_SHORTFALL_PROBE";
+        const FAIL_ENV: &str = "HOLO_TEST_RH_FAIL_PROBE";
         if crate::test_support::is_probe_child(BACKUP_ENV) {
             assert_eq!(run_backup().unwrap(), ExitCode::SUCCESS);
             return;
@@ -930,12 +1062,16 @@ mod tests {
             assert_eq!(run_restore().unwrap(), ExitCode::from(EXIT_SPACE_SHORTFALL));
             return;
         }
+        if crate::test_support::is_probe_child(FAIL_ENV) {
+            assert_eq!(run_restore().unwrap(), ExitCode::from(7));
+            return;
+        }
 
         let bin_dir = crate::test_support::exec_tempdir();
         let fake_restic = bin_dir.path().join("restic");
         crate::test_support::write_exec_script(&fake_restic, FAKE_HELPER_RESTIC);
         verify_run_backup_probe(&fake_restic, BACKUP_ENV);
-        verify_run_restore_probes(&fake_restic, RESTORE_ENV, SHORTFALL_ENV);
+        verify_run_restore_probes(&fake_restic, RESTORE_ENV, SHORTFALL_ENV, FAIL_ENV);
     }
 
     #[cfg(debug_assertions)]
@@ -962,6 +1098,9 @@ if [ "$cmd" = "restore" ] && [ "$dry" = "1" ]; then
   exit 0
 fi
 if [ "$cmd" = "restore" ]; then
+  if [ "${HOLO_TEST_FAIL_RESTORE:-0}" = "1" ]; then
+    exit 7
+  fi
   /bin/mkdir -p "$target/apps/plex"
   printf 'restored' > "$target/apps/plex/data.bin"
   printf '{"message_type":"summary","total_files":1,"files_restored":1,"total_bytes":8,"bytes_restored":8}\n'
@@ -1045,7 +1184,14 @@ exit 1
     }
 
     #[cfg(debug_assertions)]
-    fn verify_run_restore_probes(fake_restic: &Path, ok_env: &str, shortfall_env: &str) {
+    fn verify_run_restore_probes(
+        fake_restic: &Path,
+        ok_env: &str,
+        shortfall_env: &str,
+        fail_env: &str,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let live = root.join("live");
@@ -1089,12 +1235,15 @@ exit 1
             &repo_dir,
             &state,
             Some("104857600"),
+            false,
             ok_env,
             &ok_payload,
         );
         let ok_stdout = String::from_utf8_lossy(&out_ok.stdout);
         assert!(
-            out_ok.status.success() && ok_stdout.contains("\"space_ok\""),
+            out_ok.status.success()
+                && ok_stdout.contains(r#"{"holo_event":"phase","phase":"seed"}"#)
+                && ok_stdout.contains("\"space_ok\""),
             "stdout:\n{ok_stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out_ok.stderr)
         );
@@ -1102,19 +1251,56 @@ exit 1
             std::fs::read_to_string(wrap_ok.join("apps/plex/data.bin")).unwrap(),
             "restored"
         );
+        let seeded_path = wrap_ok.join("apps/plex/seed.bin");
+        assert_eq!(
+            std::fs::metadata(&seeded_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o200
+        );
+        std::fs::set_permissions(&seeded_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&seeded_path).unwrap(), b"seeddata");
 
-        let wrap_short = root.join("wrap-short");
-        let short_payload = RestorePayload {
-            wrap_dir: wrap_short,
-            ..ok_payload
-        };
-        let out_short = spawn_restore_helper_probe(
+        verify_restore_shortfall_and_fail_probes(
             fake_restic,
+            &root,
             &pass_dir,
             &seed_dir,
             &repo_dir,
             &state,
+            shortfall_env,
+            fail_env,
+            ok_payload,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_restore_shortfall_and_fail_probes(
+        fake_restic: &Path,
+        root: &Path,
+        pass_dir: &Path,
+        seed_dir: &Path,
+        repo_dir: &Path,
+        state: &Path,
+        shortfall_env: &str,
+        fail_env: &str,
+        base_payload: RestorePayload,
+    ) {
+        let short_payload = RestorePayload {
+            wrap_dir: root.join("wrap-short"),
+            ..base_payload
+        };
+        let out_short = spawn_restore_helper_probe(
+            fake_restic,
+            pass_dir,
+            seed_dir,
+            repo_dir,
+            state,
             Some("100"),
+            false,
             shortfall_env,
             &short_payload,
         );
@@ -1123,6 +1309,29 @@ exit 1
             out_short.status.success() && short_stdout.contains("\"space_shortfall\""),
             "stdout:\n{short_stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out_short.stderr)
+        );
+
+        let fail_payload = RestorePayload {
+            wrap_dir: root.join("wrap-fail"),
+            seed: None,
+            ..short_payload
+        };
+        let out_fail = spawn_restore_helper_probe(
+            fake_restic,
+            pass_dir,
+            seed_dir,
+            repo_dir,
+            state,
+            None,
+            true,
+            fail_env,
+            &fail_payload,
+        );
+        assert!(
+            out_fail.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_fail.stdout),
+            String::from_utf8_lossy(&out_fail.stderr)
         );
     }
 
@@ -1135,6 +1344,7 @@ exit 1
         repo_dir: &Path,
         btrfs_state: &Path,
         free_space: Option<&str>,
+        fail_restore: bool,
         probe_env: &str,
         payload: &RestorePayload,
     ) -> std::process::Output {
@@ -1161,6 +1371,9 @@ exit 1
         if let Some(bytes) = free_space {
             cmd.env("HOLO_TEST_FREE_SPACE", bytes);
         }
+        if fail_restore {
+            cmd.env("HOLO_TEST_FAIL_RESTORE", "1");
+        }
         let mut child = cmd.spawn().unwrap();
         child
             .stdin
@@ -1176,25 +1389,11 @@ exit 1
     fn test_hooks_pause_and_fifo_race_injection_work() {
         const PROBE_ENV: &str = "HOLO_TEST_RH_HOOKS_PROBE";
         if crate::test_support::is_probe_child(PROBE_ENV) {
-            let dir = crate::test_support::clean_tempdir();
-            let root = dir.path().canonicalize().unwrap();
-            inject_test_race_entry(&root).unwrap();
-            {
-                use std::os::unix::fs::FileTypeExt as _;
-                assert!(
-                    std::fs::symlink_metadata(root.join("sub/p"))
-                        .unwrap()
-                        .file_type()
-                        .is_fifo()
-                );
-            }
-            let flag = AtomicBool::new(false);
-            test_pause_if_requested("other", &flag).unwrap();
-            flag.store(true, Ordering::Release);
-            test_pause_if_requested("seed", &flag).unwrap();
-            assert!(test_chmod_seeded_file(&root, "plex").is_err());
+            run_hooks_and_privilege_probe();
             return;
         }
+        let dir = crate::test_support::clean_tempdir();
+        let ready_path = dir.path().join("pause-ready");
         let exe = std::env::current_exe().unwrap();
         let out = Command::new(&exe)
             .args([
@@ -1206,6 +1405,7 @@ exit 1
             .env_clear()
             .env("HOLO_TEST_RACE_FILE", "fifo:sub/p")
             .env("HOLO_TEST_RESTORE_PAUSE", "seed")
+            .env("HOLO_TEST_RESTORE_PAUSE_READY", &ready_path)
             .env("HOLO_TEST_CHMOD_SEEDED_FILE", "missing.bin")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
@@ -1216,5 +1416,74 @@ exit 1
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_hooks_and_privilege_probe() {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        inject_test_race_entry(&root).unwrap();
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            assert!(
+                std::fs::symlink_metadata(root.join("sub/p"))
+                    .unwrap()
+                    .file_type()
+                    .is_fifo()
+            );
+        }
+
+        let ready_path = PathBuf::from(std::env::var_os("HOLO_TEST_RESTORE_PAUSE_READY").unwrap());
+        // Non-matching phase returns immediately without creating the ready file.
+        let other_flag = Arc::new(AtomicBool::new(false));
+        let other_done = Arc::new(AtomicBool::new(false));
+        let guard_flag = Arc::clone(&other_flag);
+        let guard_done = Arc::clone(&other_done);
+        let guard = std::thread::spawn(move || {
+            for _ in 0..15 {
+                if guard_done.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            guard_flag.store(true, Ordering::Release);
+        });
+        test_pause_if_requested("other", &other_flag).unwrap();
+        other_done.store(true, Ordering::Release);
+        guard.join().unwrap();
+        assert!(!ready_path.exists());
+        assert!(!other_flag.load(Ordering::Acquire));
+
+        // Matching phase writes the ready file and waits until interrupted becomes true.
+        let seed_flag = Arc::new(AtomicBool::new(false));
+        let watcher_flag = Arc::clone(&seed_flag);
+        let watcher_ready = ready_path.clone();
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !watcher_ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if watcher_ready.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                watcher_flag.store(true, Ordering::Release);
+            }
+        });
+        test_pause_if_requested("seed", &seed_flag).unwrap();
+        assert!(seed_flag.load(Ordering::Acquire));
+        assert_eq!(std::fs::read_to_string(&ready_path).unwrap(), "seed");
+        watcher.join().unwrap();
+
+        assert!(test_chmod_seeded_file(&root, "plex").is_err());
+
+        // Non-root privilege drop must fail when clearing supplementary groups.
+        if rustix::process::geteuid().as_raw() != 0 {
+            let uid = rustix::process::geteuid().as_raw();
+            let gid = rustix::process::getegid().as_raw();
+            let err = drop_to_host_user(uid, gid).unwrap_err();
+            assert!(
+                err.to_string().contains("clear supplementary groups"),
+                "{err:#}"
+            );
+        }
     }
 }

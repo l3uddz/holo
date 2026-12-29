@@ -417,6 +417,14 @@ impl Summary {
         (self.upload.description(), self.older_pending)
     }
 
+    #[cfg(test)]
+    pub(crate) fn verify_outcomes_for_test(&self) -> Vec<(VerifyScope, bool, &str)> {
+        self.verify
+            .iter()
+            .map(|v| (v.scope, v.passed, v.mode.as_str()))
+            .collect()
+    }
+
     fn message(&self, outcome: &Result<ExitCode>) -> (&'static str, String) {
         if let Err(err) = outcome {
             if let Some(skip) = err.downcast_ref::<Skipped>() {

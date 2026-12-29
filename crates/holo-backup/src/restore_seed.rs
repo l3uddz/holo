@@ -183,13 +183,12 @@ fn open_same_btrfs_roots(live_root: &Path, wrap_dir: &Path) -> Result<Option<(Ow
     {
         return Ok(None);
     }
-    let live_fd = match at::openat(CWD, live_root, DIR_OPEN_FLAGS, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(err) if is_resource_exhaustion_errno(err) => {
-            return Err(anyhow::Error::new(io::Error::from(err))
-                .context(format!("open live app folder {}", live_root.display())));
-        }
-        Err(_) => return Ok(None),
+    let Some(live_fd) = skip_unless_resource_errno(
+        at::openat(CWD, live_root, DIR_OPEN_FLAGS, Mode::empty()),
+        || format!("open live app folder {}", live_root.display()),
+    )?
+    else {
+        return Ok(None);
     };
     if !holo_sys::btrfs::same_mount_fd(live_fd.as_fd(), wrap_fd.as_fd())
         .with_context(|| format!("compare mount of {}", live_root.display()))?
@@ -231,7 +230,7 @@ impl<F: FnMut(u64, u64)> SeedCtx<'_, F> {
     }
 
     fn seed_one(&mut self, raw_rel: &[u8]) -> Result<()> {
-        if raw_rel.is_empty() || is_under_nocow(raw_rel, self.nocow_dirs) {
+        if is_under_nocow(raw_rel, self.nocow_dirs) {
             self.outcome.skipped_files += 1;
             return Ok(());
         }
@@ -318,9 +317,6 @@ fn handle_clone_error(
 }
 
 fn split_relative_components(raw_rel: &[u8]) -> Option<(Vec<&[u8]>, &[u8])> {
-    if raw_rel.is_empty() || raw_rel.starts_with(b"/") || raw_rel.ends_with(b"/") {
-        return None;
-    }
     let mut parts: Vec<&[u8]> = Vec::new();
     for part in raw_rel.split(|&b| b == b'/') {
         if part.is_empty() || part == b"." || part == b".." {
@@ -357,14 +353,12 @@ impl LiveDirCache {
         if !live_entry_is_nonempty_regular(parent_fd, name)? {
             return Ok(None);
         }
-        let src_fd = match at::openat(parent_fd, name, LIVE_FILE_FLAGS, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(err) if is_resource_exhaustion_errno(err) => {
-                return Err(
-                    anyhow::Error::new(io::Error::from(err)).context("open live file for reflink")
-                );
-            }
-            Err(_) => return Ok(None),
+        let Some(src_fd) = skip_unless_resource_errno(
+            at::openat(parent_fd, name, LIVE_FILE_FLAGS, Mode::empty()),
+            || "open live file for reflink".to_owned(),
+        )?
+        else {
+            return Ok(None);
         };
         verify_open_live_file(self.root.as_fd(), src_fd)
     }
@@ -374,14 +368,12 @@ impl LiveDirCache {
         self.chain.truncate(keep);
         for &comp in &parents[keep..] {
             let dir = self.current_fd();
-            let next = match at::openat(dir, OsStr::from_bytes(comp), DIR_OPEN_FLAGS, Mode::empty())
-            {
-                Ok(fd) => fd,
-                Err(err) if is_resource_exhaustion_errno(err) => {
-                    return Err(anyhow::Error::new(io::Error::from(err))
-                        .context("open live directory for reflink"));
-                }
-                Err(_) => return Ok(None),
+            let Some(next) = skip_unless_resource_errno(
+                at::openat(dir, OsStr::from_bytes(comp), DIR_OPEN_FLAGS, Mode::empty()),
+                || "open live directory for reflink".to_owned(),
+            )?
+            else {
+                return Ok(None);
             };
             if !same_mount_live(self.root.as_fd(), next.as_fd())? {
                 return Ok(None);
@@ -399,27 +391,21 @@ impl LiveDirCache {
 }
 
 fn live_entry_is_nonempty_regular(parent: BorrowedFd<'_>, name: &OsStr) -> Result<bool> {
-    let stat = match at::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(err) if is_resource_exhaustion_errno(err) => {
-            return Err(
-                anyhow::Error::new(io::Error::from(err)).context("inspect live file for reflink")
-            );
-        }
-        Err(_) => return Ok(false),
+    let Some(stat) =
+        skip_unless_resource_errno(at::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW), || {
+            "inspect live file for reflink".to_owned()
+        })?
+    else {
+        return Ok(false);
     };
     Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_size > 0)
 }
 
 fn verify_open_live_file(root: BorrowedFd<'_>, src_fd: OwnedFd) -> Result<Option<(OwnedFd, u64)>> {
-    let stat = match fstat(&src_fd) {
-        Ok(stat) => stat,
-        Err(err) if is_resource_exhaustion_errno(err) => {
-            return Err(
-                anyhow::Error::new(io::Error::from(err)).context("fstat live file for reflink")
-            );
-        }
-        Err(_) => return Ok(None),
+    let Some(stat) =
+        skip_unless_resource_errno(fstat(&src_fd), || "fstat live file for reflink".to_owned())?
+    else {
+        return Ok(None);
     };
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_size <= 0 {
         return Ok(None);
@@ -427,22 +413,47 @@ fn verify_open_live_file(root: BorrowedFd<'_>, src_fd: OwnedFd) -> Result<Option
     if !same_mount_live(root, src_fd.as_fd())? {
         return Ok(None);
     }
-    match holo_sys::btrfs::has_nocow(src_fd.as_fd()) {
-        Ok(false) => Ok(Some((src_fd, u64::try_from(stat.st_size).unwrap_or(0)))),
-        Err(err) if is_resource_exhaustion_io(&err) => {
-            Err(anyhow::Error::new(err).context("check nodatacow flag on live file"))
-        }
-        Ok(true) | Err(_) => Ok(None),
+    let Some(is_nocow) = skip_unless_resource_io(
+        holo_sys::btrfs::has_nocow(src_fd.as_fd()),
+        "check nodatacow flag on live file",
+    )?
+    else {
+        return Ok(None);
+    };
+    if is_nocow {
+        return Ok(None);
     }
+    Ok(Some((src_fd, u64::try_from(stat.st_size).unwrap_or(0))))
 }
 
 fn same_mount_live(root: BorrowedFd<'_>, fd: BorrowedFd<'_>) -> Result<bool> {
-    match holo_sys::btrfs::same_mount_fd(root, fd) {
-        Ok(same) => Ok(same),
-        Err(err) if is_resource_exhaustion_io(&err) => {
-            Err(anyhow::Error::new(err).context("check mount boundary for live file"))
+    Ok(skip_unless_resource_io(
+        holo_sys::btrfs::same_mount_fd(root, fd),
+        "check mount boundary for live file",
+    )?
+    .unwrap_or(false))
+}
+
+fn skip_unless_resource_errno<T>(
+    res: rustix::io::Result<T>,
+    context: impl FnOnce() -> String,
+) -> Result<Option<T>> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if is_resource_exhaustion_errno(err) => {
+            Err(anyhow::Error::new(io::Error::from(err)).context(context()))
         }
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
+    }
+}
+
+fn skip_unless_resource_io<T>(res: io::Result<T>, context: &'static str) -> Result<Option<T>> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if is_resource_exhaustion_io(&err) => {
+            Err(anyhow::Error::new(err).context(context))
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -970,6 +981,45 @@ mod tests {
         assert!(!is_fatal_clone_error(&io::Error::from_raw_os_error(
             Errno::IO.raw_os_error()
         )));
+        assert_skip_unless_resource_helpers();
+    }
+
+    fn assert_skip_unless_resource_helpers() {
+        assert_eq!(
+            skip_unless_resource_errno(Ok(7_u8), || "unused".to_owned()).unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            skip_unless_resource_errno::<u8>(Err(Errno::NOENT), || "unused".to_owned()).unwrap(),
+            None
+        );
+        assert!(
+            skip_unless_resource_errno::<u8>(Err(Errno::NOMEM), || "oom".to_owned())
+                .unwrap_err()
+                .to_string()
+                .contains("oom")
+        );
+        assert_eq!(
+            skip_unless_resource_io(Ok(true), "unused").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            skip_unless_resource_io::<bool>(
+                Err(io::Error::from_raw_os_error(Errno::IO.raw_os_error())),
+                "unused"
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            skip_unless_resource_io::<bool>(
+                Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
+                "fd-limit"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("fd-limit")
+        );
     }
 
     #[test]
@@ -1025,16 +1075,19 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let live = root.join("plex");
         let wrap = root.join(".plex.restore-prog");
-        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(live.join("db")).unwrap();
         fs::create_dir_all(&wrap).unwrap();
         fs::write(live.join("one.bin"), b"1111").unwrap();
         fs::write(live.join("zero.bin"), b"").unwrap();
+        fs::write(live.join("db/x"), b"nocow-skip").unwrap();
 
         let state = root.join("btrfs-state");
         fs::write(&state, format!("root {}\n", root.display())).unwrap();
 
-        // Direct checks on `live_entry_is_nonempty_regular` and `verify_open_live_file`.
+        // Direct checks on `live_entry_is_nonempty_regular`, `verify_open_live_file`,
+        // and cross-mount detection in `same_mount_live`.
         let live_fd = at::openat(CWD, &live, DIR_OPEN_FLAGS, Mode::empty()).unwrap();
+        let proc_fd = at::openat(CWD, "/proc", DIR_OPEN_FLAGS, Mode::empty()).unwrap();
         assert!(live_entry_is_nonempty_regular(live_fd.as_fd(), OsStr::new("one.bin")).unwrap());
         assert!(!live_entry_is_nonempty_regular(live_fd.as_fd(), OsStr::new("zero.bin")).unwrap());
         let zero_fd =
@@ -1046,6 +1099,7 @@ mod tests {
                     .is_none()
             );
             assert!(same_mount_live(live_fd.as_fd(), live_fd.as_fd()).unwrap());
+            assert!(!same_mount_live(live_fd.as_fd(), proc_fd.as_fd()).unwrap());
         });
 
         // Raw list with empty record, nocow record, bad `..` path, valid file, and duplicate entry.
@@ -1080,6 +1134,7 @@ mod tests {
         assert_eq!(outcome.seeded_bytes, 4);
         assert_eq!(outcome.skipped_files, 4);
         assert_eq!(reports, [(4, 1)]);
+        assert!(!wrap.join("apps/plex/db/x").exists());
 
         // Empty list with zero seeded files must emit ZERO progress calls.
         let empty_list = root.join("empty-list");

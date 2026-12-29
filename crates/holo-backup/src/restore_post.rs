@@ -95,9 +95,7 @@ pub(crate) fn note_restored_nocow_children(
 ) -> Result<()> {
     #[cfg(debug_assertions)]
     {
-        if verified_rel_dirs.is_empty()
-            || std::env::var_os("HOLO_TEST_BTRFS_NOCOW").is_none_or(|v| v.is_empty())
-        {
+        if std::env::var_os("HOLO_TEST_BTRFS_NOCOW").is_none_or(|v| v.is_empty()) {
             return Ok(());
         }
         for rel in verified_rel_dirs {
@@ -226,9 +224,7 @@ fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Resu
                     })?;
             }
         }
-        if !is_dir {
-            apply_times(path, atime, mtime)?;
-        }
+        apply_times(path, atime, mtime)?;
     }
     if is_dir {
         dirs.push(SavedDirTimes {
@@ -627,14 +623,15 @@ mod tests {
         set_dir_nocow(&prop_app.join("db")).unwrap();
 
         note_restored_nocow_children(&prop_app, &[]).unwrap();
-        note_restored_nocow_children(&prop_app, &[PathBuf::from("."), PathBuf::from("db")])
-            .unwrap();
-        for rel in ["top.db", "db/nested/child.db"] {
-            let f = fs::File::open(prop_app.join(rel)).unwrap();
-            assert!(
-                holo_sys::btrfs::has_nocow(f.as_fd()).unwrap(),
-                "{rel} should inherit +C"
-            );
-        }
+        // Passing only `db` must propagate under `db` without touching `top.db` at app_root.
+        note_restored_nocow_children(&prop_app, &[PathBuf::from("db")]).unwrap();
+        let top_before = fs::File::open(prop_app.join("top.db")).unwrap();
+        let child_after = fs::File::open(prop_app.join("db/nested/child.db")).unwrap();
+        assert!(!holo_sys::btrfs::has_nocow(top_before.as_fd()).unwrap());
+        assert!(holo_sys::btrfs::has_nocow(child_after.as_fd()).unwrap());
+
+        note_restored_nocow_children(&prop_app, &[PathBuf::from(".")]).unwrap();
+        let top_after = fs::File::open(prop_app.join("top.db")).unwrap();
+        assert!(holo_sys::btrfs::has_nocow(top_after.as_fd()).unwrap());
     }
 }

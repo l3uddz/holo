@@ -973,22 +973,50 @@ mod tests {
         assert_eq!(restore_names, ["a", "b", "c"]);
 
         let both = Containers {
-            items: serde_json::from_value(serde_json::json!([[
-                "ee",
-                "/both-s3cr3t",
+            items: serde_json::from_value(serde_json::json!([
                 [
-                    {"Type": "bind", "Source": &app, "RW": true},
-                    {"Type": "bind", "Source": &data, "RW": false}
+                    "ee",
+                    "/both-s3cr3t",
+                    [
+                        {"Type": "bind", "Source": &app, "RW": true},
+                        {"Type": "bind", "Source": &data, "RW": false}
+                    ],
+                    "bridge",
+                    null,
+                    false,
+                    false
                 ],
-                "bridge",
-                null,
-                false,
-                false
-            ]]))
+                [
+                    "ff",
+                    "/dep-ro-broad",
+                    [{"Type": "bind", "Source": &data, "RW": false}],
+                    "container:ee",
+                    null,
+                    false,
+                    false
+                ],
+                [
+                    "gg",
+                    "/indep-ro-broad",
+                    [{"Type": "bind", "Source": &data, "RW": false}],
+                    "bridge",
+                    null,
+                    false,
+                    false
+                ]
+            ]))
             .unwrap(),
             secrets: vec!["s3cr3t".to_owned()],
         };
-        assert_eq!(both.for_nocow(&[app], &data).unwrap().len(), 1);
+        let (nocow_targets, nocow_logs) =
+            crate::test_support::capture_logs(|| both.for_nocow(&[app], &data).unwrap());
+        let nocow_names: Vec<&str> = nocow_targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(nocow_names, ["both-s3cr3t", "dep-ro-broad"]);
+        assert!(
+            nocow_logs.contains("container indep-ro-broad binds all of data_dir")
+                && !nocow_logs.contains("container dep-ro-broad binds all of data_dir"),
+            "{nocow_logs}"
+        );
     }
 
     #[test]
@@ -1050,7 +1078,7 @@ case "$cmd" in
       exit 1
     fi
     if [ "$1" = "fa0004" ]; then
-      printf 'Error: daemon refused start\n' >&2
+      printf 'Error response from daemon: No such container: fa0004\nError: daemon refused start\n' >&2
       exit 1
     fi
     exit 0
@@ -1069,6 +1097,7 @@ exit 1
             ])
             .env_clear()
             .env("PATH", &bin_root)
+            .env("RESTIC_PASSWORD", "stops-pw")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
@@ -1092,17 +1121,20 @@ exit 1
             (name == "HOLO_BACKUP_DIR").then(|| root.display().to_string())
         })
         .unwrap();
+        let secrets = collect_mask_secrets(&cfg);
         let interrupt = Interrupt::new(&cfg).unwrap();
-
-        assert_eq!(Containers::read(&cfg).unwrap().items.len(), 1);
         assert_eq!(
-            Containers::read_cancellable(&cfg, &interrupt, Duration::from_secs(5))
-                .unwrap()
-                .items
-                .len(),
-            1
+            (
+                secrets.contains(&"stops-pw".to_owned()),
+                Containers::read(&cfg).unwrap().items.len(),
+                Containers::read_cancellable(&cfg, &interrupt, Duration::from_secs(5))
+                    .unwrap()
+                    .items
+                    .len(),
+                pending(&cfg),
+            ),
+            (true, 1, 1, false)
         );
-        assert!(!pending(&cfg));
         recover(&cfg).unwrap();
 
         let mut empty = Stopped::stop(&cfg, "plex", Vec::new(), &interrupt).unwrap();
@@ -1134,10 +1166,19 @@ exit 1
             Stopped::stop(cfg, "plex", vec![target("de0003", "gone")], interrupt).unwrap();
         vanish_ok.start().unwrap();
 
+        let mut present_strict =
+            Stopped::stop(cfg, "plex", vec![target("aa11", "a")], interrupt).unwrap();
+        present_strict.start_strict().unwrap();
+
         let mut vanish_strict =
             Stopped::stop(cfg, "plex", vec![target("de0003", "gone")], interrupt).unwrap();
         assert!(vanish_strict.start_strict().is_err());
         assert!(!pending(cfg));
+
+        // Non-NotFound read error (directory at journal path) must fail recover instead of Ok(()).
+        fs::create_dir(journal(cfg)).unwrap();
+        assert!(recover(cfg).is_err());
+        fs::remove_dir(journal(cfg)).unwrap();
 
         let mut failing =
             Stopped::stop(cfg, "plex", vec![target("fa0004", "bad")], interrupt).unwrap();

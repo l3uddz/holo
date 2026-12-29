@@ -131,8 +131,16 @@ impl Host {
         };
         let mounted = self.mounts.iter().any(|mount| mount.path == path);
         let different_device = self.device.is_some_and(|dev| dev != meta.dev());
-        let own_subvolume = subvolume(&meta) && is_btrfs(rustix::fs::statfs(path)?.f_type);
-        Ok(mounted || different_device || own_subvolume)
+        let own_subvolume = is_own_btrfs_subvolume(
+            meta.is_dir(),
+            meta.ino(),
+            is_btrfs(rustix::fs::statfs(path)?.f_type),
+        );
+        Ok(is_independent_root(
+            mounted,
+            different_device,
+            own_subvolume,
+        ))
     }
 
     pub(crate) fn has_mount_below(&self, path: &Path) -> bool {
@@ -183,11 +191,19 @@ fn is_stale(entry: &fs::DirEntry) -> Result<bool> {
         return Ok(false);
     }
     let meta = fs::symlink_metadata(entry.path())?;
-    Ok(meta.is_dir() && (fake() || subvolume(&meta)))
+    Ok(meta.is_dir() && (fake() || is_subvolume_root(meta.is_dir(), meta.ino())))
 }
 
-fn subvolume(meta: &Metadata) -> bool {
-    meta.is_dir() && meta.ino() == 256
+const fn is_subvolume_root(is_dir: bool, ino: u64) -> bool {
+    is_dir && ino == 256
+}
+
+const fn is_own_btrfs_subvolume(is_dir: bool, ino: u64, on_btrfs: bool) -> bool {
+    is_subvolume_root(is_dir, ino) && on_btrfs
+}
+
+const fn is_independent_root(mounted: bool, different_device: bool, own_subvolume: bool) -> bool {
+    mounted || different_device || own_subvolume
 }
 
 fn check(data: &Path, mounts: &[Mount], meta: Option<&Metadata>) -> Result<()> {
@@ -204,7 +220,7 @@ fn check(data: &Path, mounts: &[Mount], meta: Option<&Metadata>) -> Result<()> {
     ensure!(is_btrfs(stat.f_type), "data_dir is not on btrfs");
     let meta = meta.context("could not inspect data_dir")?;
     ensure!(
-        subvolume(meta),
+        is_subvolume_root(meta.is_dir(), meta.ino()),
         "data_dir is not the root of a btrfs subvolume"
     );
     ensure!(
@@ -303,14 +319,15 @@ fn is_btrfs(magic: rustix::fs::FsWord) -> bool {
     is_btrfs_magic(magic)
 }
 
-#[cfg(debug_assertions)]
 fn fake() -> bool {
-    env::var_os("HOLO_TEST_SNAPSHOT").is_some_and(|value| value == "1")
-}
-
-#[cfg(not(debug_assertions))]
-const fn fake() -> bool {
-    false
+    #[cfg(debug_assertions)]
+    {
+        env::var_os("HOLO_TEST_SNAPSHOT").is_some_and(|value| value == "1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +434,30 @@ mod tests {
     }
 
     #[test]
+    fn subvolume_and_app_root_predicates_enforce_all_conditions() {
+        for (is_dir, ino, expected) in [(true, 256, true), (false, 256, false), (true, 257, false)]
+        {
+            assert_eq!(is_subvolume_root(is_dir, ino), expected);
+        }
+        for (is_dir, ino, on_btrfs, expected) in [
+            (true, 256, true, true),
+            (true, 256, false, false),
+            (true, 257, true, false),
+            (false, 256, true, false),
+        ] {
+            assert_eq!(is_own_btrfs_subvolume(is_dir, ino, on_btrfs), expected);
+        }
+        for (mounted, diff_dev, own_subvol, expected) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+        ] {
+            assert_eq!(is_independent_root(mounted, diff_dev, own_subvol), expected);
+        }
+    }
+
+    #[test]
     fn mask_list_and_is_btrfs_cover_secrets_and_magic() {
         assert_eq!(
             mask_list(&["s3cr3t".to_owned()], "err s3cr3t here"),
@@ -478,17 +519,22 @@ exit 0
 "#;
 
     fn run_snapshot_probe(root: &Path) {
+        assert!(!fake());
+        let env_path = root.join("env.toml");
+        fs::write(&env_path, "API_TOKEN = \"tok-snap\"\nEMPTY_VAR = \"\"\n").unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
         let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
         let data = root.join("data");
         fs::create_dir_all(&data).unwrap();
         assert!(btrfs_available());
         assert_eq!(Host::read(&data).unwrap().data(), data);
 
-        // Take + clean + drop (clean disables drop deletion).
+        // Take + clean + drop (clean disables drop deletion); secrets omit empty values.
         let (snap_opt, logs) = crate::test_support::capture_logs(|| {
             Snapshot::take(&cfg, "pw-snap", &data, "20261220T030000Z")
         });
         let mut snap = snap_opt.unwrap();
+        assert_eq!(snap.secrets, ["tok-snap", "pw-snap"]);
         assert!(logs.contains("extra ******** line"), "{logs}");
         assert_eq!(
             snap.app_source("plex"),
@@ -497,8 +543,22 @@ exit 0
         snap.clean().unwrap();
         drop(snap);
 
-        // Drop without clean runs remove automatically.
-        let auto = Snapshot::take(&cfg, "pw-snap", &data, "20261221T030000Z").unwrap();
+        assert_proc_sweep_and_empty_password(&cfg, &data);
+        assert_failed_snapshot_masks_secret(&cfg, &data);
+        assert_log_stderr_levels();
+    }
+
+    fn assert_proc_sweep_and_empty_password(cfg: &Config, data: &Path) {
+        let proc_host = Host {
+            mounts: Vec::new(),
+            data: PathBuf::from("/proc/version"),
+            device: None,
+            eligible: Err(String::new()),
+        };
+        proc_host.sweep(cfg, "", false).unwrap();
+
+        let auto = Snapshot::take(cfg, "", data, "20261221T030000Z").unwrap();
+        assert_eq!(auto.secrets, ["tok-snap"]);
         drop(auto);
 
         let ops: Vec<String> = fs::read_to_string(data.join("btrfs.log"))
@@ -517,19 +577,18 @@ exit 0
                 "subvolume delete",
             ]
         );
+    }
 
-        // Failing btrfs returns None and masks secret.
+    fn assert_failed_snapshot_masks_secret(cfg: &Config, data: &Path) {
         fs::write(data.join("fail"), "").unwrap();
         let (none_snap, fail_logs) = crate::test_support::capture_logs(|| {
-            Snapshot::take(&cfg, "pw-snap", &data, "20261222T030000Z")
+            Snapshot::take(cfg, "pw-snap", data, "20261222T030000Z")
         });
         assert!(none_snap.is_none());
         assert!(
             fail_logs.contains("btrfs boom ********") && !fail_logs.contains("pw-snap"),
             "{fail_logs}"
         );
-
-        assert_log_stderr_levels();
     }
 
     fn assert_log_stderr_levels() {
@@ -620,7 +679,7 @@ exit 0
         let bin_root = bin_dir.path().canonicalize().unwrap();
         crate::test_support::write_exec_script(
             &bin_root.join("btrfs"),
-            "#!/bin/sh\nif [ \"$1\" = \"subvolume\" ] && [ \"$2\" = \"delete\" ]; then rmdir \"$3\"; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"subvolume\" ] && [ \"$2\" = \"delete\" ]; then rmdir \"$3\" || exit 1; fi\nexit 0\n",
         );
 
         let out = Command::new(&exe)
@@ -666,14 +725,18 @@ exit 0
         let (dry, dry_logs) = crate::test_support::capture_logs(|| host.sweep(&cfg, "", true));
         dry.unwrap();
         assert!(
-            dry_logs.contains("would remove stale snapshot"),
+            dry_logs.contains("would remove stale snapshot")
+                && !dry_logs.contains("20261202T030000Z"),
             "{dry_logs}"
         );
         assert!(stale.exists());
 
         let (live, live_logs) = crate::test_support::capture_logs(|| host.sweep(&cfg, "", false));
         live.unwrap();
-        assert!(live_logs.contains("removed stale snapshot"), "{live_logs}");
+        assert!(
+            live_logs.contains("removed stale snapshot") && !live_logs.contains("20261202T030000Z"),
+            "{live_logs}"
+        );
         assert!(!stale.exists() && bad_stamp.exists() && stale_file.exists());
     }
 }

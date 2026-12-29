@@ -187,15 +187,29 @@ impl VerifyRun<'_> {
         repo_arg: &str,
         summary: Option<&mut Summary>,
     ) -> Result<Option<String>> {
-        match self.params.restic.repo_config(
+        let res = self.params.restic.repo_config(
             self.params.config,
             repo_arg,
             Some(self.params.interrupt),
-        ) {
+        );
+        self.classify_repo_config(scope, res, summary)
+    }
+
+    fn classify_repo_config(
+        &self,
+        scope: VerifyScope,
+        result: Result<Option<restic::RepoConfig>>,
+        summary: Option<&mut Summary>,
+    ) -> Result<Option<String>> {
+        match result {
             Ok(Some(cfg)) if !cfg.id.is_empty() => Ok(Some(cfg.id)),
-            Ok(None) => Ok(self.record_id_failure(scope, "repository does not exist", summary)),
+            Ok(None) => {
+                self.record_id_failure(scope, "repository does not exist", summary);
+                Ok(None)
+            }
             Ok(Some(_)) => {
-                Ok(self.record_id_failure(scope, "repository config is missing an ID", summary))
+                self.record_id_failure(scope, "repository config is missing an ID", summary);
+                Ok(None)
             }
             Err(err) if err.is::<Cancelled>() || self.params.interrupt.cancelled() => Err(err),
             Err(err) => {
@@ -205,17 +219,13 @@ impl VerifyRun<'_> {
                     self.params.restic.password(),
                     &format!("{err:#}"),
                 );
-                Ok(self.record_id_failure(scope, &msg, summary))
+                self.record_id_failure(scope, &msg, summary);
+                Ok(None)
             }
         }
     }
 
-    fn record_id_failure(
-        &self,
-        scope: VerifyScope,
-        reason: &str,
-        summary: Option<&mut Summary>,
-    ) -> Option<String> {
+    fn record_id_failure(&self, scope: VerifyScope, reason: &str, summary: Option<&mut Summary>) {
         warn!(
             "{} backup repository verification failed: {reason}",
             scope.as_str()
@@ -223,7 +233,6 @@ impl VerifyRun<'_> {
         if let Some(sum) = summary {
             sum.record_verify(scope, false, fallback_mode_label(self.mode));
         }
-        None
     }
 
     fn record_check_outcome(
@@ -620,7 +629,7 @@ case "$cmd:$base" in
   cat:failcheck-local) printf '{"version":2,"id":"id-fail"}\n'; exit 0 ;;
   cat:emptyid-repo) printf '{"version":2,"id":""}\n'; exit 0 ;;
   cat:missing-repo) printf 'Is there a repository at the following location?\n' >&2; exit 10 ;;
-  cat:boom-repo) printf 'cat boom secret\n' >&2; exit 1 ;;
+  cat:boom-repo) printf 'cat boom pw-secret\n' >&2; exit 1 ;;
   check:ok-local|check:ok-remote) exit 0 ;;
   check:failcheck-local) printf 'check failed\n' >&2; exit 1 ;;
 esac
@@ -794,6 +803,8 @@ exit 1
             days: 7,
             mode: &VerifyData::Off,
         };
+        assert_read_repo_id_and_classify_paths(root, cfg, restic, ok_local, &runner, interrupt);
+
         let plan = plan_check(None, "id-ok", runner.run_date, runner.mode);
         assert!(
             runner
@@ -805,6 +816,74 @@ exit 1
             interrupt_verify(interrupt, None, Cancelled.into())
                 .unwrap_err()
                 .is::<Cancelled>()
+        );
+    }
+
+    fn assert_read_repo_id_and_classify_paths(
+        root: &std::path::Path,
+        cfg: &Config,
+        restic: &Restic,
+        ok_local: &RepoTarget,
+        runner: &VerifyRun<'_>,
+        _interrupt: &Interrupt,
+    ) {
+        assert_eq!(
+            runner
+                .read_repo_id(VerifyScope::Local, &ok_local.restic_arg(), None)
+                .unwrap()
+                .as_deref(),
+            Some("id-ok")
+        );
+        for (bad, expected_log) in [
+            ("emptyid-repo", "repository config is missing an ID"),
+            ("missing-repo", "repository does not exist"),
+            ("boom-repo", "cat boom ********"),
+        ] {
+            let mut sum = Summary::for_test("20261220T030000Z");
+            let arg = RepoTarget::Local(root.join(bad)).restic_arg();
+            let (id, logs) = crate::test_support::capture_logs(|| {
+                runner
+                    .read_repo_id(VerifyScope::Local, &arg, Some(&mut sum))
+                    .unwrap()
+            });
+            assert_eq!(id, None, "{bad}");
+            assert!(
+                logs.contains(expected_log) && !logs.contains("pw-secret"),
+                "{bad}: {logs}"
+            );
+            assert_eq!(
+                sum.verify_outcomes_for_test(),
+                [(VerifyScope::Local, false, "structure only")],
+                "{bad}"
+            );
+        }
+
+        assert!(
+            runner
+                .classify_repo_config(VerifyScope::Local, Err(Cancelled.into()), None)
+                .unwrap_err()
+                .is::<Cancelled>()
+        );
+        let cancelled_int = Interrupt::new(cfg).unwrap();
+        cancelled_int.cancel_for_test();
+        let cancelled_runner = VerifyRun {
+            params: &VerifyParams {
+                config: cfg,
+                restic,
+                host: "box3",
+                run_time: "20261220T030000Z",
+                local_target: Some(ok_local),
+                remote_target: None,
+                interrupt: &cancelled_int,
+            },
+            run_date: runner.run_date,
+            days: 7,
+            mode: &VerifyData::Off,
+        };
+        assert!(
+            cancelled_runner
+                .classify_repo_config(VerifyScope::Local, Err(anyhow::anyhow!("transient")), None)
+                .is_err()
         );
     }
 }

@@ -740,5 +740,37 @@ mod tests {
 
         let expired = plan_remote_expiry(&confirmed_remote, "nuc", policy, &tz).unwrap();
         assert!(expired.is_empty(), "{expired:?}");
+
+        // Healthy runs outside the remote window and incomplete runs must NOT be added to
+        // protected_local, while unconfirmed Unverified local runs MUST be protected.
+        let one_policy = RemotePolicy {
+            last: 1,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        let local_mixed = vec![
+            repo_run("20261201T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261202T030000Z", "nuc", RunHealth::Incomplete),
+            repo_run("20261203T030000Z", "nuc", RunHealth::Unverified),
+            repo_run("20261204T030000Z", "nuc", RunHealth::Healthy),
+        ];
+        let remote_newest = vec![repo_run("20261204T030000Z", "nuc", RunHealth::Healthy)];
+        let mixed_plan =
+            plan_remote_uploads(&local_mixed, &remote_newest, "nuc", one_policy, &tz).unwrap();
+        assert_eq!(
+            (mixed_plan.uploads, mixed_plan.protected_local),
+            (
+                Vec::<String>::new(),
+                BTreeSet::from(["20261203T030000Z".to_owned()])
+            )
+        );
+
+        // When daily/weekly/monthly are all 0, GFS calendar parsing is skipped completely.
+        let syntactic_only = vec![repo_run("20269999T000000Z", "nuc", RunHealth::Healthy)];
+        assert_eq!(
+            plan_remote_expiry(&syntactic_only, "nuc", one_policy, &tz).unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

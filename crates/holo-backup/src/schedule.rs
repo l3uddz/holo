@@ -856,7 +856,11 @@ if [ "$1" != "--user" ]; then exit 2; fi
 shift
 printf '%s\n' "$*" >> "$XDG_CONFIG_HOME/systemctl.log"
 case "$1" in
-  show-environment|daemon-reload|stop|clean|enable|disable) exit 0 ;;
+  show-environment)
+    if [ -f "$XDG_CONFIG_HOME/no-session" ]; then exit 1; fi
+    exit 0
+    ;;
+  daemon-reload|stop|clean|enable|disable) exit 0 ;;
   show)
     case "$*" in
       *ExecStart*)
@@ -946,13 +950,48 @@ exit 1
             status(Some(&cancel)).unwrap(),
             ScheduleStatus::On { .. }
         ));
-        assert_eq!(run(cfg, &ScheduleCommand::Show).unwrap(), ExitCode::SUCCESS);
 
         fs::write(xdg.join("old-exec"), "").unwrap();
+        let off_cfg = Config::load_from(cfg.path().with_file_name("off.toml"), |k| {
+            (k == "HOLO_BACKUP_VERIFY_DAYS").then(|| "0".to_owned())
+        })
+        .unwrap();
+        let (off_res, off_logs) =
+            crate::test_support::capture_logs(|| run(&off_cfg, &ScheduleCommand::Show));
+        let notify_cfg = Config::load_from(cfg.path().with_file_name("notify.toml"), |k| match k {
+            "HOLO_BACKUP_NOTIFY" => Some("pushover".to_owned()),
+            "HOLO_BACKUP_VERIFY_DAYS" => Some("0".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let (notif_res, notif_logs) =
+            crate::test_support::capture_logs(|| run(&notify_cfg, &ScheduleCommand::Show));
         let (show_res, show_logs) =
             crate::test_support::capture_logs(|| run(verify_cfg, &ScheduleCommand::Show));
-        assert_eq!(show_res.unwrap(), ExitCode::SUCCESS);
-        assert!(show_logs.contains("older holo"), "{show_logs}");
+
+        fs::write(xdg.join("no-session"), "").unwrap();
+        let session_err = run(
+            cfg,
+            &ScheduleCommand::Daily {
+                at: "03:00".parse().unwrap(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        fs::remove_file(xdg.join("no-session")).unwrap();
+
+        assert_eq!(
+            [
+                off_res.unwrap() == ExitCode::SUCCESS,
+                !off_logs.contains("older holo"),
+                notif_res.unwrap() == ExitCode::SUCCESS,
+                notif_logs.contains("older holo"),
+                show_res.unwrap() == ExitCode::SUCCESS,
+                show_logs.contains("older holo"),
+                session_err.contains("systemd user session"),
+            ],
+            [true; 7]
+        );
     }
 
     fn verify_schedule_off_and_linger(cfg: &Config, xdg: &Path) {
@@ -995,6 +1034,11 @@ exit 1
         fs::write(units.folder.join(TIMER), render_timer("*-*-* 03:00:00")).unwrap();
         units.off().unwrap();
         assert!(!units.folder.join(TIMER).exists());
+
+        // ENOTDIR on symlink_metadata must propagate as Err instead of Ok(None).
+        let regular = units.folder.join("regular-file");
+        fs::write(&regular, b"x").unwrap();
+        assert!(read_managed(&regular.join(TIMER)).is_err());
 
         assert!(check_calendar("bad").is_err());
     }
