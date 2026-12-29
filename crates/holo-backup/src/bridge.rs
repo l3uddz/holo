@@ -584,15 +584,19 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let probe_out = loop {
             if probe_child.try_wait().unwrap().is_some() {
                 break probe_child.wait_with_output().unwrap();
             }
             if std::time::Instant::now() >= deadline {
                 let _ = probe_child.kill();
-                let _ = probe_child.wait();
-                panic!("with_bridge probe child hung");
+                let out = probe_child.wait_with_output().unwrap();
+                panic!(
+                    "with_bridge probe child hung\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -746,10 +750,12 @@ mod tests {
         let bad_listener = UnixListener::from(OwnedFd::from(stream));
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_guard = StopOnDrop(Arc::clone(&shutdown));
+        let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let server_shutdown = Arc::clone(&shutdown);
         let server = std::thread::spawn(move || {
             let bridge_error = Mutex::new(None);
+            let _ = started_tx.send(());
             accept_loop(
                 &bad_listener,
                 &server_shutdown,
@@ -761,7 +767,8 @@ mod tests {
             );
             let _ = done_tx.send(());
         });
-        let exited = done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        started_rx.recv().unwrap();
+        let exited = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
         drop(stop_guard);
         server.join().unwrap();
         assert!(

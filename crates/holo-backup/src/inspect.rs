@@ -959,9 +959,9 @@ exit 1
         .err()
         .unwrap()
         .to_string();
-        assert!(
-            wrong_host_err.contains("not found for host box1"),
-            "{wrong_host_err}"
+        assert_eq!(
+            wrong_host_err,
+            "backup run `20261203T030000Z` not found for host box1"
         );
     }
 

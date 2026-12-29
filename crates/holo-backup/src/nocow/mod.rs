@@ -1085,12 +1085,22 @@ fi
 if [ "$1" = "stop" ] || [ "$1" = "start" ]; then exit 0; fi
 if [ "$1" = "run" ]; then
   sub=""
+  pos=0
+  live=""
   for a in "$@"; do
-    case "$a" in
-      nocow-scan|nocow-copy|nocow-swap|remove) sub="$a" ;;
-    esac
+    if [ -n "$sub" ]; then
+      pos=$((pos + 1))
+      if [ "$pos" = "2" ]; then live="$a"; fi
+    else
+      case "$a" in
+        nocow-scan|nocow-copy|nocow-swap|remove) sub="$a" ;;
+      esac
+    fi
   done
-  printf '%s\n' "$sub" >> "$HOLO_BACKUP_DIR/helper.log"
+  case "$sub" in
+    nocow-copy|nocow-swap) printf '%s:%s\n' "$sub" "$live" >> "$HOLO_BACKUP_DIR/helper.log" ;;
+    *) printf '%s\n' "$sub" >> "$HOLO_BACKUP_DIR/helper.log" ;;
+  esac
   case "$sub" in
     nocow-scan)
       printf 'holo-helper-result {"status":"Ok","on_btrfs":true,"dev":1,"boundary":"None","leftover_stages":[],"dirs_missing_nocow":1,"cow_files":2,"cow_bytes":200,"total_files":2,"total_bytes":200,"immutable_or_append":0,"special_files":0,"unreadable":0,"free_bytes":10000}\n' >&2
@@ -1218,12 +1228,19 @@ exit 1
         assert_eq!(live_res.unwrap(), ExitCode::SUCCESS);
         assert!(live_logs.contains("migrated media/plex"), "{live_logs}");
         let after_live = fs::read_to_string(bak.join("helper.log")).unwrap();
-        let live_ops = &after_live[before_live.len()..];
-        assert!(
-            live_ops.lines().any(|line| line == "sweep")
-                && live_ops.contains("nocow-copy")
-                && live_ops.contains("nocow-swap"),
-            "{live_ops}"
+        let live_ops: Vec<&str> = after_live[before_live.len()..].lines().collect();
+        let db_path = data.join("plex/db");
+        let sidecar_path = data.join("plex/sidecar-db");
+        assert_eq!(
+            [
+                live_ops.contains(&"sweep"),
+                live_ops.contains(&format!("nocow-copy:{}", db_path.display()).as_str()),
+                live_ops.contains(&format!("nocow-copy:{}", sidecar_path.display()).as_str()),
+                live_ops.contains(&format!("nocow-swap:{}", db_path.display()).as_str()),
+                live_ops.contains(&format!("nocow-swap:{}", sidecar_path.display()).as_str()),
+            ],
+            [true; 5],
+            "unexpected live nocow ops: {live_ops:?}"
         );
         assert_recheck_writer_abort(cfg, bak);
         assert_nocow_finish_and_reporting(cfg, found, data);

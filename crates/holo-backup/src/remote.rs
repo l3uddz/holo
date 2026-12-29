@@ -829,7 +829,11 @@ case "$repo" in
   /*)
     bak="${repo%/repo}"
     if [ -d "$bak" ]; then
-      printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
+      if [ "$cmd" = "forget" ]; then
+        printf 'local:forget:%s\n' "$last" >> "$bak/ops.log"
+      else
+        printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
+      fi
     fi
     ;;
   rclone:r2:bucket/*)
@@ -1288,6 +1292,7 @@ exit 1
         state::clear_prune_pending(cfg, false).unwrap();
         let _ = std::fs::remove_file(rem.join("scenario"));
 
+        let exp_ops: Vec<&str> = after_exp[after_noop.len()..].lines().collect();
         assert_eq!(
             [
                 local_err_failed,
@@ -1295,15 +1300,14 @@ exit 1
                 !noop_failed,
                 !after_noop[before.len()..].contains("local:prune"),
                 !exp_failed,
-                after_exp[after_noop.len()..].contains("local:forget"),
-                after_exp[after_noop.len()..].contains("local:prune"),
+                exp_ops == ["local:forget:c2", "local:prune"],
                 !pend_failed,
                 after_pend[after_exp.len()..].contains("local:prune"),
                 cleared_after_ok,
                 prune_err_failed,
                 kept_after_fail,
             ],
-            [true; 12]
+            [true; 11]
         );
     }
 

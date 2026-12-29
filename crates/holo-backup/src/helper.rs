@@ -1085,6 +1085,32 @@ mod tests {
 
     #[test]
     fn require_success_parse_json_and_stderr_parsers_cover_all_branches() {
+        const PROBE_ENV: &str = "HOLO_TEST_HELPER_ERR_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_stderr_parser_probe();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "helper::tests::require_success_parse_json_and_stderr_parsers_cover_all_branches",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_stderr_parser_probe() {
         use std::os::unix::process::ExitStatusExt as _;
         use std::process::ExitStatus;
 
@@ -1467,7 +1493,7 @@ exit 1
         let has_cache_mount = |cmd: &Command| {
             cmd.get_args().any(|arg| {
                 arg.to_string_lossy()
-                    .contains(&format!("target={CONTAINER_CACHE}"))
+                    .contains(&format!("\",\"target={CONTAINER_CACHE}\""))
             })
         };
         let out = helper.restic_backup(&req).unwrap();

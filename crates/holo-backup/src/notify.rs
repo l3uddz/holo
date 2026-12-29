@@ -1178,6 +1178,7 @@ mod tests {
 
         // Current run itself must not be counted as an older pending run when not uploaded.
         s.upload = Upload::Pending;
+        s.older_pending = 99;
         let only_oldest = BTreeSet::from(["20261201T060045Z".to_owned()]);
         s.record_remote_sync(&only_oldest, &planned);
         assert!(s.upload == Upload::Pending);

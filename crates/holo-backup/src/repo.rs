@@ -1105,8 +1105,10 @@ mod tests {
             (&keep_one, false, false, false, false),
             (&keep_one, true, false, true, false),
             (&keep_one, false, true, true, false),
+            (&keep_one, true, true, true, false),
             (&config, true, false, true, false),
             (&config, false, true, true, false),
+            (&config, true, true, true, false),
             (&config, false, false, true, true),
         ] {
             let (selected, found_leftover) =
