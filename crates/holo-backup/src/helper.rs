@@ -1054,4 +1054,427 @@ mod tests {
             "first\nsecond\nplain"
         );
     }
+
+    #[test]
+    fn hash_copy_copy_blocks_shown_and_pre_exchange_helpers_work() {
+        let payload = vec![0x5au8; 200 * 1024];
+        let mut out = Vec::new();
+        let mut ticks = Vec::new();
+        let (digest, bytes) = hash_copy(payload.as_slice(), &mut out, |n| ticks.push(n)).unwrap();
+        assert_eq!(bytes, 200 * 1024);
+        assert_eq!(out, payload);
+        assert_eq!(ticks, [128 * 1024, 200 * 1024]);
+        let expected_digest = hex(&Sha256::digest(&payload));
+        assert_eq!(digest, expected_digest);
+
+        let mut cmd = Command::new("docker");
+        cmd.args(["ps", "-q"]);
+        assert_eq!(shown(&cmd), "docker ps -q");
+
+        assert!(helper_confirmed_pre_exchange(
+            format!("warn\n{PRE_EXCHANGE_PREFIX}before swap\n").as_bytes()
+        ));
+        assert!(!helper_confirmed_pre_exchange(b"plain error\n"));
+
+        let prog = Progress::start("test", Total::Exact(100));
+        read_progress(b"not-a-num\n42\n100\n".as_slice(), &prog);
+        drop(prog);
+    }
+
+    #[test]
+    fn require_success_parse_json_and_stderr_parsers_cover_all_branches() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        let make_out = |code: i32, stderr: &str| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        require_success(&make_out(0, ""), "op").unwrap();
+        assert!(
+            require_success(
+                &make_out(255, "exec /bin/holo: no such file or directory"),
+                "op"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("static release binary")
+        );
+        assert!(
+            !require_success(
+                &make_out(1, "exec /bin/holo: no such file or directory"),
+                "op"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("static release binary")
+        );
+        assert!(
+            !require_success(&make_out(255, "other failure"), "op")
+                .unwrap_err()
+                .to_string()
+                .contains("static release binary")
+        );
+
+        let parsed: serde_json::Value = parse_helper_json(
+            &make_out(0, &format!("! note\n{RESULT_PREFIX}{{\"k\":7}}\n")),
+            "op",
+        )
+        .unwrap();
+        assert_eq!(parsed["k"], 7);
+        assert!(parse_helper_json::<serde_json::Value>(&make_out(0, "no prefix\n"), "op").is_err());
+
+        verify_backup_helper_stderr_parsing(&make_out);
+    }
+
+    fn verify_backup_helper_stderr_parsing(make_out: &impl Fn(i32, &str) -> Output) {
+        let dir = crate::test_support::clean_tempdir();
+        let cfg = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let stderr = concat!(
+            "holo-helper-walk-warnings 3\n",
+            "{\"message_type\":\"error\",\"error\":{\"message\":\"read fail\"},\"during\":\"archival\",\"item\":\"/apps/plex/a\"}\n",
+            "{\"message_type\":\"exit_error\",\"message\":\"fatal exit\"}\n",
+            "{\"message_type\":\"exit_error\",\"message\":\"   \"}\n",
+            "{\"message_type\":\"status\"}\n",
+            "! /apps/plex/pw-hide\n",
+        );
+        let parsed = parse_backup_helper_stderr(
+            &cfg,
+            None,
+            "pw-hide",
+            stderr.as_bytes(),
+            "/apps/plex",
+            Path::new("/data/plex"),
+        );
+        assert_eq!(parsed.walk_warnings, 3);
+        assert_eq!(parsed.json_errors.len(), 1);
+        assert!(parsed.diagnostics.iter().any(|d| d == "fatal exit"));
+        assert!(!parsed.diagnostics.iter().any(|d| d.trim().is_empty()));
+
+        let text = restic_helper_error_text(stderr.as_bytes());
+        assert!(
+            text.contains("read fail")
+                && text.contains("fatal exit")
+                && !text.contains("walk-warnings"),
+            "{text}"
+        );
+
+        let err_255 = check_restic_helper_failure(
+            &make_out(255, "exec /usr/local/bin/restic: no such file or directory"),
+            &[],
+            &cfg,
+            None,
+            "pw-hide",
+            "/apps/plex",
+            Path::new("/data/plex"),
+        );
+        assert!(
+            err_255.to_string().contains("static release binaries"),
+            "{err_255}"
+        );
+
+        let err_diag = check_restic_helper_failure(
+            &make_out(1, ""),
+            &["/apps/plex/pw-hide boom".into()],
+            &cfg,
+            None,
+            "pw-hide",
+            "/apps/plex",
+            Path::new("/data/plex"),
+        )
+        .to_string();
+        assert!(err_diag.contains("/data/plex/******** boom"), "{err_diag}");
+    }
+
+    #[test]
+    fn send_json_stdin_handles_normal_write_and_broken_pipe() {
+        let mut cat = Command::new("/bin/sh")
+            .args(["-c", "cat > /dev/null"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        send_json_stdin(cat.stdin.take().unwrap(), &serde_json::json!({"ok": 1})).unwrap();
+        assert!(cat.wait().unwrap().success());
+
+        // Child exits immediately before reading stdin -> BrokenPipe is tolerated.
+        let mut closed = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = closed.stdin.take().unwrap();
+        assert!(closed.wait().unwrap().success());
+        let big = "x".repeat(256 * 1024);
+        send_json_stdin(stdin, &big).unwrap();
+    }
+
+    #[test]
+    fn helper_operations_and_sweep_work_with_fake_docker() {
+        const PROBE_ENV: &str = "HOLO_TEST_HELPER_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_helper_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("docker"), FAKE_HELPER_DOCKER);
+        crate::test_support::write_exec_script(
+            &bin_root.join("restic"),
+            "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then printf 'restic 0.18.0\\n'; exit 0; fi\nexit 0\n",
+        );
+
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "helper::tests::helper_operations_and_sweep_work_with_fake_docker",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("RESTIC_PASSWORD", "helper-pw")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    const FAKE_HELPER_DOCKER: &str = r#"#!/bin/sh
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  if [ -f "$HOLO_BACKUP_DIR/has-image" ]; then exit 0; fi
+  exit 1
+fi
+if [ "$1" = "import" ]; then
+  printf '1' > "$HOLO_BACKUP_DIR/has-image"
+  exit 0
+fi
+if [ "$1" = "ps" ]; then
+  if [ -f "$HOLO_BACKUP_DIR/stale-bad" ]; then printf 'not-hex!\n'; exit 0; fi
+  printf 'abcdef01\n'
+  exit 0
+fi
+if [ "$1" = "kill" ]; then
+  printf 'kill:%s\n' "$2" >> "$HOLO_BACKUP_DIR/ops.log"
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  sub=""
+  for a in "$@"; do
+    case "$a" in
+      nocow-scan|nocow-copy|nocow-swap|exchange|remove|remove-empty|restic-backup|restic-restore) sub="$a" ;;
+    esac
+  done
+  printf '%s\n' "$sub" >> "$HOLO_BACKUP_DIR/ops.log"
+  case "$sub" in
+    nocow-scan)
+      printf 'holo-helper-result {"status":"Ok","on_btrfs":true,"dev":1,"boundary":"None","leftover_stages":[],"dirs_missing_nocow":0,"cow_files":0,"cow_bytes":0,"total_files":0,"total_bytes":0,"immutable_or_append":0,"special_files":0,"unreadable":0,"free_bytes":10}\n' >&2
+      exit 0
+      ;;
+    nocow-copy)
+      if [ -f "$HOLO_BACKUP_DIR/copy-exists" ]; then printf 'staging folder already exists\n' >&2; exit 1; fi
+      printf '10\n20\n'
+      printf 'holo-helper-result {"files":1,"unique_bytes":20,"fingerprint":"fp"}\n' >&2
+      exit 0
+      ;;
+    nocow-swap)
+      if [ -f "$HOLO_BACKUP_DIR/swap-pre" ]; then printf 'holo-helper-pre-exchange bad\n' >&2; exit 1; fi
+      printf 'holo-helper-result {"old_path":"/tmp/old","exdev_fallback":false}\n' >&2
+      exit 0
+      ;;
+    exchange|remove|remove-empty)
+      exit 0
+      ;;
+    restic-backup)
+      printf 'holo-helper-walk-warnings 2\n' >&2
+      printf '{"message_type":"summary","snapshot_id":"snap9","total_bytes_processed":99}\n'
+      if [ -f "$HOLO_BACKUP_DIR/backup-incomplete" ]; then exit 3; fi
+      exit 0
+      ;;
+    restic-restore)
+      if [ -f "$HOLO_BACKUP_DIR/restore-shortfall" ]; then
+        printf '{"holo_event":"space_shortfall","estimated_bytes":500,"reserve_bytes":100,"free_bytes":200}\n'
+        exit 42
+      fi
+      printf '{"message_type":"summary","total_files":1,"files_restored":1,"total_bytes":50,"bytes_restored":50}\n'
+      exit 0
+      ;;
+  esac
+fi
+exit 1
+"#;
+
+    fn run_helper_probe(root: &Path) {
+        let bak = root.join("bak");
+        let data = root.join("data");
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(root.join("env.toml"), "SEC = \"tok-one\"\n").unwrap();
+        let extra_dir = root.join("extra");
+        std::fs::create_dir(&extra_dir).unwrap();
+        std::fs::write(extra_dir.join("env.toml"), "SEC2 = \"tok-two\"\n").unwrap();
+
+        let cfg = Config::load_from(root.join("config.toml"), |k| match k {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_DATA_DIR" => Some(data.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let extra_cfg = Config::load_from(extra_dir.join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::new(&cfg).unwrap();
+
+        let helper = Helper::prepare(&cfg, &interrupt)
+            .unwrap()
+            .with_extra_mask(Some(&extra_cfg));
+        assert!(bak.join("has-image").exists());
+        assert_eq!(helper.mask("a tok-one b tok-two"), "a ******** b ********");
+        assert_ne!(helper.next_name(), helper.next_name());
+
+        verify_helper_fs_and_nocow(&helper, &data, &bak);
+        verify_helper_restic_and_sweep(&helper, &cfg, &data, &bak);
+    }
+
+    fn verify_helper_fs_and_nocow(helper: &Helper<'_>, data: &Path, bak: &Path) {
+        let report = helper.nocow_scan(data, data, data).unwrap();
+        assert!(report.on_btrfs);
+        let stats = helper
+            .nocow_copy(data, data, data, &data.join("stage"), 20)
+            .ok()
+            .unwrap();
+        assert_eq!(stats.unique_bytes, 20);
+        std::fs::write(bak.join("copy-exists"), "").unwrap();
+        let copy_err = helper
+            .nocow_copy(data, data, data, &data.join("stage"), 20)
+            .err()
+            .unwrap();
+        assert!(!copy_err.may_clean_stage);
+        std::fs::remove_file(bak.join("copy-exists")).unwrap();
+
+        let swap = helper
+            .nocow_swap(
+                data,
+                data,
+                data,
+                &data.join("s"),
+                &data.join("o"),
+                "t",
+                "fp",
+            )
+            .ok()
+            .unwrap();
+        assert!(!swap.exdev_fallback);
+        std::fs::write(bak.join("swap-pre"), "").unwrap();
+        let swap_err = helper
+            .nocow_swap(
+                data,
+                data,
+                data,
+                &data.join("s"),
+                &data.join("o"),
+                "t",
+                "fp",
+            )
+            .err()
+            .unwrap();
+        assert!(swap_err.may_clean_stage);
+
+        let paths = Paths {
+            wrap: data.join("wrap"),
+            stage: data.join("stage"),
+            live: data.join("live"),
+            old: data.join("old"),
+        };
+        helper.exchange(data, &paths).unwrap();
+        helper.remove(data, &data.join("old")).unwrap();
+        helper
+            .remove_empty_wrapper(data, &data.join("wrap"))
+            .unwrap();
+        helper.remove_cleanup(data, &data.join("stage")).unwrap();
+    }
+
+    fn verify_helper_restic_and_sweep(helper: &Helper<'_>, cfg: &Config, data: &Path, bak: &Path) {
+        let restic = Restic::prepare(cfg, bak.join("cache"), None, None).unwrap();
+        let app = App::stub("plex", "media", data.join("plex"));
+        let req = ResticBackupRequest {
+            app: &app,
+            source: &app.source,
+            snapshot_mode: false,
+            host: "nuc",
+            tags: vec!["holo".into()],
+            parent: None,
+            local_repo: Some(bak),
+            bridge_dir: None,
+            temp_dir: bak,
+            restic: &restic,
+        };
+        let out = helper.restic_backup(&req).unwrap();
+        assert_eq!((out.result.exit_code, out.walk_warnings), (0, 2));
+        std::fs::write(bak.join("backup-incomplete"), "").unwrap();
+        let inc = helper.restic_backup(&req).unwrap();
+        assert_eq!(inc.result.exit_code, EXIT_INCOMPLETE_BACKUP);
+
+        let restore_req = ResticRestoreRequest {
+            data_dir: data,
+            app_name: "plex",
+            snap_id: "snap9",
+            wrap_dir: &data.join("wrap"),
+            live_dir: Some(&app.source),
+            remap: Remap {
+                from: crate::extract::Owner {
+                    uid: 1000,
+                    gid: 1000,
+                },
+                to: crate::extract::Owner {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            },
+            nocow_dirs: &[],
+            exclude_btrfs_xattrs: false,
+            seed_list_dir: Some(bak),
+            check_delta_space: true,
+            local_repo: Some(bak),
+            bridge_dir: None,
+            restic: &restic,
+        };
+        assert!(matches!(
+            helper.restic_restore(&restore_req).unwrap(),
+            ResticRestoreOutcome::Restored(_)
+        ));
+        std::fs::write(bak.join("restore-shortfall"), "").unwrap();
+        assert!(matches!(
+            helper.restic_restore(&restore_req).unwrap(),
+            ResticRestoreOutcome::SpaceShortfall(_)
+        ));
+
+        sweep(cfg).unwrap();
+        std::fs::write(bak.join("stale-bad"), "").unwrap();
+        assert!(sweep(cfg).is_err());
+        assert_helper_ops_log(bak);
+    }
+
+    fn assert_helper_ops_log(bak: &Path) {
+        let ops: Vec<String> = std::fs::read_to_string(bak.join("ops.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for expected in ["exchange", "remove", "remove-empty", "kill:abcdef01"] {
+            assert!(
+                ops.iter().any(|line| line == expected),
+                "missing {expected} in {ops:?}"
+            );
+        }
+        assert_eq!(
+            ops.iter().filter(|line| line.as_str() == "remove").count(),
+            2
+        );
+    }
 }

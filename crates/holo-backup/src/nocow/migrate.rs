@@ -45,6 +45,8 @@ const DST_FILE_FLAGS: OFlags = OFlags::WRONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+const DST_FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
+
 const PROGRESS_STRIDE: u64 = 1024 * 1024;
 
 /// Summary returned by `HelperCommand::NocowCopy`.
@@ -499,7 +501,7 @@ impl<W: Write> Copier<'_, W> {
             .with_context(|| format!("open {}", src_path.display()))?;
         let src_stat = fstat(&src_fd)?;
         let expected_len = u64::try_from(src_stat.st_size).unwrap_or(0);
-        let dst_fd = at::openat(dst_dir, name, DST_FILE_FLAGS, Mode::RUSR | Mode::WUSR)
+        let dst_fd = at::openat(dst_dir, name, DST_FILE_FLAGS, DST_FILE_MODE)
             .with_context(|| format!("create {}", dst_path.display()))?;
         note_created_in_dir(dst_dir, dst_fd.as_fd())?;
 
@@ -805,5 +807,224 @@ mod tests {
                 other.is_ok()
             ),
         }
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_entry_types_and_entry_meta_handles_files_and_symlinks() {
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        for d in [&dir_a, &dir_b, &dir_c] {
+            fs::create_dir(d).unwrap();
+        }
+        fs::create_dir(dir_a.join("item")).unwrap();
+        fs::write(dir_b.join("item"), b"").unwrap();
+        symlink("target", dir_c.join("item")).unwrap();
+
+        let fp = |d: &Path| {
+            let fd = File::open(d).unwrap();
+            let dev = fstat(&fd).unwrap().st_dev;
+            source_fingerprint(fd.as_fd(), d, dev).unwrap()
+        };
+        let (fa, fb, fc) = (fp(&dir_a), fp(&dir_b), fp(&dir_c));
+        assert!(fa != fb && fb != fc && fa != fc);
+        verify_entry_meta_on_file_and_symlink(&root, &dir_b.join("item"), &dir_c.join("item"));
+    }
+
+    fn verify_entry_meta_on_file_and_symlink(root: &Path, file: &Path, link: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let has_xattr = at::lsetxattr(file, "user.holo_test", b"ok", XattrFlags::empty()).is_ok();
+        let xattrs = read_filtered_xattrs(file).unwrap();
+        if has_xattr {
+            assert_eq!(xattrs, [(OsString::from("user.holo_test"), b"ok".to_vec())]);
+        }
+
+        let dst = root.join("dst");
+        fs::write(&dst, b"z").unwrap();
+        let meta = EntryMeta {
+            is_symlink: false,
+            uid: fs::symlink_metadata(&dst).unwrap().uid(),
+            gid: fs::symlink_metadata(&dst).unwrap().gid(),
+            mode: Mode::from_raw_mode(0o640),
+            atime: timespec_of(1_700_000_000, 0),
+            mtime: timespec_of(1_700_000_123, 0),
+            xattrs: &xattrs,
+        };
+        apply_entry_meta(&dst, &meta).unwrap();
+        let dst_meta = fs::symlink_metadata(&dst).unwrap();
+        assert_eq!(dst_meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(dst_meta.mtime(), 1_700_000_123);
+        if has_xattr {
+            assert_eq!(read_filtered_xattrs(&dst).unwrap(), xattrs);
+        }
+
+        let link_xattrs = vec![(OsString::from("user.holo_link"), b"v".to_vec())];
+        apply_entry_meta(
+            link,
+            &EntryMeta {
+                is_symlink: true,
+                xattrs: &link_xattrs,
+                ..meta
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::symlink_metadata(link).unwrap().mtime(), 1_700_000_123);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn copy_target_and_swap_target_migrate_tree_and_report_progress() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("db");
+        let sub = live.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(live.join("small.bin"), vec![b's'; 4096]).unwrap();
+        fs::hard_link(live.join("small.bin"), live.join("hardlink.bin")).unwrap();
+        fs::write(sub.join("big.bin"), vec![b'b'; 1024 * 1024 + 4096]).unwrap();
+        symlink("small.bin", live.join("sym")).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let btrfs_cfg = root.join("btrfs-state");
+        fs::write(&btrfs_cfg, format!("root {}\n", root.display())).unwrap();
+
+        holo_sys::btrfs::with_test_state(&btrfs_cfg, || {
+            let stats = assert_copy_tree(&root, &live);
+            assert_swap_tree(&root, &live, &stats.fingerprint);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_copy_tree(root: &Path, live: &Path) -> CopyStats {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let stage = root.join(".db.nocow-stage-1");
+        let mut progress = Vec::new();
+        let stats = copy_target(root, live, &stage, &mut progress).unwrap();
+        assert_eq!(stats.files, 3);
+        assert_eq!(stats.unique_bytes, 4096 + (1024 * 1024 + 4096));
+        let lines: Vec<&str> = std::str::from_utf8(&progress).unwrap().lines().collect();
+        assert!(
+            lines.len() >= 2,
+            "expected stride + final progress: {lines:?}"
+        );
+        assert_eq!(lines.last(), Some(&stats.unique_bytes.to_string().as_str()));
+        assert_eq!(
+            fs::read_link(stage.join("sym")).unwrap(),
+            Path::new("small.bin")
+        );
+        assert_eq!(
+            fs::symlink_metadata(stage.join("nested"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        stats
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_swap_tree(root: &Path, live: &Path, fingerprint: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let stage = root.join(".db.nocow-stage-1");
+        let old_root = root.join(".app.nocow-old-1");
+        let old_slot = old_root.join("0-db");
+        let swap = swap_target(
+            root,
+            live,
+            &stage,
+            &old_slot,
+            "20261220T000000Z",
+            fingerprint,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(swap.old_path, old_slot);
+        assert!(!swap.exdev_fallback);
+        assert_eq!(
+            fs::symlink_metadata(&old_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(live.join("hardlink.bin").exists() && old_slot.join("small.bin").exists());
+        assert!(!stage.exists());
+        ensure_private_old_root(&old_root).unwrap();
+        let bad_root = root.join("not-a-dir");
+        fs::write(&bad_root, b"x").unwrap();
+        assert!(ensure_private_old_root(&bad_root).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn copy_target_small_file_flushes_once_and_enforces_pre_copy_invariants() {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("tiny");
+        let ext4 = root.join("ext4");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&ext4).unwrap();
+        fs::write(live.join("four-k.bin"), vec![b'k'; 4096]).unwrap();
+
+        let btrfs_cfg = root.join("btrfs-state");
+        fs::write(
+            &btrfs_cfg,
+            format!("root {}\nnonbtrfs {}\n", root.display(), ext4.display()),
+        )
+        .unwrap();
+
+        holo_sys::btrfs::with_test_state(&btrfs_cfg, || {
+            assert_small_copy_and_pre_copy_errors(&root, &live, &ext4);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_small_copy_and_pre_copy_errors(root: &Path, live: &Path, ext4: &Path) {
+        let stage = root.join(".tiny.nocow-stage-1");
+        let mut progress = Vec::new();
+        let stats = copy_target(root, live, &stage, &mut progress).unwrap();
+        assert_eq!(std::str::from_utf8(&progress).unwrap(), "4096\n");
+        assert_eq!(stats.files, 1);
+
+        assert!(copy_target(root, live, &stage, &mut Vec::new()).is_err());
+        assert!(matches!(
+            swap_target(
+                root,
+                live,
+                &stage,
+                &root.join("old/0-tiny"),
+                "t",
+                "wrong-fp"
+            ),
+            Err(SwapError::PreExchange(_))
+        ));
+        fs::remove_dir_all(&stage).unwrap();
+        assert_pre_copy_error_paths(root, live, ext4);
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_pre_copy_error_paths(root: &Path, live: &Path, ext4: &Path) {
+        assert!(open_validated_live(ext4, ext4).is_err());
+        assert!(open_live_dir(root, &root.join("missing")).is_err());
+        assert!(open_live_dir(root, &live.join("four-k.bin")).is_err());
+        fs::create_dir(root.join(".tiny.nocow-stage-leftover")).unwrap();
+        assert!(
+            copy_target(
+                root,
+                live,
+                &root.join(".tiny.nocow-stage-2"),
+                &mut Vec::new()
+            )
+            .is_err()
+        );
     }
 }

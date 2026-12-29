@@ -355,4 +355,309 @@ mod tests {
         assert!(!mount_allows_delete(Path::new("/app/store"), &mounts));
         assert!(mount_allows_delete(Path::new("/appdata"), &mounts));
     }
+
+    #[test]
+    fn host_mount_checks_mask_list_and_is_btrfs_cover_boundaries() {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let child = root.join("nested");
+        let file = root.join("regular");
+        fs::create_dir(&child).unwrap();
+        fs::write(&file, b"x").unwrap();
+
+        let mounts = vec![
+            Mount {
+                path: root.clone(),
+                root: PathBuf::from("/"),
+                fstype: "btrfs".to_owned(),
+                source: PathBuf::from("/dev/a"),
+                user_delete: true,
+            },
+            Mount {
+                path: child.clone(),
+                root: PathBuf::from("/"),
+                fstype: "ext4".to_owned(),
+                source: PathBuf::from("/dev/b"),
+                user_delete: false,
+            },
+        ];
+        let real_dev = fs::metadata(&root).unwrap().dev();
+        let host = Host {
+            mounts,
+            data: root.clone(),
+            device: Some(real_dev),
+            eligible: Ok(()),
+        };
+        assert_eq!(host.mounts().len(), 2);
+        assert_eq!(
+            (
+                host.is_mount_point(&child),
+                host.is_mount_point(&root.join("other")),
+                host.has_mount_below(&root),
+                host.has_mount_below(&child),
+                host.eligible().is_ok(),
+                host.has_app_root(&root.join("absent")).unwrap(),
+                host.has_app_root(&file.join("notdir")).is_err(),
+            ),
+            (true, false, true, false, true, false, true)
+        );
+
+        let other_dev = Host {
+            device: Some(real_dev.wrapping_add(1)),
+            ..host
+        };
+        assert_eq!(
+            (
+                other_dev.has_app_root(&root).unwrap(),
+                check_mount_option(&root, &other_dev.mounts).is_ok(),
+                check_mount_option(&child, &other_dev.mounts).is_err(),
+            ),
+            (true, true, true)
+        );
+    }
+
+    #[test]
+    fn mask_list_and_is_btrfs_cover_secrets_and_magic() {
+        assert_eq!(
+            mask_list(&["s3cr3t".to_owned()], "err s3cr3t here"),
+            "err ******** here"
+        );
+        assert!(is_btrfs(0x9123_683e));
+        assert!(!is_btrfs(0xef53));
+    }
+
+    #[test]
+    fn snapshot_take_clean_drop_and_btrfs_availability_work_with_fake_btrfs() {
+        const PROBE_ENV: &str = "HOLO_TEST_SNAPSHOT_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_snapshot_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("btrfs"), FAKE_BTRFS);
+
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "snapshot::tests::snapshot_take_clean_drop_and_btrfs_availability_work_with_fake_btrfs",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    const FAKE_BTRFS: &str = r#"#!/bin/sh
+base=""
+for a in "$@"; do
+  case "$a" in
+    */.holo-snapshot-*) base="${a%/.holo-snapshot-*}" ;;
+  esac
+done
+if [ -n "$base" ] && [ -d "$base" ]; then
+  printf '%s %s\n' "$1" "$2" >> "$base/btrfs.log"
+fi
+if [ -n "$base" ] && [ -f "$base/fail" ]; then
+  printf 'btrfs boom pw-snap\n' >&2
+  exit 1
+fi
+printf 'WARNING: cannot read default subvolume id: Operation not permitted\nextra pw-snap line\n' >&2
+exit 0
+"#;
+
+    fn run_snapshot_probe(root: &Path) {
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        assert!(btrfs_available());
+        assert_eq!(Host::read(&data).unwrap().data(), data);
+
+        // Take + clean + drop (clean disables drop deletion).
+        let (snap_opt, logs) = crate::test_support::capture_logs(|| {
+            Snapshot::take(&cfg, "pw-snap", &data, "20261220T030000Z")
+        });
+        let mut snap = snap_opt.unwrap();
+        assert!(logs.contains("extra ******** line"), "{logs}");
+        assert_eq!(
+            snap.app_source("plex"),
+            data.join(".holo-snapshot-20261220T030000Z/plex")
+        );
+        snap.clean().unwrap();
+        drop(snap);
+
+        // Drop without clean runs remove automatically.
+        let auto = Snapshot::take(&cfg, "pw-snap", &data, "20261221T030000Z").unwrap();
+        drop(auto);
+
+        let ops: Vec<String> = fs::read_to_string(data.join("btrfs.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                "subvolume snapshot",
+                "property set",
+                "subvolume delete",
+                "subvolume snapshot",
+                "property set",
+                "subvolume delete",
+            ]
+        );
+
+        // Failing btrfs returns None and masks secret.
+        fs::write(data.join("fail"), "").unwrap();
+        let (none_snap, fail_logs) = crate::test_support::capture_logs(|| {
+            Snapshot::take(&cfg, "pw-snap", &data, "20261222T030000Z")
+        });
+        assert!(none_snap.is_none());
+        assert!(
+            fail_logs.contains("btrfs boom ********") && !fail_logs.contains("pw-snap"),
+            "{fail_logs}"
+        );
+
+        // Direct log_stderr filters default warning from detail output.
+        let ((), stderr_logs) = crate::test_support::capture_logs(|| {
+            log_stderr(
+                &format!("{DEFAULT_SUBVOLUME_WARNING}\nvisible pw-snap\n"),
+                |s| mask_list(&["pw-snap".to_owned()], s),
+            );
+        });
+        assert!(stderr_logs.contains("visible ********"), "{stderr_logs}");
+    }
+
+    #[test]
+    fn btrfs_available_requires_executable_regular_file() {
+        const PROBE_ENV: &str = "HOLO_TEST_BTRFS_AVAIL_PROBE";
+        const EXPECT_ENV: &str = "HOLO_TEST_BTRFS_EXPECT";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let expected = env::var(EXPECT_ENV).unwrap() == "1";
+            assert_eq!(btrfs_available(), expected);
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let cases = [
+            ("missing", false),
+            ("dir", false),
+            ("nonexec", false),
+            ("exec", true),
+        ];
+        for (kind, expected) in cases {
+            let bin_dir = crate::test_support::exec_tempdir();
+            let btrfs_path = bin_dir.path().join("btrfs");
+            match kind {
+                "dir" => fs::create_dir(&btrfs_path).unwrap(),
+                "nonexec" => {
+                    fs::write(&btrfs_path, "#!/bin/sh\n").unwrap();
+                    fs::set_permissions(&btrfs_path, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "exec" => {
+                    crate::test_support::write_exec_script(&btrfs_path, "#!/bin/sh\nexit 0\n");
+                }
+                _ => {}
+            }
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "snapshot::tests::btrfs_available_requires_executable_regular_file",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env("PATH", bin_dir.path())
+                .env(EXPECT_ENV, if expected { "1" } else { "0" })
+                .env(PROBE_ENV, crate::test_support::probe_token())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{kind} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn fake_snapshot_sweep_and_check_handle_stale_entries_and_dry_run() {
+        const PROBE_ENV: &str = "HOLO_TEST_SNAPSHOT_SWEEP_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_sweep_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(
+            &bin_root.join("btrfs"),
+            "#!/bin/sh\nif [ \"$1\" = \"subvolume\" ] && [ \"$2\" = \"delete\" ]; then rmdir \"$3\"; fi\nexit 0\n",
+        );
+
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "snapshot::tests::fake_snapshot_sweep_and_check_handle_stale_entries_and_dry_run",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_root.display()))
+            .env("HOLO_TEST_SNAPSHOT", "1")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_sweep_probe(root: &Path) {
+        assert!(fake());
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let missing = Host::read(&root.join("absent")).unwrap();
+        assert!(missing.eligible().is_err());
+        missing.sweep(&cfg, "", false).unwrap();
+
+        let data = root.join("data");
+        let stale = data.join(".holo-snapshot-20261201T030000Z");
+        let bad_stamp = data.join(".holo-snapshot-not-a-time");
+        let stale_file = data.join(".holo-snapshot-20261202T030000Z");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&bad_stamp).unwrap();
+        fs::write(&stale_file, b"file").unwrap();
+
+        let host = Host::read(&data).unwrap();
+        assert!(host.eligible().is_ok());
+
+        let (dry, dry_logs) = crate::test_support::capture_logs(|| host.sweep(&cfg, "", true));
+        dry.unwrap();
+        assert!(
+            dry_logs.contains("would remove stale snapshot"),
+            "{dry_logs}"
+        );
+        assert!(stale.exists());
+
+        let (live, live_logs) = crate::test_support::capture_logs(|| host.sweep(&cfg, "", false));
+        live.unwrap();
+        assert!(live_logs.contains("removed stale snapshot"), "{live_logs}");
+        assert!(!stale.exists() && bad_stamp.exists() && stale_file.exists());
+    }
 }

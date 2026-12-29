@@ -187,6 +187,15 @@ pub(crate) fn detect_nested_boundaries(
     Ok((nested_mount, nested_subvol))
 }
 
+const WALK_DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+const ENTRY_DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
 fn walk_boundaries(
     dir: BorrowedFd<'_>,
     path: &Path,
@@ -216,8 +225,7 @@ fn walk_boundaries(
             }
             continue;
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let child = match at::openat(dir, &name, flags, Mode::empty()) {
+        let child = match at::openat(dir, &name, WALK_DIR_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
             Err(err) => return Err(err).with_context(|| format!("open {}", child_path.display())),
@@ -243,8 +251,7 @@ fn walk_boundaries(
 }
 
 pub(crate) fn read_entry_names(dir: BorrowedFd<'_>) -> io::Result<Vec<PathBuf>> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let stream = at::openat(dir, ".", flags, Mode::empty()).map_err(io::Error::from)?;
+    let stream = at::openat(dir, ".", ENTRY_DIR_FLAGS, Mode::empty()).map_err(io::Error::from)?;
     let mut buf = [MaybeUninit::<u8>::uninit(); 8192];
     let mut iter = RawDir::new(&stream, &mut buf);
     let mut names = Vec::new();
@@ -266,4 +273,219 @@ fn free_space_fd(fd: BorrowedFd<'_>, path: &Path) -> Result<u64> {
     }
     let stat = fstatvfs(fd).with_context(|| format!("read free space at {}", path.display()))?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(debug_assertions)]
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn is_already_nocow_enforces_every_condition() {
+        let base = ScanReport {
+            status: ScanStatus::Ok,
+            on_btrfs: true,
+            dev: 1,
+            boundary: Boundary::None,
+            leftover_stages: Vec::new(),
+            dirs_missing_nocow: 0,
+            cow_files: 0,
+            cow_bytes: 0,
+            total_files: 1,
+            total_bytes: 10,
+            immutable_or_append: 0,
+            special_files: 0,
+            unreadable: 0,
+            free_bytes: Some(100),
+        };
+        assert!(base.is_already_nocow());
+
+        for (on_btrfs, dirs, cow, unread) in [
+            (false, 0, 0, 0),
+            (true, 1, 0, 0),
+            (true, 0, 1, 0),
+            (true, 0, 0, 1),
+        ] {
+            let report = ScanReport {
+                on_btrfs,
+                dirs_missing_nocow: dirs,
+                cow_files: cow,
+                unreadable: unread,
+                ..base.clone()
+            };
+            assert!(
+                !report.is_already_nocow(),
+                "{on_btrfs},{dirs},{cow},{unread}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_leftover_stages_matches_exact_prefix_and_sorts() {
+        let dir = crate::test_support::clean_tempdir();
+        let parent = dir.path();
+        let target = parent.join("db");
+        fs::create_dir(&target).unwrap();
+        for name in [
+            ".db.nocow-stage-2",
+            ".db.nocow-stage-1",
+            ".other.nocow-stage-1",
+            "db.nocow-stage-1",
+        ] {
+            fs::create_dir(parent.join(name)).unwrap();
+        }
+        assert_eq!(
+            find_leftover_stages(parent, &target).unwrap(),
+            [".db.nocow-stage-1", ".db.nocow-stage-2"]
+        );
+
+        let raw_target = parent.join(OsStr::from_bytes(b"raw-\xff"));
+        fs::create_dir(parent.join(OsStr::from_bytes(b".raw-\xff.nocow-stage-x"))).unwrap();
+        assert_eq!(find_leftover_stages(parent, &raw_target).unwrap().len(), 1);
+        assert_eq!(
+            find_leftover_stages(parent, Path::new("/")).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn free_space_fd_reads_real_filesystem_space_and_detects_mismatched_dev() {
+        const PROBE_ENV: &str = "HOLO_TEST_SCAN_FREE_SPACE_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            let root = dir.path().canonicalize().unwrap();
+            fs::create_dir(root.join("sub")).unwrap();
+            fs::write(root.join("plain"), b"x").unwrap();
+            let fd = at::openat(at::CWD, &root, WALK_DIR_FLAGS, Mode::empty()).unwrap();
+            assert!(free_space_fd(fd.as_fd(), &root).unwrap() > 1);
+            let st = fstat(&fd).unwrap();
+            assert_eq!(
+                detect_nested_boundaries(fd.as_fd(), &root, st.st_dev).unwrap(),
+                (false, false)
+            );
+            assert_eq!(
+                detect_nested_boundaries(fd.as_fd(), &root, st.st_dev.wrapping_add(1)).unwrap(),
+                (true, false)
+            );
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "nocow::scan::tests::free_space_fd_reads_real_filesystem_space_and_detects_mismatched_dev",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn scan_target_handles_statuses_non_btrfs_and_boundaries() {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let btrfs_dir = root.join("btrfs");
+        let ext4_dir = root.join("ext4");
+        let db = btrfs_dir.join("db");
+        let nested_subvol = db.join("inner");
+        let root_subvol = btrfs_dir.join("subvol-root");
+        let file = btrfs_dir.join("regular");
+        let link = btrfs_dir.join("link");
+        fs::create_dir_all(&nested_subvol).unwrap();
+        fs::create_dir_all(&root_subvol).unwrap();
+        fs::create_dir_all(&ext4_dir).unwrap();
+        fs::create_dir(btrfs_dir.join(".db.nocow-stage-old")).unwrap();
+        fs::write(db.join("data.bin"), b"hello").unwrap();
+        fs::write(&file, b"f").unwrap();
+        symlink(&db, &link).unwrap();
+
+        let state = root.join("btrfs-state");
+        let sub_meta = fs::symlink_metadata(&root_subvol).unwrap();
+        let nested_meta = fs::symlink_metadata(&nested_subvol).unwrap();
+        fs::write(
+            &state,
+            format!(
+                "root {}\nnonbtrfs {}\nsubvol {}:{}\nsubvol {}:{}\n",
+                root.display(),
+                ext4_dir.display(),
+                sub_meta.dev(),
+                sub_meta.ino(),
+                nested_meta.dev(),
+                nested_meta.ino(),
+            ),
+        )
+        .unwrap();
+
+        holo_sys::btrfs::with_test_state(&state, || {
+            assert_scan_statuses(&btrfs_dir, &ext4_dir, &link, &file);
+            assert_scan_boundaries(&btrfs_dir, &root_subvol, &db);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_scan_statuses(btrfs_dir: &Path, ext4_dir: &Path, link: &Path, file: &Path) {
+        let missing_btrfs = scan_target(btrfs_dir, &btrfs_dir.join("absent")).unwrap();
+        assert_eq!(missing_btrfs.status, ScanStatus::Missing);
+        assert!(missing_btrfs.on_btrfs);
+
+        let missing_ext4 = scan_target(ext4_dir, &ext4_dir.join("absent")).unwrap();
+        assert_eq!(missing_ext4.status, ScanStatus::Missing);
+        assert!(!missing_ext4.on_btrfs);
+
+        assert_eq!(
+            scan_target(btrfs_dir, link).unwrap().status,
+            ScanStatus::Symlink
+        );
+        assert_eq!(
+            scan_target(btrfs_dir, file).unwrap().status,
+            ScanStatus::NotDir
+        );
+
+        let non_btrfs = scan_target(ext4_dir, ext4_dir).unwrap();
+        assert_eq!(non_btrfs.status, ScanStatus::Ok);
+        assert!(!non_btrfs.on_btrfs && non_btrfs.free_bytes.is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_scan_boundaries(btrfs_dir: &Path, root_subvol: &Path, db: &Path) {
+        let target_root = scan_target(btrfs_dir, root_subvol).unwrap();
+        assert_eq!(target_root.boundary, Boundary::TargetRoot);
+
+        let nested = scan_target(btrfs_dir, db).unwrap();
+        assert_eq!(nested.boundary, Boundary::Nested);
+        assert_eq!(nested.leftover_stages, [".db.nocow-stage-old"]);
+        assert!(nested.on_btrfs && nested.cow_files == 1 && nested.free_bytes.is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn scan_target_reports_clean_boundary_when_no_subvolumes_exist() {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let db = root.join("db");
+        fs::create_dir_all(db.join("sub")).unwrap();
+        fs::write(db.join("sub/a.bin"), b"1234").unwrap();
+        let state = root.join("btrfs-state");
+        fs::write(&state, format!("root {}\n", root.display())).unwrap();
+
+        holo_sys::btrfs::with_test_state(&state, || {
+            let report = scan_target(&root, &db).unwrap();
+            assert_eq!(report.status, ScanStatus::Ok);
+            assert_eq!(report.boundary, Boundary::None);
+            assert_eq!(report.leftover_stages, Vec::<String>::new());
+            assert_eq!(report.total_files, 1);
+            assert_eq!(report.total_bytes, 4);
+        });
+    }
 }

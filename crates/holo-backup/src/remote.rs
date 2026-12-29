@@ -653,4 +653,294 @@ remaining:            30 blobs / 40.1 MiB
 
         assert_eq!(format_prune_summary("done\n", true), None);
     }
+
+    #[test]
+    fn filter_readable_host_runs_and_write_ls_output_handle_table_and_json() {
+        let good = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:100","modes:live"]}"#,
+        )
+        .unwrap();
+        let app = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"a1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:plex","stack:media","mode:live"]}"#,
+        )
+        .unwrap();
+        let bad = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"c2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:failed:0"]}"#,
+        )
+        .unwrap();
+        let other = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"c3","hostname":"other","tags":["holo","run:20261218T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}"#,
+        )
+        .unwrap();
+        let groups = repo::group_snapshots(vec![good, app, bad, other]);
+        let filtered = filter_readable_host_runs(groups, "nuc");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].time, "20261220T030000Z");
+    }
+
+    #[test]
+    fn ensure_rclone_on_path_requires_executable_regular_file() {
+        const PROBE_ENV: &str = "HOLO_TEST_REMOTE_RCLONE_PATH";
+        const EXPECT_ENV: &str = "HOLO_TEST_REMOTE_RCLONE_OK";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let expect_ok = std::env::var(EXPECT_ENV).unwrap() == "1";
+            assert_eq!(ensure_rclone_on_path().is_ok(), expect_ok);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (kind, expect_ok) in [
+            ("missing", false),
+            ("dir", false),
+            ("nonexec", false),
+            ("exec", true),
+        ] {
+            let bin_dir = crate::test_support::exec_tempdir();
+            let rclone_path = bin_dir.path().join("rclone");
+            match kind {
+                "dir" => std::fs::create_dir(&rclone_path).unwrap(),
+                "nonexec" => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::write(&rclone_path, "#!/bin/sh\n").unwrap();
+                    std::fs::set_permissions(&rclone_path, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                }
+                "exec" => {
+                    crate::test_support::write_exec_script(&rclone_path, "#!/bin/sh\nexit 0\n");
+                }
+                _ => {}
+            }
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "remote::tests::ensure_rclone_on_path_requires_executable_regular_file",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env("PATH", bin_dir.path())
+                .env(EXPECT_ENV, if expect_ok { "1" } else { "0" })
+                .env(PROBE_ENV, crate::test_support::probe_token())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{kind} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn upload_verify_prune_and_ls_work_end_to_end_with_fake_tools() {
+        const PROBE_ENV: &str = "HOLO_TEST_REMOTE_CMD_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_remote_cmds_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_REMOTE_RESTIC);
+        crate::test_support::write_exec_script(
+            &bin_root.join("rclone"),
+            "#!/bin/sh\nprintf '[a]\\ntype = drive\\n'\n",
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "remote::tests::upload_verify_prune_and_ls_work_end_to_end_with_fake_tools",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", bin_root.join("cache"))
+            .env("RESTIC_PASSWORD", "remote-pw")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("1 app") && stdout.contains("1 run"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("2 apps") && stdout.contains("2 runs"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("local+remote"), "{stdout}");
+        assert!(stdout.contains("\"total_bytes\""), "{stdout}");
+    }
+
+    const FAKE_REMOTE_RESTIC: &str = r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+cmd=""
+repo=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-r" ]; then repo="$a"; fi
+  case "$a" in
+    cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
+  esac
+  prev="$a"
+done
+bak="${repo%/repo}"
+if [ -n "$bak" ] && [ -d "$bak" ]; then
+  printf '%s\n' "$cmd" >> "$bak/ops.log"
+fi
+case "$cmd" in
+  cat) printf '{"version":2,"id":"id-rem"}\n'; exit 0 ;;
+  check|unlock|cache|forget|copy|list) exit 0 ;;
+  prune)
+    printf 'to repack: 0 blobs / 0 B\ntotal prune: 1 blobs / 4.000 KiB\nremaining: 10 blobs / 1.000 MiB\n'
+    exit 0
+    ;;
+  stats) printf '{"total_size":2048}\n'; exit 0 ;;
+  dump)
+    t="20261220T030000Z"
+    is_manifest=0
+    for a in "$@"; do
+      if [ "$a" = "rc2" ]; then t="20261219T030000Z"; fi
+      if [ "$a" = "/manifest.toml" ]; then is_manifest=1; fi
+    done
+    if [ "$is_manifest" = "0" ]; then exit 1; fi
+    printf 'format = 2\nversion = "0.32.0"\ntime = "%s"\nhost = "nuc"\ndata_dir = "/data"\ndefault_stacks_dir = true\nuid = 1000\ngid = 1000\nstacks = []\n\n[[archives]]\nkind = "config"\nname = "holo"\nmode = "live"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = "complete"\n' "$t"
+    exit 0
+    ;;
+  snapshots)
+    case "$repo" in
+      rclone:*)
+        printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"rc2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+      *)
+        printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exit 1
+"#;
+
+    fn run_remote_cmds_probe(root: &std::path::Path) {
+        let bak = root.join("bak");
+        std::fs::create_dir_all(bak.join("repo")).unwrap();
+        std::fs::write(bak.join("repo/config"), "{}").unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |k| match k {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("1".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("nuc".to_owned()),
+            "HOLO_BACKUP_RETENTION" => Some("last 1".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let direct_cfg = Config::load_from(root.join("direct.toml"), |k| match k {
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("0".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("nuc".to_owned()),
+            "HOLO_BACKUP_RETENTION" => Some("last 1".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            verify_cmd(&cfg, false, None, false, None).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            verify_cmd(&cfg, true, Some("nuc"), true, None).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            prune_cmd(&cfg, false, "5%", true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!state::is_prune_pending(&cfg, false));
+        assert_eq!(
+            prune_cmd(&cfg, false, "5%", false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!state::is_prune_pending(&cfg, false));
+
+        verify_remote_ls_and_upload(&cfg, &direct_cfg);
+    }
+
+    fn verify_remote_ls_and_upload(cfg: &Config, direct_cfg: &Config) {
+        assert_eq!(
+            ls_cmd(cfg, false, None, false, false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            ls_cmd(cfg, false, None, true, false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            ls_cmd(cfg, false, None, true, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        // Exercise singular/plural and stored/unstored formatting in write_ls_output.
+        let one_row = vec![LsRow {
+            name: "20261220T030000Z".into(),
+            place: "local",
+            state: "complete".into(),
+            apps: 1,
+            bytes: 100,
+            modes: vec!["live".into()],
+        }];
+        write_ls_output(&one_row, false, Some(50), false).unwrap();
+        let two_rows = vec![
+            LsRow {
+                name: "20261220T030000Z".into(),
+                place: "local+remote",
+                state: "complete".into(),
+                apps: 2,
+                bytes: 200,
+                modes: Vec::new(),
+            },
+            LsRow {
+                name: "20261219T030000Z".into(),
+                place: "local",
+                state: "complete".into(),
+                apps: 1,
+                bytes: 100,
+                modes: vec!["live".into()],
+            },
+        ];
+        write_ls_output(&two_rows, true, None, false).unwrap();
+        write_ls_output(&[], false, None, false).unwrap();
+
+        let ((), prune_logs) = crate::test_support::capture_logs(|| {
+            report_prune_result("done\n", true);
+            report_prune_result("done\n", false);
+        });
+        assert!(
+            prune_logs.contains("prune dry run finished"),
+            "{prune_logs}"
+        );
+        assert!(prune_logs.contains("pruned repository"), "{prune_logs}");
+
+        assert_eq!(upload(direct_cfg).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(upload(cfg).unwrap(), ExitCode::SUCCESS);
+        assert_remote_ops_log(cfg);
+    }
+
+    fn assert_remote_ops_log(cfg: &Config) {
+        let ops = std::fs::read_to_string(cfg.backup_dir().unwrap().join("ops.log")).unwrap();
+        for expected in ["check", "prune"] {
+            assert!(
+                ops.lines().any(|line| line == expected),
+                "missing {expected} in:\n{ops}"
+            );
+        }
+    }
 }

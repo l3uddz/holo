@@ -395,6 +395,55 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Captures all `tracing` event messages emitted while `operation` runs.
+    /// Use inside a `--test-threads=1` probe process when other unit tests may
+    /// execute the same callsites concurrently without a subscriber.
+    pub(crate) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+        use std::fmt::{self, Write as _};
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Msg(String);
+        impl Visit for Msg {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if field.name() == "message" {
+                    let _ = write!(self.0, "{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "message" {
+                    self.0.push_str(value);
+                }
+            }
+        }
+        struct Collect(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for Collect {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut msg = Msg(String::new());
+                event.record(&mut msg);
+                self.0.lock().unwrap().push(msg.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sub = Collect(Arc::clone(&lines));
+        let value = tracing::subscriber::with_default(sub, operation);
+        let text = lines.lock().unwrap().join("\n");
+        (value, text)
+    }
+
     /// Writes an executable shell script at `path` inside a short-lived child
     /// process and reaps it before returning, so no sibling test thread can
     /// inherit an open write descriptor and hit `ETXTBSY`.
