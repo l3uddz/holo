@@ -956,3 +956,480 @@ fn preview_mode(config: &Config, password: &str, host: &Host, live: bool) -> boo
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(debug_assertions)]
+    use std::fs;
+
+    use super::*;
+    use crate::manifest::{Archive, Kind};
+
+    #[test]
+    fn validate_policy_unique_time_skipped_and_pure_helpers_cover_boundaries() {
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let mk_cfg = |name: &str, vars: &[(&str, &str)]| {
+            Config::load_from(root.join(name), |k| {
+                vars.iter()
+                    .find(|(vk, _)| *vk == k)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+            .unwrap()
+        };
+        let mk_args = |scheduled| CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: false,
+            dry_run: false,
+            scheduled,
+        };
+
+        let no_remote_zero = mk_cfg("c1.toml", &[("HOLO_BACKUP_KEEP_LOCAL", "0")]);
+        assert!(
+            Create {
+                config: &no_remote_zero,
+                version: "0.32.0",
+                args: &mk_args(false),
+            }
+            .validate_policy()
+            .is_err()
+        );
+        let with_remote_zero = mk_cfg(
+            "c2.toml",
+            &[
+                ("HOLO_BACKUP_KEEP_LOCAL", "0"),
+                ("HOLO_BACKUP_REMOTE", "r2:bucket"),
+            ],
+        );
+        Create {
+            config: &with_remote_zero,
+            version: "0.32.0",
+            args: &mk_args(true),
+        }
+        .validate_policy()
+        .unwrap();
+
+        let group = GroupedRun {
+            host: "nuc".into(),
+            time: "20261220T030000Z".into(),
+            config: None,
+            config_tags: None,
+            extra_configs: Vec::new(),
+            pending_configs: Vec::new(),
+            apps: Vec::new(),
+        };
+        assert!(
+            ensure_unique_run_time(std::slice::from_ref(&group), "nuc", "20261220T030000Z")
+                .is_err()
+        );
+        ensure_unique_run_time(&[group], "nuc", "20261220T030001Z").unwrap();
+
+        let skipped = Skipped {
+            free: 512,
+            minimum: 1024,
+        };
+        assert!(
+            skipped.to_string().contains("512 B free") && skipped.to_string().contains("1.0 KiB")
+        );
+
+        assert_status_and_log_helpers(&with_remote_zero);
+    }
+
+    fn assert_status_and_log_helpers(cfg: &Config) {
+        let mut m = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: PathBuf::from("/data"),
+            stacks_dir: None,
+            default_stacks_dir: false,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: vec![Archive::new(
+                Kind::App,
+                "a".into(),
+                Some("s".into()),
+                "live",
+            )],
+        };
+        assert_eq!(preview_status(&m), ExitCode::SUCCESS);
+        m.archives[0].status = Status::Failed;
+        assert_eq!(preview_status(&m), ExitCode::FAILURE);
+
+        let ((), logs) = crate::test_support::capture_logs(|| {
+            report_kept(&["web".into()]);
+            warn_leftover_local(cfg, None);
+            warn_leftover_local(cfg, Some(Path::new("/tmp/leftover/repo")));
+            note_preview_remote_copy(cfg, "pw", "nuc").unwrap();
+        });
+        assert!(
+            logs.contains("keeping web running")
+                && logs.contains("leftover local")
+                && logs.contains("r2:bucket/nuc/repo"),
+            "{logs}"
+        );
+        assert!(current_holo_exe().unwrap().is_file());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn free_space_preview_mode_and_local_checks_enforce_exact_boundaries() {
+        const PROBE_ENV: &str = "HOLO_TEST_RUN_SPACE_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_space_and_mode_probe();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let mi = bin_root.join("mountinfo");
+        fs::write(
+            &mi,
+            "10 1 0:40 / / rw - btrfs /dev/sda1 rw,user_subvol_rm_allowed\n",
+        )
+        .unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("btrfs"), "#!/bin/sh\nexit 0\n");
+
+        for (free, expect_ok) in [("1048576", "1"), ("1048575", "0")] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "run::tests::free_space_preview_mode_and_local_checks_enforce_exact_boundaries",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env("PATH", &bin_root)
+                .env("HOLO_TEST_FREE_SPACE", free)
+                .env("HOLO_TEST_EXPECT_OK", expect_ok)
+                .env("HOLO_TEST_MOUNTINFO", &mi)
+                .env("HOLO_TEST_SNAPSHOT", "1")
+                .env(PROBE_ENV, crate::test_support::probe_token())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "free={free} stdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_space_and_mode_probe() {
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let expect_ok = std::env::var("HOLO_TEST_EXPECT_OK").unwrap() == "1";
+        let cfg_zero = Config::load_from(root.join("zero.toml"), |k| match k {
+            "HOLO_BACKUP_MIN_FREE" => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        let cfg_min = Config::load_from(root.join("min.toml"), |k| match k {
+            "HOLO_BACKUP_MIN_FREE" => Some("1MiB".into()),
+            _ => None,
+        })
+        .unwrap();
+        let absent_base = root.join("new-bak");
+        check_local_free_space(&cfg_zero, root.as_path()).unwrap();
+        assert!(!preview_local_space(&cfg_zero, "pw", &absent_base).unwrap());
+
+        if expect_ok {
+            check_local_free_space(&cfg_min, root.as_path()).unwrap();
+            let (skipped, logs) = crate::test_support::capture_logs(|| {
+                preview_local_space(&cfg_min, "pw", &absent_base).unwrap()
+            });
+            assert!(!skipped && logs.contains("the run creates it"), "{logs}");
+        } else {
+            let err = check_local_free_space(&cfg_min, root.as_path()).unwrap_err();
+            assert!(err.is::<Skipped>(), "{err:#}");
+            assert!(preview_local_space(&cfg_min, "pw", root.as_path()).unwrap());
+        }
+
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let host = Host::read(&data).unwrap();
+        assert!(!preview_mode(&cfg_min, "pw", &host, true));
+        assert!(preview_mode(&cfg_min, "pw", &host, false));
+    }
+
+    #[cfg(debug_assertions)]
+    const FAKE_MOD_RESTIC: &str = r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+cmd=""
+repo=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-r" ]; then repo="$a"; fi
+  case "$a" in
+    snapshots|dump|backup|tag|forget|prune|unlock|check|cache|cat|init|copy|list|ls) cmd="$a" ;;
+  esac
+  prev="$a"
+done
+case "$XDG_CACHE_HOME" in
+  /*) [ -d "$XDG_CACHE_HOME" ] && printf '%s|%s\n' "$cmd" "$repo" >> "$XDG_CACHE_HOME/restic.log" ;;
+esac
+case "$cmd" in
+  cat) printf '{"version":2,"id":"repo-id-1"}\n'; exit 0 ;;
+  ls)
+    printf '{"message_type":"node","path":"/apps/plex","type":"dir"}\n{"message_type":"node","path":"/apps/plex/db","type":"file","size":10}\n'
+    exit 0
+    ;;
+  init|unlock|forget|prune|check|cache|copy|list) exit 0 ;;
+  backup)
+    printf '{"message_type":"summary","snapshot_id":"cfg-p","data_added_packed":10,"total_bytes_processed":20}\n'
+    exit 0
+    ;;
+  tag)
+    printf '{"message_type":"changed","new_snapshot_id":"cfg-ok"}\n{"message_type":"summary","changed_snapshots":1}\n'
+    exit 0
+    ;;
+  snapshots)
+    if [ -f "$XDG_CACHE_HOME/empty-snaps" ]; then printf '[]\n'; exit 0; fi
+    printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:10","modes:live"]},{"id":"a1","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:app","app:plex","stack:media","mode:live"]},{"id":"o1","hostname":"other","tags":["holo","run:20261218T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+    exit 0
+    ;;
+  dump)
+    /bin/cat "$XDG_CACHE_HOME/prior-manifest.toml"
+    exit 0
+    ;;
+esac
+exit 1
+"#;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn create_dry_run_backup_missing_config_and_verify_work_with_fake_tools() {
+        const PROBE_ENV: &str = "HOLO_TEST_RUN_MOD_E2E_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_mod_e2e_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let cache = bin_root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_MOD_RESTIC);
+        crate::test_support::write_exec_script(
+            &bin_root.join("docker"),
+            "#!/bin/sh\ncase \"$1\" in\n  compose) /bin/cat \"$XDG_CACHE_HOME/compose.json\"; exit 0 ;;\n  image|ps|stop|start|inspect) exit 0 ;;\n  run) /bin/cat > /dev/null; printf '{\"message_type\":\"summary\",\"snapshot_id\":\"s1\",\"data_added_packed\":5,\"total_bytes_processed\":10,\"total_files_processed\":1}\\n'; exit 0 ;;\nesac\nexit 0\n",
+        );
+        crate::test_support::write_exec_script(
+            &bin_root.join("rclone"),
+            "#!/bin/sh\nprintf '[r2]\\ntype = s3\\n'\n",
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "run::tests::create_dry_run_backup_missing_config_and_verify_work_with_fake_tools",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_RUNTIME_DIR", bin_root.join("rt"))
+            .env("RESTIC_PASSWORD", "mod-pw")
+            .env("HOLO_TEST_ALLOW_DYNAMIC_HELPER", "1")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_mod_e2e_probe(root: &Path) {
+        let cache = PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
+        let data = root.join("data");
+        let bak = root.join("bak");
+        let stack = root.join("stacks/media");
+        fs::create_dir_all(data.join("plex")).unwrap();
+        fs::create_dir_all(bak.join("repo")).unwrap();
+        fs::write(bak.join("repo/config"), "{}").unwrap();
+        fs::create_dir_all(stack.join("plex")).unwrap();
+        fs::write(stack.join(".holo-stack"), "").unwrap();
+        fs::write(stack.join("plex/compose.yml"), "services: {}\n").unwrap();
+        fs::write(
+            cache.join("compose.json"),
+            format!(
+                "{{\"services\":{{\"plex\":{{\"volumes\":[{{\"type\":\"bind\",\"source\":\"{}\",\"target\":\"/config\"}}]}}}}}}\n",
+                data.join("plex").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cache.join("prior-manifest.toml"),
+            format!(
+                "format = 2\nversion = \"0.32.0\"\ntime = \"20261219T030000Z\"\nhost = \"nuc\"\ndata_dir = {:?}\ndefault_stacks_dir = false\nuid = 1000\ngid = 1000\n\n[[stacks]]\nname = \"media\"\npath = {:?}\nlabels_unread = false\n\n[[archives]]\nkind = \"config\"\nname = \"holo\"\nmode = \"live\"\nsnapshot_id = \"c1\"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = \"complete\"\n\n[[archives]]\nkind = \"app\"\nname = \"plex\"\nstack = \"media\"\nmode = \"live\"\nsnapshot_id = \"a1\"\ncanonical_id = \"a1\"\nsize = 5\nbytes_read = 10\nfiles = 1\nrules = []\nskipped = []\nstatus = \"complete\"\n",
+                data.display().to_string(),
+                stack.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "hostname = \"nuc\"\ndata_dir = {:?}\nbackup_dir = {:?}\nbackup_keep_local = 1\nbackup_verify_days = 1\n[stacks]\nmedia = {:?}\n",
+                data.display().to_string(),
+                bak.display().to_string(),
+                stack.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(cfg_path, |_| None).unwrap();
+
+        verify_dry_run_and_missing_config(&cfg, &bak, &cache);
+        verify_create_backup_and_scheduled_verify(&cfg, &bak, &cache);
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_dry_run_and_missing_config(cfg: &Config, bak: &Path, cache: &Path) {
+        let dry_args = CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: true,
+            dry_run: true,
+            scheduled: false,
+        };
+        let (code, dry_logs) =
+            crate::test_support::capture_logs(|| create(cfg, "0.32.0", &dry_args).unwrap());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            dry_logs.contains("would remove run 20261219T030000Z")
+                && dry_logs.contains("keeping run 20261218T030000Z: it belongs to host other"),
+            "{dry_logs}"
+        );
+
+        let restic = Restic::prepare(cfg, cache, None, None).unwrap();
+        let target = RepoTarget::Local(bak.join("repo"));
+        let groups = read_local_groups_if_present(&restic, cfg, &target, None).unwrap();
+        assert_eq!(groups.len(), 2);
+
+        let prior = prior_host_state(&restic, cfg, &target, &groups, "nuc", None).unwrap();
+        assert_eq!(
+            (prior.run.as_deref(), prior.stacks, prior.apps),
+            (Some("20261219T030000Z"), true, vec!["plex".to_owned()])
+        );
+
+        // Missing config file triggers missing_config_message on both local and remote cached state.
+        let missing_cfg = Config::load_from(bak.join("absent-config.toml"), |_| None).unwrap();
+        let msg = missing_config_message(&restic, &missing_cfg, &target, &groups, "nuc", None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            msg.contains("holo restore 20261219T030000Z --config"),
+            "{msg}"
+        );
+
+        let remote = RepoTarget::Remote {
+            url: "rclone:r2:bucket/nuc/repo".into(),
+            rclone_path: "r2:bucket/nuc/repo".into(),
+        };
+        state::save_host_healthy(
+            &missing_cfg,
+            "nuc",
+            "20261219T030000Z".into(),
+            true,
+            vec!["plex".into()],
+        );
+        let rmsg = missing_config_message(&restic, &missing_cfg, &remote, &[], "nuc", None)
+            .unwrap()
+            .unwrap();
+        assert!(rmsg.contains("20261219T030000Z"), "{rmsg}");
+        assert_eq!(
+            prior_host_state(&restic, &missing_cfg, &remote, &[], "nuc", None)
+                .unwrap()
+                .run
+                .as_deref(),
+            Some("20261219T030000Z")
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_create_backup_and_scheduled_verify(cfg: &Config, bak: &Path, cache: &Path) {
+        let log_path = cache.join("restic.log");
+        let before = fs::read_to_string(&log_path).unwrap_or_default();
+        fs::write(cache.join("empty-snaps"), "").unwrap();
+        let sched_args = CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: true,
+            dry_run: false,
+            scheduled: true,
+        };
+        assert_eq!(
+            create(cfg, "0.32.0", &sched_args).unwrap(),
+            ExitCode::SUCCESS
+        );
+        fs::remove_file(cache.join("empty-snaps")).unwrap();
+
+        let after = fs::read_to_string(&log_path).unwrap();
+        let added = &after[before.len()..];
+        assert!(
+            added.contains("backup|")
+                && added.contains("tag|")
+                && added.contains("check|")
+                && added.contains("cache|"),
+            "{added}"
+        );
+
+        // Unhealthy prior verify does not panic; remote-only create saves host healthy state.
+        let remote_cfg = Config::load_from(bak.join("rem.toml"), |k| match k {
+            "HOLO_DATA_DIR" => Some(cfg.data_dir().display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("0".into()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".into()),
+            "HOLO_HOSTNAME" => Some("nuc".into()),
+            _ => None,
+        })
+        .unwrap();
+        let restic = Restic::prepare(&remote_cfg, cache, None, None).unwrap();
+        let target = RepoTarget::Remote {
+            url: "rclone:r2:bucket/nuc/repo".into(),
+            rclone_path: "r2:bucket/nuc/repo".into(),
+        };
+        let interrupt = Interrupt::new(&remote_cfg).unwrap();
+        let req = Create {
+            config: &remote_cfg,
+            version: "0.32.0",
+            args: &sched_args,
+        };
+        let mut manifest = Manifest::new(&remote_cfg, "0.32.0", "20261221T030000Z".into()).unwrap();
+        manifest.archives.push(Archive::new(
+            Kind::App,
+            "plex".into(),
+            Some("media".into()),
+            "live",
+        ));
+        let outcome = Ok(backup_run::RunOutcome {
+            manifest,
+            app_failed: false,
+            had_failed_or_rewritten: false,
+        });
+        assert_eq!(
+            req.finish_backup_outcome(&target, &restic, None, false, outcome, &interrupt, None)
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let saved = state::read_host(&remote_cfg, "nuc");
+        assert_eq!(
+            (saved.run.as_deref(), saved.apps),
+            (Some("20261221T030000Z"), vec!["plex".to_owned()])
+        );
+    }
+}

@@ -1999,4 +1999,745 @@ mod tests {
             "app `nope` was not in run 20261224T202559Z"
         );
     }
+
+    #[test]
+    fn resolve_repo_host_select_registered_and_small_helpers_cover_branches() {
+        use crate::repo::{ConfigSummaryTags, RunState};
+        use crate::restic::Snapshot;
+
+        let mk_group = |host: &str| GroupedRun {
+            host: host.into(),
+            time: "20261220T030000Z".into(),
+            config: Some(Snapshot {
+                id: "c1".into(),
+                original: None,
+                hostname: host.into(),
+                tags: Vec::new(),
+                summary: None,
+            }),
+            config_tags: Some(ConfigSummaryTags {
+                state: RunState::Complete,
+                apps_total: 0,
+                complete_apps: 0,
+                logical_bytes: 0,
+                modes: Vec::new(),
+            }),
+            extra_configs: Vec::new(),
+            pending_configs: Vec::new(),
+            apps: Vec::new(),
+        };
+        let target = RepoTarget::Local(PathBuf::from("/bak/repo"));
+        assert_eq!(
+            resolve_repo_host(&target, &[mk_group("nuc")], None).unwrap(),
+            "nuc"
+        );
+        assert_eq!(
+            resolve_repo_host(&target, &[], Some("explicit")).unwrap(),
+            "explicit"
+        );
+        assert!(resolve_repo_host(&target, &[], None).is_err());
+        assert!(resolve_repo_host(&target, &[mk_group("a"), mk_group("b")], None).is_err());
+
+        assert_select_and_nocow_helpers();
+        assert_finish_exchange_leftovers_and_hints();
+    }
+
+    fn assert_select_and_nocow_helpers() {
+        let mut failed_app = Archive::new(Kind::App, "radarr".into(), Some("media".into()), "live");
+        failed_app.status = Status::Failed;
+        let ok_app = Archive::new(Kind::App, "plex".into(), Some("media".into()), "live");
+        let manifest = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: PathBuf::from("/data"),
+            stacks_dir: None,
+            default_stacks_dir: false,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: vec![
+                Archive::new(Kind::Config, "holo".into(), None, "live"),
+                ok_app,
+                failed_app,
+            ],
+        };
+        let scope = MissingHintScope {
+            host: "nuc",
+            run_time: "20261220T030000Z",
+            rejected_runs: &BTreeSet::new(),
+        };
+        let (all_ok, had_failed) = select(&manifest, &[], &[], &scope).unwrap();
+        assert_eq!(
+            (all_ok.len(), all_ok[0].name.as_str(), had_failed),
+            (1, "plex", true)
+        );
+
+        let (explicit, exp_failed) =
+            select(&manifest, &["media/plex".into()], &[], &scope).unwrap();
+        assert_eq!((explicit.len(), exp_failed), (1, false));
+        assert!(select(&manifest, &["other/plex".into()], &[], &scope).is_err());
+        assert!(select(&manifest, &["radarr".into()], &[], &scope).is_err());
+
+        let mut dirs = vec![PathBuf::from("a/b"), PathBuf::from("c"), PathBuf::from("a")];
+        prune_relative_dirs(&mut dirs);
+        assert_eq!(dirs, vec![PathBuf::from("a"), PathBuf::from("c")]);
+        let mut with_dot = vec![PathBuf::from("db"), PathBuf::from(".")];
+        prune_relative_dirs(&mut with_dot);
+        assert_eq!(with_dot, vec![PathBuf::from(".")]);
+
+        let mut by_app = BTreeMap::new();
+        let svc = holo_docker_core::view::ComposeService {
+            name: "plex".into(),
+            backup_labels: BTreeMap::new(),
+            binds: Vec::new(),
+            volumes: Vec::new(),
+            nocow_label: Some("/config/db".into()),
+            mounts: vec![nocow::Mount {
+                target: PathBuf::from("/config/db"),
+                kind: nocow::MountKind::Bind {
+                    source: PathBuf::from("/data/plex/db"),
+                    read_only: false,
+                },
+            }],
+        };
+        collect_service_nocow(&svc, Path::new("/data"), Path::new("/data"), &mut by_app);
+        assert_eq!(by_app.get("plex"), Some(&vec![PathBuf::from("db")]));
+    }
+
+    fn assert_finish_exchange_leftovers_and_hints() {
+        assert!(finish_exchange(Ok(()), Ok(())).is_ok());
+        assert!(finish_exchange(Err(anyhow::anyhow!("ex")), Ok(())).is_err());
+        let (res1, logs1) = crate::test_support::capture_logs(|| {
+            finish_exchange(Err(anyhow::anyhow!("ex")), Err(anyhow::anyhow!("st")))
+        });
+        assert!(
+            res1.is_err() && logs1.contains("exchange app folders failed"),
+            "{logs1}"
+        );
+        let (res2, logs2) = crate::test_support::capture_logs(|| {
+            finish_exchange(Err(Cancelled.into()), Err(anyhow::anyhow!("st")))
+        });
+        assert!(
+            res2.is_err() && !logs2.contains("exchange app folders failed"),
+            "{logs2}"
+        );
+
+        assert_eq!(
+            (
+                leftover_note(".a.replaced-1").unwrap().contains("old data"),
+                leftover_note(".a.restore-1")
+                    .unwrap()
+                    .contains("interrupted"),
+                leftover_note(".a.nocow-old-1").unwrap().contains("nocow"),
+                leftover_note(".other").is_none(),
+            ),
+            (true, true, true, true)
+        );
+
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("data");
+        leftovers(&data).unwrap();
+        prepare_data(&data).unwrap();
+        fs::create_dir(data.join(".plex.replaced-1")).unwrap();
+        fs::create_dir(data.join("plex.replaced-1")).unwrap();
+        fs::write(data.join(".file.replaced-1"), "").unwrap();
+        let ((), lo_logs) = crate::test_support::capture_logs(|| leftovers(&data).unwrap());
+        assert!(
+            lo_logs.contains(".plex.replaced-1")
+                && !lo_logs.contains("data/plex.replaced-1")
+                && !lo_logs.contains(".file.replaced-1"),
+            "{lo_logs}"
+        );
+        assert!(leftovers(&data.join(".file.replaced-1")).is_err());
+
+        assert_seed_dir_and_plan_space_boundaries(&root);
+    }
+
+    fn assert_seed_dir_and_plan_space_boundaries(root: &Path) {
+        let nodes = vec![RawLsNode {
+            raw_rel: b"db.bin".to_vec(),
+            kind: "file".into(),
+            size: 12,
+        }];
+        assert!(
+            prepare_seed_dir(false, Some(&nodes), &[])
+                .unwrap()
+                .is_none()
+        );
+        let seed_dir = prepare_seed_dir(true, Some(&nodes), &[]).unwrap().unwrap();
+        assert!(seed_dir.path().exists());
+
+        let data = root.join("d-live");
+        let other_data = root.join("d-other");
+        let stack = root.join("stack");
+        fs::create_dir_all(data.join("a1")).unwrap();
+        fs::create_dir_all(stack.join("a1")).unwrap();
+        fs::write(stack.join("a1/compose.yml"), "services: {}\n").unwrap();
+        let cfg_path = root.join("c.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "data_dir = {:?}\n[stacks]\napps = {:?}\n",
+                data.display().to_string(),
+                stack.display().to_string()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(cfg_path, |_| None).unwrap();
+        assert_eq!(
+            registered(&cfg).unwrap(),
+            ["a1".to_owned()].into_iter().collect()
+        );
+
+        // Non-NotFound parent error in add_config_path.
+        let reg = root.join("reg-file");
+        fs::write(&reg, "").unwrap();
+        let mut paths = Vec::new();
+        assert!(add_config_path(&mut paths, &reg.join("sub/config.toml")).is_err());
+
+        let mk_app = |name: &str, bytes: u64| AppRestore {
+            name: name.into(),
+            snap_id: "s1".into(),
+            bytes,
+            paths: Paths::new(&data, name, "20261220T030000Z"),
+            seed_eligible: false,
+            nodes: None,
+        };
+        assert_eq!(
+            plan_space(
+                &[mk_app("a1", 100)],
+                SpaceCheckScope {
+                    data: &data,
+                    current: &cfg,
+                    with_config: false,
+                    on_btrfs: false,
+                    free: 100,
+                }
+            )
+            .unwrap(),
+            SpacePlan::Fits
+        );
+        // Boundary: a1 has live & bytes == free (not oversized), a2 has no live & bytes == free + 1 (oversized).
+        let sf = plan_space(
+            &[mk_app("a1", 100), mk_app("a2", 101)],
+            SpaceCheckScope {
+                data: &other_data,
+                current: &cfg,
+                with_config: false,
+                on_btrfs: false,
+                free: 100,
+            },
+        )
+        .unwrap();
+        match sf {
+            SpacePlan::Shortfall(s) => {
+                assert_eq!(
+                    (
+                        s.any_live,
+                        s.needs_config_first,
+                        s.oversized.len(),
+                        s.oversized[0].name.as_str()
+                    ),
+                    (true, true, 1, "a2")
+                );
+            }
+            other => panic!("expected shortfall, got {other:?}"),
+        }
+
+        // print_hint covers Deploy, Start (active + empty), and None.
+        let ((), h_logs) = crate::test_support::capture_logs(|| {
+            print_hint(&cfg, None);
+            print_hint(&cfg, Some(Hint::Deploy));
+            print_hint(&cfg, Some(Hint::Start(vec!["a1".into()])));
+            print_hint(&cfg, Some(Hint::Start(vec!["missing".into()])));
+        });
+        assert!(
+            h_logs.contains("holo docker up` when ready")
+                && h_logs.contains("holo docker up apps` to start a1"),
+            "{h_logs}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn paths_check_has_btrfs_and_resolve_restore_nocow_work_in_isolated_probe() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTORE_MOUNT_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_restore_mount_probe();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let root = bin_root.join("work");
+        let data = root.join("data");
+        fs::create_dir_all(data.join("mounted")).unwrap();
+        fs::create_dir_all(data.join("parent/child")).unwrap();
+        fs::create_dir_all(data.join("btrfs-child")).unwrap();
+        let mi = root.join("mountinfo");
+        fs::write(
+            &mi,
+            format!(
+                "10 1 0:40 / / rw - ext4 /dev/sda1 rw\n\
+                 11 10 0:41 / {} rw - ext4 /dev/sda2 rw\n\
+                 12 10 0:42 / {} rw - ext4 /dev/sda3 rw\n\
+                 13 10 0:43 / {} rw - btrfs /dev/sda4 rw\n",
+                data.join("mounted").display(),
+                data.join("parent/child").display(),
+                data.join("btrfs-child").display(),
+            ),
+        )
+        .unwrap();
+        crate::test_support::write_exec_script(
+            &bin_root.join("docker"),
+            &format!(
+                "#!/bin/sh\nprintf '{{\"services\":{{\"plex\":{{\"labels\":{{\"holo.btrfs.nocow\":\"/config/db\"}},\"volumes\":[{{\"type\":\"bind\",\"source\":\"{}/plex/db\",\"target\":\"/config/db\"}}]}}}}}}\\n'\nexit 0\n",
+                data.display()
+            ),
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "restore::tests::paths_check_has_btrfs_and_resolve_restore_nocow_work_in_isolated_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("HOLO_TEST_ROOT", &root)
+            .env("HOLO_TEST_MOUNTINFO", &mi)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_restore_mount_probe() {
+        let root = PathBuf::from(std::env::var_os("HOLO_TEST_ROOT").unwrap());
+        let data = root.join("data");
+        let host = Host::read(&data).unwrap();
+        Paths::new(&data, "fresh", "T1").check(&host).unwrap();
+        assert!(Paths::new(&data, "mounted", "T1").check(&host).is_err());
+        assert!(Paths::new(&data, "parent", "T1").check(&host).is_err());
+        let existing_wrap = Paths::new(&data, "fresh", "T2");
+        fs::create_dir(&existing_wrap.wrap).unwrap();
+        assert!(existing_wrap.check(&host).is_err());
+
+        assert!(has_btrfs_for_restore(&data));
+        assert!(!has_btrfs_for_restore(&root.join("other/missing")));
+
+        let stack = root.join("stacks/media");
+        fs::create_dir_all(stack.join("plex")).unwrap();
+        fs::write(stack.join(".holo-stack"), "").unwrap();
+        fs::write(stack.join("plex/compose.yml"), "services: {}\n").unwrap();
+        let cfg_path = root.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "data_dir = {:?}\n[stacks]\nmedia = {:?}\n",
+                data.display().to_string(),
+                stack.display().to_string()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(cfg_path, |_| None).unwrap();
+        let interrupt = Interrupt::new(&cfg).unwrap();
+        assert!(
+            resolve_restore_nocow(&cfg, &data, &[], &interrupt)
+                .unwrap()
+                .is_empty()
+        );
+        let app = AppRestore {
+            name: "plex".into(),
+            snap_id: "s1".into(),
+            bytes: 10,
+            paths: Paths::new(&data, "plex", "T1"),
+            seed_eligible: false,
+            nodes: None,
+        };
+        let resolved = resolve_restore_nocow(&cfg, &data, &[app], &interrupt).unwrap();
+        assert_eq!(resolved.get("plex"), Some(&vec![PathBuf::from("db")]));
+    }
+
+    const FAKE_RESTORE_RESTIC: &str = r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+cmd=""
+target=""
+snap=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--target" ]; then target="$a"; fi
+  case "$a" in
+    snapshots|dump|ls|restore|cat) cmd="$a" ;;
+  esac
+  if [ "$cmd" = "ls" ] && [ "$a" != "ls" ] && [ "$a" != "--json" ] && [ "$a" != "--no-cache" ] && [ "$a" != "--no-lock" ] && [ "$prev" != "-r" ] && [ "$prev" != "--password-file" ]; then
+    snap="$a"
+  fi
+  prev="$a"
+done
+case "$cmd" in
+  cat)
+    printf '{"nodes":[{"name":"plex","type":"dir"}]}\n'
+    exit 0
+    ;;
+  snapshots)
+    printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:100","modes:live"]},{"id":"a1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:plex","stack:media","mode:live"]}]\n'
+    exit 0
+    ;;
+  ls)
+    if [ "$snap" = "c1" ]; then
+      printf '{"message_type":"node","path":"/config/config.toml","type":"file"}\n{"message_type":"node","path":"/config/env.toml","type":"file"}\n'
+    elif [ -f "$XDG_CACHE_HOME/bad-root" ]; then
+      printf '{"message_type":"node","path":"/other/file","type":"file"}\n'
+    else
+      printf '{"message_type":"node","path":"/apps/plex","type":"dir"}\n{"message_type":"node","path":"/apps/plex/db.bin","type":"file","size":100}\n'
+    fi
+    exit 0
+    ;;
+  dump)
+    for a in "$@"; do
+      if [ "$a" = "/config/env.toml" ]; then
+        printf 'SECRET = "arch-secret"\n'
+        exit 0
+      fi
+    done
+    /bin/cat "$XDG_CACHE_HOME/manifest.toml"
+    exit 0
+    ;;
+  restore)
+    /bin/mkdir -p "$target/config" "$target/stacks/0/plex"
+    /bin/cat "$XDG_CACHE_HOME/manifest.toml" > "$target/manifest.toml"
+    /bin/cat "$XDG_CACHE_HOME/archived-config.toml" > "$target/config/config.toml"
+    printf 'SECRET = "arch-secret"\n' > "$target/config/env.toml"
+    printf 'services:\n  plex:\n    image: busybox\n' > "$target/stacks/0/plex/compose.yml"
+    exit 0
+    ;;
+esac
+exit 1
+"#;
+
+    const FAKE_RESTORE_DOCKER: &str = r#"#!/bin/sh
+case "$XDG_CACHE_HOME" in
+  /*) [ -d "$XDG_CACHE_HOME" ] && printf '%s %s\n' "$1" "$2" >> "$XDG_CACHE_HOME/docker.log" ;;
+esac
+case "$1" in
+  image) exit 0 ;;
+  ps)
+    if [ -f "$XDG_CACHE_HOME/running" ]; then printf 'aa11\n'; fi
+    exit 0
+    ;;
+  inspect)
+    /bin/cat "$XDG_CACHE_HOME/inspect.json" 2>/dev/null || true
+    exit 0
+    ;;
+  stop)
+    if [ -f "$XDG_CACHE_HOME/stop-fail" ]; then printf 'stop boom\n' >&2; exit 1; fi
+    exit 0
+    ;;
+  start) exit 0 ;;
+  run)
+    if [ "$2" = "--rm" ]; then
+      # Drain stdin for restic-restore helper; check subcommand in last args.
+      case "$*" in
+        *"restic-restore"*)
+          /bin/cat > "$XDG_CACHE_HOME/restore-payload.json"
+          if [ -f "$XDG_CACHE_HOME/shortfall" ]; then
+            printf '{"holo_event":"space_shortfall","estimated":200,"reserve":10,"free":50}\n'
+            exit 42
+          fi
+          if [ -f "$XDG_CACHE_HOME/reused" ]; then
+            printf '{"message_type":"summary","bytes_restored":10,"bytes_skipped":90}\n'
+          else
+            printf '{"message_type":"summary","bytes_restored":100,"bytes_skipped":0}\n'
+          fi
+          exit 0
+          ;;
+        *"exchange"*)
+          printf 'exchange\n' >> "$XDG_CACHE_HOME/helper-ops.log"
+          exit 0
+          ;;
+        *"remove"*)
+          last=""
+          for a in "$@"; do last="$a"; done
+          printf 'remove:%s\n' "$last" >> "$XDG_CACHE_HOME/helper-ops.log"
+          exit 0
+          ;;
+      esac
+    fi
+    exit 0
+    ;;
+esac
+exit 1
+"#;
+
+    #[test]
+    fn restore_run_plan_preview_and_execute_work_end_to_end_with_fake_tools() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTORE_E2E_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_restore_e2e_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let cache = bin_root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_RESTORE_RESTIC);
+        crate::test_support::write_exec_script(&bin_root.join("docker"), FAKE_RESTORE_DOCKER);
+        crate::test_support::write_exec_script(
+            &bin_root.join("rclone"),
+            "#!/bin/sh\n/bin/cat > /dev/null\nexit 0\n",
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "restore::tests::restore_run_plan_preview_and_execute_work_end_to_end_with_fake_tools",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_CONFIG_HOME", bin_root.join("xdg-cfg"))
+            .env("XDG_RUNTIME_DIR", bin_root.join("rt"))
+            .env("RESTIC_PASSWORD", "res-pw")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_restore_e2e_probe(root: &Path) {
+        let cache = PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
+        let xdg_cfg = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+        let data = root.join("data");
+        let bak = root.join("bak");
+        let stack = root.join("stacks/media");
+        fs::create_dir_all(data.join("plex")).unwrap();
+        fs::create_dir_all(bak.join("repo")).unwrap();
+        fs::write(bak.join("repo/config"), "{}").unwrap();
+        fs::create_dir_all(stack.join("plex")).unwrap();
+        fs::write(stack.join("plex/compose.yml"), "services: {}\n").unwrap();
+
+        let cfg_path = xdg_cfg.join("holo/config.toml");
+        let archived_cfg = format!(
+            "hostname = \"nuc\"\ndata_dir = {:?}\nbackup_dir = {:?}\nuid = \"1000\"\ngid = \"1000\"\n[stacks]\nmedia = {:?}\n",
+            data.display().to_string(),
+            bak.display().to_string(),
+            stack.display().to_string(),
+        );
+        fs::write(cache.join("archived-config.toml"), &archived_cfg).unwrap();
+        fs::write(
+            cache.join("manifest.toml"),
+            format!(
+                "format = 2\nversion = \"0.32.0\"\ntime = \"20261220T030000Z\"\nhost = \"nuc\"\ndata_dir = {:?}\ndefault_stacks_dir = false\nuid = 999\ngid = 999\n\n[[stacks]]\nname = \"media\"\npath = {:?}\nlabels_unread = false\n\n[[archives]]\nkind = \"config\"\nname = \"holo\"\nmode = \"live\"\nsnapshot_id = \"c1\"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = \"complete\"\n\n[[archives]]\nkind = \"app\"\nname = \"plex\"\nstack = \"media\"\nmode = \"live\"\nsnapshot_id = \"a1\"\ncanonical_id = \"a1\"\nsize = 50\nbytes_read = 100\nfiles = 1\nrules = []\nskipped = []\nstatus = \"complete\"\n",
+                data.display().to_string(),
+                stack.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(cfg_path, |k| match k {
+            "HOLO_DATA_DIR" => Some(data.display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_HOSTNAME" => Some("nuc".into()),
+            _ => None,
+        })
+        .unwrap();
+
+        verify_restore_cli_config_and_preview(&cfg, &bak, &data, &cache);
+        verify_restore_context_execute(&cfg, &bak, &data, &cache);
+    }
+
+    fn verify_restore_cli_config_and_preview(cfg: &Config, bak: &Path, data: &Path, cache: &Path) {
+        let mk_args = |config_only: bool, dry: bool, repo: Option<PathBuf>| RestoreArgs {
+            run: "latest".into(),
+            addresses: Vec::new(),
+            scope: Scope {
+                apps: !config_only,
+                config: config_only,
+            },
+            source: Source {
+                remote: false,
+                host: None,
+                repo,
+            },
+            overwrite_config: true,
+            discard_old: false,
+            dry_run: dry,
+        };
+        assert_eq!(
+            run(&mk_args(true, true, None), cfg).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(&mk_args(true, false, None), cfg).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(&mk_args(true, true, Some(bak.join("repo"))), cfg).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let restic = Restic::prepare(cfg, cache, None, None).unwrap();
+        let interrupt = Interrupt::new(cfg).unwrap();
+        let reloaded = Config::load_from(cfg.path().to_path_buf(), |k| match k {
+            "HOLO_DATA_DIR" => Some(data.display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_HOSTNAME" => Some("nuc".into()),
+            _ => None,
+        })
+        .unwrap();
+        let args_apps = mk_args(false, true, None);
+        let loaded = load_restore_run(&args_apps, &reloaded, &restic, Some(&interrupt)).unwrap();
+        assert_eq!(
+            load_archived_secrets(
+                &restic,
+                &reloaded,
+                &loaded.target,
+                &loaded.group,
+                Some(&interrupt)
+            )
+            .unwrap(),
+            vec!["arch-secret".to_owned()]
+        );
+
+        let remap = Remap {
+            from: Owner { uid: 999, gid: 999 },
+            to: Owner::current(&reloaded),
+        };
+        let mut plan = Plan::build(
+            &args_apps,
+            &reloaded,
+            &restic,
+            &loaded,
+            remap,
+            Some(&interrupt),
+        )
+        .unwrap();
+        plan.check_space_apply().unwrap();
+        plan.check_space_dry_run().unwrap();
+        assert_eq!(plan.status(), ExitCode::SUCCESS);
+        plan.apps[0].seed_eligible = true;
+        plan.preload_seed_nodes(&reloaded, &restic, &loaded.target, &interrupt)
+            .unwrap();
+        assert!(plan.apps[0].nodes.is_some());
+
+        fs::write(cache.join("running"), "").unwrap();
+        fs::write(
+            cache.join("inspect.json"),
+            format!(
+                "\"aa11\" \"/plex\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"RW\":true}}] \"bridge\" null false false\n",
+                data.join("plex").display()
+            ),
+        )
+        .unwrap();
+        let ((), prev_logs) = crate::test_support::capture_logs(|| {
+            plan.preview(&reloaded, false, &interrupt).unwrap();
+            plan.preview(&reloaded, true, &interrupt).unwrap();
+        });
+        assert!(
+            prev_logs.contains("move the old app folder")
+                && prev_logs.contains("discard the old app folder")
+                && prev_logs.contains("stop container plex"),
+            "{prev_logs}"
+        );
+        fs::remove_file(cache.join("running")).unwrap();
+
+        fs::write(cache.join("bad-root"), "").unwrap();
+        assert!(
+            load_verified_app_nodes(&restic, &reloaded, &loaded.target, "plex", "a1", None)
+                .is_err()
+        );
+        fs::remove_file(cache.join("bad-root")).unwrap();
+    }
+
+    fn verify_restore_context_execute(cfg: &Config, bak: &Path, data: &Path, cache: &Path) {
+        let restic = Restic::prepare(cfg, cache, None, None).unwrap();
+        let interrupt = Interrupt::new(cfg).unwrap();
+        let target = RepoTarget::Local(bak.join("repo"));
+        let mut nocow = BTreeMap::new();
+        nocow.insert("plex".to_owned(), vec![PathBuf::from("db")]);
+        let ctx = RestoreContext {
+            config: cfg,
+            post_config: None,
+            restic: &restic,
+            target: &target,
+            data,
+            remap: Remap {
+                from: Owner { uid: 999, gid: 999 },
+                to: Owner::current(cfg),
+            },
+            discard: true,
+            check_delta_space: true,
+            nocow_by_app: &nocow,
+            interrupt: &interrupt,
+        };
+        assert_eq!(ctx.execute(Vec::new()).unwrap(), Vec::<String>::new());
+
+        let mk_app = |time: &str, seed: bool| AppRestore {
+            name: "plex".into(),
+            snap_id: "a1".into(),
+            bytes: 100,
+            paths: Paths::new(data, "plex", time),
+            seed_eligible: seed,
+            nodes: None,
+        };
+        fs::write(cache.join("reused"), "").unwrap();
+        let (idle, reuse_logs) =
+            crate::test_support::capture_logs(|| ctx.execute(vec![mk_app("T1", true)]).unwrap());
+        fs::remove_file(cache.join("reused")).unwrap();
+        let payload = fs::read_to_string(cache.join("restore-payload.json")).unwrap();
+        assert!(
+            idle == ["plex"]
+                && reuse_logs.contains("reused 90 B from live folder")
+                && payload.contains("\"check_delta_space\":true"),
+            "idle={idle:?}\nlogs={reuse_logs}\npayload={payload}"
+        );
+
+        // Running container restarted -> idle is empty; bytes_skipped == 0 does not log reuse.
+        fs::write(cache.join("running"), "").unwrap();
+        let (idle2, plain_logs) =
+            crate::test_support::capture_logs(|| ctx.execute(vec![mk_app("T2", false)]).unwrap());
+        assert!(
+            idle2.is_empty() && !plain_logs.contains("reused "),
+            "idle2={idle2:?}\nlogs={plain_logs}"
+        );
+
+        // Stop failure runs remove-cleanup on wrap dir; SpaceShortfall cleans up and returns Err.
+        fs::write(cache.join("stop-fail"), "").unwrap();
+        assert!(ctx.execute(vec![mk_app("T3", false)]).is_err());
+        fs::remove_file(cache.join("stop-fail")).unwrap();
+        fs::remove_file(cache.join("running")).unwrap();
+
+        fs::write(cache.join("shortfall"), "").unwrap();
+        let sf_wrap = Paths::new(data, "plex", "T4").wrap;
+        fs::create_dir(&sf_wrap).unwrap();
+        assert!(ctx.execute(vec![mk_app("T4", true)]).is_err());
+        fs::remove_file(cache.join("shortfall")).unwrap();
+        let ops = fs::read_to_string(cache.join("helper-ops.log")).unwrap();
+        assert!(
+            ops.contains("exchange\n")
+                && ops.contains(".plex.replaced-T1")
+                && ops.contains(".plex.restore-T3")
+                && ops.contains(".plex.restore-T4"),
+            "{ops}"
+        );
+    }
 }
