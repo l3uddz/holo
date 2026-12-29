@@ -1262,13 +1262,12 @@ mod tests {
             Some(&state),
             Duration::from_secs(5),
         );
+        let elapsed = started.elapsed();
         trigger.join().unwrap();
         assert!(!ok);
         assert!(
-            started.elapsed() >= Duration::from_millis(60)
-                && started.elapsed() < Duration::from_secs(1),
-            "stalled docker kill waited {:?}",
-            started.elapsed()
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_secs(1),
+            "stalled docker kill waited {elapsed:?}"
         );
 
         // With an active helper present, `dropping` alone must NOT abort early.

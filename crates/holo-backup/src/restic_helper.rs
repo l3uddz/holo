@@ -1485,12 +1485,13 @@ exit 1
             watcher_flag.store(true, Ordering::Release);
         });
         test_pause_if_requested("seed", &seed_flag).unwrap();
+        let flag_on_return = seed_flag.load(Ordering::Acquire);
         watcher.join().unwrap();
         assert!(
             saw_ready.load(Ordering::Acquire),
             "pause hook never wrote ready file"
         );
-        assert!(seed_flag.load(Ordering::Acquire));
+        assert!(flag_on_return, "pause hook returned before flag was set");
         assert_eq!(std::fs::read_to_string(&ready_path).unwrap(), "seed");
 
         assert!(test_chmod_seeded_file(&root, "plex").is_err());
