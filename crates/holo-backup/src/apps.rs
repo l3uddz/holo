@@ -718,14 +718,20 @@ mod tests {
     #[test]
     fn plan_load_and_resolve_discover_stacks_apply_labels_and_handle_errors() {
         const PROBE_ENV: &str = "HOLO_TEST_APPS_PLAN_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_apps_plan_probe(&PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            let root = tmp.path().canonicalize().unwrap();
+            setup_apps_plan_fixture(&root);
+            run_apps_plan_probe(&root);
             return;
         }
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let root = bin_dir.path().canonicalize().unwrap();
-        setup_apps_plan_fixture(&root);
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(
+            &bin_root.join("docker"),
+            "#!/bin/sh\ncase \"$PWD\" in\n  */broken) printf 'bad compose\\n' >&2; exit 1;;\n  *) printf '{\"services\":{\"alpha\":{\"image\":\"alpine\"}}}\\n';;\nesac\n",
+        );
 
         let out = std::process::Command::new(&exe)
             .args([
@@ -735,9 +741,8 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("PATH", &root)
-            .env("TMPDIR", &root)
-            .env(PROBE_ENV, &root)
+            .env("PATH", &bin_root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -749,8 +754,6 @@ mod tests {
     }
 
     fn setup_apps_plan_fixture(root: &Path) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let data = root.join("data");
         let media = root.join("stacks/media");
         let broken = root.join("stacks/broken");
@@ -778,14 +781,6 @@ mod tests {
             .unwrap();
         }
         fs::write(media.join("disabledsvc/.disabled"), "").unwrap();
-
-        let fake_docker = root.join("docker");
-        fs::write(
-            &fake_docker,
-            "#!/bin/sh\ncase \"$PWD\" in\n  */broken) printf 'bad compose\\n' >&2; exit 1;;\n  *) printf '{\"services\":{\"alpha\":{\"image\":\"alpine\"}}}\\n';;\nesac\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn run_apps_plan_probe(root: &Path) {

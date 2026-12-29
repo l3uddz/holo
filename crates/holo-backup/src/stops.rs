@@ -1014,16 +1014,17 @@ mod tests {
     #[test]
     fn stopped_guard_recover_and_read_containers_work_with_fake_docker() {
         const PROBE_ENV: &str = "HOLO_TEST_STOPS_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_stops_probe(&PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_stops_probe(&tmp.path().canonicalize().unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let root = bin_dir.path().canonicalize().unwrap();
-        let fake_docker = root.join("docker");
-        fs::write(
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let fake_docker = bin_root.join("docker");
+        crate::test_support::write_exec_script(
             &fake_docker,
             r#"#!/bin/sh
 cmd="$1"
@@ -1038,12 +1039,12 @@ case "$cmd" in
     exit 0
     ;;
   stop)
-    printf 'stop:%s\n' "$1" >> "$HOLO_STOPS_LOG"
+    printf 'stop:%s\n' "$1" >> "$HOLO_BACKUP_DIR/ops.log"
     if [ "$1" = "dead02" ]; then printf 'stop failed\n' >&2; exit 1; fi
     exit 0
     ;;
   start)
-    printf 'start:%s\n' "$1" >> "$HOLO_STOPS_LOG"
+    printf 'start:%s\n' "$1" >> "$HOLO_BACKUP_DIR/ops.log"
     if [ "$1" = "de0003" ]; then
       printf 'Error response from daemon: No such container: de0003\nError: failed to start containers: de0003\n' >&2
       exit 1
@@ -1057,9 +1058,7 @@ case "$cmd" in
 esac
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let out = std::process::Command::new(&exe)
             .args([
@@ -1069,10 +1068,8 @@ exit 1
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("PATH", &root)
-            .env("TMPDIR", &root)
-            .env("HOLO_STOPS_LOG", root.join("ops.log"))
-            .env(PROBE_ENV, &root)
+            .env("PATH", &bin_root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1091,7 +1088,10 @@ exit 1
     }
 
     fn run_stops_probe(root: &Path) {
-        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |name| {
+            (name == "HOLO_BACKUP_DIR").then(|| root.display().to_string())
+        })
+        .unwrap();
         let interrupt = Interrupt::new(&cfg).unwrap();
 
         assert_eq!(Containers::read(&cfg).unwrap().items.len(), 1);

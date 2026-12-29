@@ -188,23 +188,20 @@ mod tests {
 
     #[test]
     fn docker_output_and_containers_handle_sync_cancellable_and_diagnostics() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         const PROBE_ENV: &str = "HOLO_TEST_PROC_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_proc_probe(&std::path::PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_proc_probe(&tmp.path().canonicalize().unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
         let fake_docker = bin_dir.path().join("docker");
-        std::fs::write(
+        crate::test_support::write_exec_script(
             &fake_docker,
             "#!/bin/sh\nif [ \"$1\" = \"ok\" ]; then printf 'stdout-ok\\n'; exit 0; fi\nprintf 'secret-stderr\\n' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let out = Command::new(&exe)
             .args([
@@ -215,8 +212,7 @@ mod tests {
             ])
             .env_clear()
             .env("PATH", bin_dir.path())
-            .env("TMPDIR", bin_dir.path())
-            .env(PROBE_ENV, bin_dir.path())
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

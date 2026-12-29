@@ -224,6 +224,9 @@ impl<F: FnMut(u64, u64)> SeedCtx<'_, F> {
             let raw = entry.context("read seed file list")?;
             self.seed_one(&raw)?;
         }
+        if self.interrupted.load(Ordering::Acquire) {
+            self.outcome.interrupted = true;
+        }
         Ok(())
     }
 
@@ -1097,5 +1100,45 @@ mod tests {
             .unwrap();
         });
         assert_eq!(empty_reports, 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_ctx_marks_interrupted_when_cancelled_during_final_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("plex");
+        let wrap = root.join(".plex.restore-last-cancel");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&wrap).unwrap();
+        fs::write(live.join("only.bin"), b"1234").unwrap();
+
+        let state = root.join("btrfs-state");
+        fs::write(&state, format!("root {}\n", root.display())).unwrap();
+        let list_path = root.join("single-list");
+        fs::write(&list_path, b"only.bin\0").unwrap();
+
+        let interrupted = AtomicBool::new(false);
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let outcome = holo_sys::btrfs::with_test_state(&state, || {
+            let (live_root_fd, wrap_fd) = open_same_btrfs_roots(&live, &wrap).unwrap().unwrap();
+            let mut ctx = SeedCtx {
+                live: LiveDirCache::new(live_root_fd),
+                stage: StageDirCache::new(wrap_fd, OsString::from("plex")),
+                nocow_dirs: &[],
+                interrupted: &interrupted,
+                outcome: SeedOutcome::default(),
+                last_progress: past,
+                last_reported_files: 0,
+                on_progress: |_, _| interrupted.store(true, Ordering::Release),
+            };
+            ctx.run(BufReader::new(File::open(&list_path).unwrap()))
+                .unwrap();
+            ctx.outcome
+        });
+        assert_eq!(outcome.seeded_files, 1);
+        assert!(outcome.interrupted);
     }
 }

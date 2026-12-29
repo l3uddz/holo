@@ -1049,8 +1049,41 @@ mod tests {
         .unwrap();
     }
 
-    fn accept_and_reply(listener: &TcpListener, status: &str, body: &str) -> String {
-        let (stream, _) = listener.accept().unwrap();
+    #[cfg(debug_assertions)]
+    fn accept_tcp_bounded(
+        listener: &TcpListener,
+        stop: &std::sync::atomic::AtomicBool,
+        deadline: Instant,
+    ) -> Option<std::net::TcpStream> {
+        use std::sync::atomic::Ordering;
+
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn accept_and_reply(
+        listener: &TcpListener,
+        stop: &std::sync::atomic::AtomicBool,
+        deadline: Instant,
+        status: &str,
+        body: &str,
+    ) -> Option<String> {
+        let stream = accept_tcp_bounded(listener, stop, deadline)?;
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut reader = BufReader::new(stream);
         let mut length = 0u64;
         for line in reader.by_ref().lines() {
@@ -1076,7 +1109,7 @@ mod tests {
             body.len()
         )
         .unwrap();
-        String::from_utf8(req_body).unwrap()
+        Some(String::from_utf8(req_body).unwrap())
     }
 
     #[test]
@@ -1161,26 +1194,25 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn notifier_and_notification_send_over_http_and_respect_config() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
         const PROBE_ENV: &str = "HOLO_TEST_NOTIFY_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_notify_probe(&std::path::PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            run_notify_probe(&dir.path().canonicalize().unwrap());
             return;
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let mut bodies = Vec::new();
-            for _ in 0..4 {
-                bodies.push(accept_and_reply(&listener, "200 OK", r#"{"status":1}"#));
-            }
-            let big_json = format!(r#"{{"status":1,"pad":"{}"}}"#, "p".repeat(2048));
-            bodies.push(accept_and_reply(&listener, "200 OK", &big_json));
-            bodies
-        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || serve_notify_requests(&listener, &server_stop));
+        let stop_guard = crate::test_support::StopOnDrop(stop);
 
         let exe = std::env::current_exe().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
         let out = std::process::Command::new(&exe)
             .args([
                 "--exact",
@@ -1189,11 +1221,11 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("TMPDIR", tmp.path())
             .env(API_VAR, format!("http://{addr}"))
-            .env(PROBE_ENV, tmp.path())
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
+        drop(stop_guard);
         let bodies = server.join().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -1201,6 +1233,7 @@ mod tests {
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        assert_eq!(bodies.len(), 5, "expected 5 HTTP requests, got {bodies:?}");
         for (idx, needles) in [
             (0, vec!["Backup+started", "priority=0"]),
             (1, vec!["Backup+finished", "priority=0"]),
@@ -1211,6 +1244,27 @@ mod tests {
                 assert!(bodies[idx].contains(needle), "{}", bodies[idx]);
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn serve_notify_requests(
+        listener: &TcpListener,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            let Some(req) = accept_and_reply(listener, stop, deadline, "200 OK", r#"{"status":1}"#)
+            else {
+                return bodies;
+            };
+            bodies.push(req);
+        }
+        let big_json = format!(r#"{{"status":1,"pad":"{}"}}"#, "p".repeat(2048));
+        if let Some(req) = accept_and_reply(listener, stop, deadline, "200 OK", &big_json) {
+            bodies.push(req);
+        }
+        bodies
     }
 
     #[cfg(debug_assertions)]

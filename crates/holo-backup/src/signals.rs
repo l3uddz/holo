@@ -1127,20 +1127,40 @@ mod tests {
         assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(true));
     }
 
+    fn ready_sleeper_command(sig: &str) -> Command {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+
+        let mut cmd = Command::new("env");
+        cmd.args([
+            &format!("--default-signal={sig}"),
+            "sh",
+            "-c",
+            "echo ready; exec sleep 60",
+        ])
+        .stdout(Stdio::piped())
+        .process_group(0);
+        cmd
+    }
+
+    fn wait_ready(child: &mut Child) {
+        use std::io::{BufRead as _, BufReader};
+
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+    }
+
     #[test]
     fn graceful_shutdown_signals_restic_before_terminating_bridges() {
-        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        use std::os::unix::process::ExitStatusExt as _;
 
-        let mut restic = Command::new("env")
-            .args(["--default-signal=INT", "sleep", "60"])
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut bridge = Command::new("env")
-            .args(["--default-signal=TERM", "sleep", "60"])
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut restic = ready_sleeper_command("INT").spawn().unwrap();
+        wait_ready(&mut restic);
+        let mut bridge = ready_sleeper_command("TERM").spawn().unwrap();
+        wait_ready(&mut bridge);
         let state = Arc::new(State::default());
         state
             .host_restic
@@ -1169,17 +1189,10 @@ mod tests {
 
     #[test]
     fn stalled_docker_kill_aborts_promptly_when_dropping_and_helpers_gone() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::exec_tempdir();
         let fake_docker = dir.path().join("docker");
-        std::fs::write(&fake_docker, "#!/bin/sh\nsleep 6\n").unwrap();
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path_env = format!(
-            "{}:{}",
-            dir.path().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        crate::test_support::write_exec_script(&fake_docker, "#!/bin/sh\nexec sleep 6\n");
+        let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
         let env = vec![("PATH".to_owned(), path_env)];
         let state = Arc::new(State::default());
         let trigger_state = Arc::clone(&state);
@@ -1343,12 +1356,10 @@ mod tests {
     }
 
     fn spawn_sleep(interrupt: &Interrupt) -> (Child, Ticket<'_>) {
-        use std::os::unix::process::CommandExt as _;
-
-        let mut cmd = Command::new("env");
-        cmd.args(["--default-signal=INT", "sleep", "30"])
-            .process_group(0);
-        interrupt.spawn_restic(&mut cmd).unwrap()
+        let mut cmd = ready_sleeper_command("INT");
+        let (mut child, ticket) = interrupt.spawn_restic(&mut cmd).unwrap();
+        wait_ready(&mut child);
+        (child, ticket)
     }
 
     fn assert_children_signaled(children: Vec<(Child, Ticket<'_>)>, expected: Signal) {
@@ -1518,10 +1529,9 @@ mod tests {
                 .contains("rclone is missing")
         );
 
-        let mut rcmd = Command::new("env");
-        rcmd.args(["--default-signal=TERM", "sleep", "30"])
-            .process_group(0);
-        let (rchild, rticket) = interrupt.spawn_rclone(&mut rcmd).unwrap();
+        let mut rcmd = ready_sleeper_command("TERM");
+        let (mut rchild, rticket) = interrupt.spawn_rclone(&mut rcmd).unwrap();
+        wait_ready(&mut rchild);
         cancel_rclone(&interrupt.state, SIGTERM);
         let rstat = wait_ticket_bounded(rchild, rticket, Duration::from_secs(2));
         assert_eq!(rstat.signal(), Some(Signal::TERM.as_raw()));
@@ -1554,7 +1564,7 @@ mod tests {
 
     #[test]
     fn wait_for_restic_exit_retries_unsignaled_and_docker_kill_reports_success() {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 
         // Late-arriving unsignaled graceful helper gets signaled on retry_step and cleared.
         let state = Arc::new(State::default());
@@ -1587,16 +1597,13 @@ mod tests {
         assert!(!has_unsignaled_graceful(&state, &signaled));
 
         // Fake docker binary verifies run_docker_kill, cancel_helpers, and force_kill_helpers.
-        let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
         let log_path = bin_dir.path().join("docker.log");
         let fake_docker = bin_dir.path().join("docker");
-        std::fs::write(
+        crate::test_support::write_exec_script(
             &fake_docker,
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOLO_KILL_LOG\"\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let env = vec![
             ("PATH".to_owned(), bin_dir.path().display().to_string()),
             ("HOLO_KILL_LOG".to_owned(), log_path.display().to_string()),
@@ -1608,15 +1615,22 @@ mod tests {
             None,
             Duration::from_secs(2)
         ));
+        let mut victim = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
         state.children.lock().unwrap().insert(
             "c2".to_owned(),
             TrackedHelper {
-                pid: 999_999,
+                pid: victim.id(),
                 graceful: false,
             },
         );
         cancel_helpers(&env, &state, HelperCancel::ImmediateNonGraceful, None);
         force_kill_helpers(&env, &state);
+        let killed = wait_child_bounded(&mut victim, Duration::from_secs(2));
+        assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()));
         let log = std::fs::read_to_string(&log_path).unwrap();
         assert!(log.contains("kill --signal SIGINT c1"), "{log}");
         assert!(log.contains("kill c2"), "{log}");
@@ -1625,15 +1639,14 @@ mod tests {
     #[test]
     fn stopped_at_once_writes_error_line_to_stderr() {
         const PROBE_ENV: &str = "HOLO_TEST_STOPPED_AT_ONCE";
-        if std::env::var_os(PROBE_ENV).is_some() {
-            let dir = tempfile::tempdir().unwrap();
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
             let journal = dir.path().join("backup-stopped");
             std::fs::write(&journal, "").unwrap();
             stopped_at_once(SIGTERM, &journal);
             return;
         }
         let exe = std::env::current_exe().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
         let out = Command::new(&exe)
             .args([
                 "--exact",
@@ -1642,8 +1655,7 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("TMPDIR", tmp.path())
-            .env(PROBE_ENV, "1")
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

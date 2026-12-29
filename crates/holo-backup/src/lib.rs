@@ -351,6 +351,85 @@ fn run_nocow_swap(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::ffi::OsStr;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Temporary directory beside the test binary, guaranteed executable even
+    /// when `TMPDIR` is mounted `noexec`.
+    pub(crate) fn exec_tempdir() -> tempfile::TempDir {
+        let exe = std::env::current_exe().unwrap();
+        tempfile::tempdir_in(exe.parent().unwrap()).unwrap()
+    }
+
+    /// Temporary directory under `/tmp` so paths never inherit whitespace from
+    /// a caller's `TMPDIR` (which `Config` validation rejects).
+    pub(crate) fn clean_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+
+    /// Token identifying a subprocess probe spawned by the current test binary.
+    pub(crate) fn probe_token() -> String {
+        std::process::id().to_string()
+    }
+
+    /// Returns `true` only when `env_name` matches this process's parent PID,
+    /// preventing an inherited environment variable from hijacking a test run.
+    pub(crate) fn is_probe_child(env_name: &str) -> bool {
+        let Some(ppid) = rustix::process::getppid() else {
+            return false;
+        };
+        let expected = ppid.as_raw_nonzero().get().to_string();
+        std::env::var_os(env_name).as_deref() == Some(OsStr::new(&expected))
+    }
+
+    /// Sets a shared stop flag on drop so background test listener threads
+    /// always exit even if the test child fails or panics early.
+    pub(crate) struct StopOnDrop(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Writes an executable shell script at `path` inside a short-lived child
+    /// process and reaps it before returning, so no sibling test thread can
+    /// inherit an open write descriptor and hit `ETXTBSY`.
+    pub(crate) fn write_exec_script(path: &Path, body: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 022 && cat > \"$1\" && chmod 0755 -- \"$1\"",
+                "--",
+            ])
+            .arg(path)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "write_exec_script({}) failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::process::Command;
@@ -425,8 +504,9 @@ mod tests {
     #[test]
     fn run_backup_run_restore_and_register_log_secrets_work() {
         const PROBE_ENV: &str = "HOLO_TEST_LIB_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            let root = PathBuf::from(root_raw);
+        if test_support::is_probe_child(PROBE_ENV) {
+            let tmp = test_support::clean_tempdir();
+            let root = tmp.path().canonicalize().unwrap();
             fs::write(root.join("env.toml"), "API_KEY = \"env-secret\"\n").unwrap();
             let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
 
@@ -465,7 +545,6 @@ mod tests {
         }
 
         let exe = std::env::current_exe().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
         let out = Command::new(&exe)
             .args([
                 "--exact",
@@ -474,9 +553,8 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("TMPDIR", tmp.path())
             .env("RESTIC_PASSWORD", "pw-lib")
-            .env(PROBE_ENV, tmp.path())
+            .env(PROBE_ENV, test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

@@ -36,7 +36,11 @@ mod tests {
 
     #[test]
     fn now_reports_current_unix_timestamp() {
-        assert!(now() > 1_700_000_000);
+        let expected = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(now().abs_diff(expected) <= 60);
     }
 
     #[test]

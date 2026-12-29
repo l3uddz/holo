@@ -614,12 +614,34 @@ mod tests {
 
     #[test]
     fn mask_state_text_masks_env_secrets() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("env.toml"), "TOKEN = \"s3cr3t-state\"\n").unwrap();
-        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        assert_eq!(
-            mask_state_text(&config, "failed at /cfg/s3cr3t-state/file"),
-            "failed at /cfg/********/file"
+        const PROBE_ENV: &str = "HOLO_TEST_STATE_MASK_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            fs::write(dir.path().join("env.toml"), "TOKEN = \"s3cr3t-state\"\n").unwrap();
+            let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+            assert_eq!(
+                mask_state_text(&config, "failed at /cfg/s3cr3t-state/file"),
+                "failed at /cfg/********/file"
+            );
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "run::state::tests::mask_state_text_masks_env_secrets",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 
@@ -635,8 +657,9 @@ mod tests {
         assert!(loaded.local_prune_pending);
 
         // Exact 1 MiB file loads cleanly; 1 MiB + 1 byte is rejected.
+        let expected_one_mib: usize = 1024 * 1024;
         let prefix = "local_prune_pending = true\n# ";
-        let pad_exact = usize::try_from(STATE_LIMIT).unwrap() - prefix.len();
+        let pad_exact = expected_one_mib - prefix.len();
         fs::write(&path, format!("{prefix}{}", "a".repeat(pad_exact))).unwrap();
         assert!(load_state_file(&path).unwrap().unwrap().local_prune_pending);
 

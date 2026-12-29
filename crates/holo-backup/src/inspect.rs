@@ -775,22 +775,31 @@ mod tests {
 
     #[test]
     fn show_rm_and_load_published_run_work_with_fake_restic() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         const PROBE_ENV: &str = "HOLO_TEST_INSPECT_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_inspect_probe(&PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_inspect_probe(&tmp.path().canonicalize().unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let root = bin_dir.path().canonicalize().unwrap();
-        let fake_restic = root.join("restic");
-        std::fs::write(
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let fake_restic = bin_root.join("restic");
+        crate::test_support::write_exec_script(
             &fake_restic,
             r#"#!/bin/sh
 if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+repo=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-r" ]; then repo="$a"; fi
+  prev="$a"
+done
+bak="${repo%/repo}"
+if [ -n "$bak" ] && [ -d "$bak" ]; then
+  printf '%s\n' "$*" >> "$bak/ops.log"
+fi
 dump_file() {
   while IFS= read -r line || [ -n "$line" ]; do
     printf '%s\n' "$line"
@@ -799,13 +808,13 @@ dump_file() {
 for arg in "$@"; do
   case "$arg" in
     snapshots)
-      dump_file "$HOLO_FAKE_SNAPS"
+      dump_file "$bak/snaps.json"
       exit 0
       ;;
     dump)
       for a in "$@"; do
         case "$a" in
-          /manifest.toml) dump_file "$HOLO_FAKE_MANIFEST"; exit 0 ;;
+          /manifest.toml) dump_file "$bak/manifest.toml"; exit 0 ;;
           /env.toml) exit 1 ;;
         esac
       done
@@ -822,12 +831,8 @@ for arg in "$@"; do
 done
 exit 1
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_restic, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
-        let manifest_path = root.join("manifest.toml");
-        let snaps_path = root.join("snaps.json");
         let out = std::process::Command::new(&exe)
             .args([
                 "--exact",
@@ -836,13 +841,10 @@ exit 1
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("PATH", &root)
-            .env("TMPDIR", &root)
-            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", bin_root.join("cache"))
             .env("RESTIC_PASSWORD", "test-pass")
-            .env("HOLO_FAKE_MANIFEST", &manifest_path)
-            .env("HOLO_FAKE_SNAPS", &snaps_path)
-            .env(PROBE_ENV, &root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -857,7 +859,7 @@ exit 1
 
     fn run_inspect_probe(root: &std::path::Path) {
         let (cfg, repo_arg, groups) = prepare_inspect_probe_fixture(root);
-        let restic = Restic::prepare(&cfg, repo::cache_dir(), None, None).unwrap();
+        let restic = Restic::prepare(&cfg, root.join("cache"), None, None).unwrap();
 
         let mut dup = groups[1].clone();
         dup.extra_configs.push(dup.config.clone().unwrap());
@@ -883,6 +885,16 @@ exit 1
         assert_eq!(
             rm(&cfg, "20261202T030000Z", false).unwrap(),
             ExitCode::SUCCESS
+        );
+        let ops = std::fs::read_to_string(root.join("bak/ops.log")).unwrap();
+        assert!(
+            ops.lines()
+                .any(|line| line.contains("forget") && line.contains("c1") && !line.contains("c2")),
+            "expected forget for c1 in ops.log:\n{ops}"
+        );
+        assert!(
+            ops.lines().any(|line| line.contains("prune")),
+            "expected prune in ops.log:\n{ops}"
         );
     }
 
@@ -932,7 +944,7 @@ exit 1
             archives: vec![Archive::new(Kind::Config, "holo".into(), None, "live")],
         };
         std::fs::write(
-            root.join("manifest.toml"),
+            bak.join("manifest.toml"),
             toml::to_string(&manifest).unwrap(),
         )
         .unwrap();
@@ -940,7 +952,7 @@ exit 1
           {"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},
           {"id":"c2","hostname":"other","tags":["holo","run:20261203T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}
         ]"#;
-        std::fs::write(root.join("snaps.json"), snaps_json).unwrap();
+        std::fs::write(bak.join("snaps.json"), snaps_json).unwrap();
         let snaps: Vec<Snapshot> = serde_json::from_str(snaps_json).unwrap();
         (
             cfg,

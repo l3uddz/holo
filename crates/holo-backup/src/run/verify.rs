@@ -588,19 +588,18 @@ mod tests {
 
     #[test]
     fn run_scheduled_verifies_repos_records_failures_and_respects_cancellation() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         const PROBE_ENV: &str = "HOLO_TEST_VERIFY_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_verify_probe(&std::path::PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_verify_probe(&tmp.path().canonicalize().unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let root = bin_dir.path().canonicalize().unwrap();
-        let fake_restic = root.join("restic");
-        std::fs::write(
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let fake_restic = bin_root.join("restic");
+        crate::test_support::write_exec_script(
             &fake_restic,
             r#"#!/bin/sh
 if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
@@ -614,20 +613,20 @@ for a in "$@"; do
   esac
   prev="$a"
 done
-case "$cmd:$repo" in
-  cat:*ok*) printf '{"version":2,"id":"id-ok"}\n'; exit 0 ;;
-  cat:*failcheck*) printf '{"version":2,"id":"id-fail"}\n'; exit 0 ;;
-  cat:*emptyid*) printf '{"version":2,"id":""}\n'; exit 0 ;;
-  cat:*missing*) printf 'Is there a repository at the following location?\n' >&2; exit 10 ;;
-  cat:*boom*) printf 'cat boom secret\n' >&2; exit 1 ;;
-  check:*ok*) exit 0 ;;
-  check:*failcheck*) printf 'check failed\n' >&2; exit 1 ;;
+base="${repo##*/}"
+base="${base##*:}"
+case "$cmd:$base" in
+  cat:ok-local|cat:ok-remote) printf '{"version":2,"id":"id-ok"}\n'; exit 0 ;;
+  cat:failcheck-local) printf '{"version":2,"id":"id-fail"}\n'; exit 0 ;;
+  cat:emptyid-repo) printf '{"version":2,"id":""}\n'; exit 0 ;;
+  cat:missing-repo) printf 'Is there a repository at the following location?\n' >&2; exit 10 ;;
+  cat:boom-repo) printf 'cat boom secret\n' >&2; exit 1 ;;
+  check:ok-local|check:ok-remote) exit 0 ;;
+  check:failcheck-local) printf 'check failed\n' >&2; exit 1 ;;
 esac
 exit 1
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_restic, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let out = std::process::Command::new(&exe)
             .args([
@@ -637,11 +636,9 @@ exit 1
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("PATH", &root)
-            .env("TMPDIR", &root)
-            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", &bin_root)
             .env("RESTIC_PASSWORD", "pw-secret")
-            .env(PROBE_ENV, &root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

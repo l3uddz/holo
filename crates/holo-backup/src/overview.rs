@@ -289,7 +289,6 @@ pub use holo_log::size;
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
 
     use super::*;
@@ -316,7 +315,7 @@ mod tests {
 
     #[test]
     fn config_accessors_report_local_remote_and_mtime_values() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let bak = root.join("bak");
         fs::create_dir_all(bak.join("repo/snapshots")).unwrap();
@@ -370,28 +369,23 @@ mod tests {
     #[test]
     fn overview_queries_local_remote_and_schedule_via_isolated_tools() {
         const PROBE_ENV: &str = "HOLO_TEST_OVERVIEW_PROBE";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            run_overview_probe(&std::path::PathBuf::from(root_raw));
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_overview_probe(&tmp.path().canonicalize().unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let root = bin_dir.path().canonicalize().unwrap();
-        let fake_restic = root.join("restic");
-        fs::write(
-            &fake_restic,
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(
+            &bin_root.join("restic"),
             r#"#!/bin/sh
 if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
 printf '[{"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"c2","hostname":"other","tags":["holo","run:20261201T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake_restic, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let fake_rclone = root.join("rclone");
-        fs::write(&fake_rclone, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
+        );
+        crate::test_support::write_exec_script(&bin_root.join("rclone"), "#!/bin/sh\nexit 0\n");
 
         let out = Command::new(&exe)
             .args([
@@ -401,12 +395,11 @@ printf '[{"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kin
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("PATH", &root)
-            .env("TMPDIR", &root)
-            .env("XDG_CONFIG_HOME", root.join("xdg"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", &bin_root)
+            .env("XDG_CONFIG_HOME", bin_root.join("xdg"))
+            .env("XDG_CACHE_HOME", bin_root.join("cache"))
             .env("RESTIC_PASSWORD", "test-pass")
-            .env(PROBE_ENV, &root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

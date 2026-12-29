@@ -492,38 +492,42 @@ mod tests {
 
     #[test]
     fn drive_chunk_size_and_run_use_rclone_config_redacted() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         const PROBE_ENV: &str = "HOLO_TEST_RCLONE_PROBE";
-        if let Some(mode) = std::env::var_os(PROBE_ENV) {
-            run_rclone_probe(mode.to_str().unwrap());
+        const MODE_ENV: &str = "HOLO_TEST_RCLONE_MODE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_rclone_probe(&std::env::var(MODE_ENV).unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let script = bin_dir.path().join("rclone");
+        let check_args = r#"if [ "$#" -ne 5 ] || [ "$1" != "config" ] || [ "$2" != "--log-level" ] || { [ "$3" != "NOTICE" ] && [ "$3" != "INFO" ]; } || [ "$4" != "--use-json-log" ] || [ "$5" != "redacted" ]; then printf 'unexpected args: %s\n' "$*" >&2; exit 2; fi"#;
 
         for (mode, body, extra_env) in [
             (
                 "default",
-                "#!/bin/sh\nprintf '[a]\\ntype = drive\\n'\n",
+                format!("#!/bin/sh\n{check_args}\nprintf '[a]\\ntype = drive\\n'\n"),
                 None,
             ),
             (
                 "custom",
-                "#!/bin/sh\nprintf '[a]\\ntype = drive\\nchunk_size = 64M\\n'\n",
+                format!(
+                    "#!/bin/sh\n{check_args}\nprintf '[a]\\ntype = drive\\nchunk_size = 64M\\n'\n"
+                ),
                 None,
             ),
             (
                 "env",
-                "#!/bin/sh\nexit 99\n",
+                "#!/bin/sh\nexit 99\n".to_owned(),
                 Some((DRIVE_CHUNK_SIZE, "32M")),
             ),
-            ("fail", "#!/bin/sh\nprintf 'err\\n' >&2\nexit 1\n", None),
+            (
+                "fail",
+                format!("#!/bin/sh\n{check_args}\nprintf 'err\\n' >&2\nexit 1\n"),
+                None,
+            ),
         ] {
-            std::fs::write(&script, body).unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bin_dir = crate::test_support::exec_tempdir();
+            crate::test_support::write_exec_script(&bin_dir.path().join("rclone"), &body);
             let mut cmd = Command::new(&exe);
             cmd.args([
                 "--exact",
@@ -533,8 +537,8 @@ mod tests {
             ])
             .env_clear()
             .env("PATH", bin_dir.path())
-            .env("TMPDIR", bin_dir.path())
-            .env(PROBE_ENV, mode);
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .env(MODE_ENV, mode);
             if let Some((k, v)) = extra_env {
                 cmd.env(k, v);
             }
@@ -549,7 +553,7 @@ mod tests {
     }
 
     fn run_rclone_probe(mode: &str) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::clean_tempdir();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
         let interrupt = Interrupt::new(&config).unwrap();
         match mode {

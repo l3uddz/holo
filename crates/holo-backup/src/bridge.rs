@@ -547,27 +547,27 @@ mod tests {
     #[test]
     fn with_bridge_attaches_rclone_error_except_on_cancelled_and_client_splices_stdio() {
         const BRIDGE_PROBE_ENV: &str = "HOLO_TEST_BRIDGE_PROBE";
+        const SPLICE_PROBE_ENV: &str = "HOLO_TEST_SPLICE_PROBE";
         const SPLICE_SOCK_ENV: &str = "HOLO_TEST_SPLICE_SOCK";
 
-        if let Some(sock) = std::env::var_os(SPLICE_SOCK_ENV) {
+        if crate::test_support::is_probe_child(SPLICE_PROBE_ENV) {
+            let sock = std::env::var_os(SPLICE_SOCK_ENV).unwrap();
             run_client(Path::new(&sock), SENTINEL).unwrap();
             return;
         }
-        if std::env::var_os(BRIDGE_PROBE_ENV).is_some() {
+        if crate::test_support::is_probe_child(BRIDGE_PROBE_ENV) {
             run_with_bridge_probe();
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
-        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let short_tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let short_tmp = crate::test_support::clean_tempdir();
         let fake_rclone = bin_dir.path().join("rclone");
-        std::fs::write(
+        crate::test_support::write_exec_script(
             &fake_rclone,
             "#!/bin/sh\nprintf 'ERROR: fake-bridge-boom\\n' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let probe_out = Command::new(&exe)
             .args([
@@ -579,7 +579,7 @@ mod tests {
             .env_clear()
             .env("PATH", bin_dir.path())
             .env("TMPDIR", short_tmp.path())
-            .env(BRIDGE_PROBE_ENV, "1")
+            .env(BRIDGE_PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&probe_out.stdout);
@@ -588,11 +588,11 @@ mod tests {
             "probe failed:\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&probe_out.stderr)
         );
-        verify_client_splice_child(&exe, SPLICE_SOCK_ENV);
+        verify_client_splice_child(&exe, SPLICE_PROBE_ENV, SPLICE_SOCK_ENV);
     }
 
     fn run_with_bridge_probe() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::clean_tempdir();
         let config =
             holo_config::Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
         let interrupt = Interrupt::new(&config).unwrap();
@@ -639,18 +639,55 @@ mod tests {
         assert!(cancel_err.is::<Cancelled>(), "{cancel_err:#}");
     }
 
-    fn verify_client_splice_child(exe: &Path, sock_env: &str) {
-        let sock_dir = tempfile::tempdir_in("/tmp").unwrap();
+    fn accept_unix_bounded(
+        listener: &UnixListener,
+        stop: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Option<UnixStream> {
+        use std::sync::atomic::Ordering;
+
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    }
+
+    fn verify_client_splice_child(exe: &Path, probe_env: &str, sock_env: &str) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let sock_dir = crate::test_support::clean_tempdir();
         let sock = sock_dir.path().join(SOCKET_NAME);
         let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let Some(mut stream) = accept_unix_bounded(&listener, &server_stop, deadline) else {
+                return false;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut incoming = Vec::new();
             stream.read_to_end(&mut incoming).unwrap();
             stream.write_all(b"pong:").unwrap();
             stream.write_all(&incoming).unwrap();
             stream.shutdown(Shutdown::Write).unwrap();
+            true
         });
+        let stop_guard = crate::test_support::StopOnDrop(stop);
+
         let mut child = Command::new(exe)
             .args([
                 "--exact",
@@ -659,6 +696,7 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
+            .env(probe_env, crate::test_support::probe_token())
             .env(sock_env, &sock)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -667,11 +705,12 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(b"ping").unwrap();
         let splice_out = child.wait_with_output().unwrap();
-        server.join().unwrap();
+        drop(stop_guard);
+        let connected = server.join().unwrap();
         let splice_stdout = String::from_utf8_lossy(&splice_out.stdout);
         assert!(
-            splice_out.status.success() && splice_stdout.contains("pong:ping"),
-            "splice failed:\nstdout:\n{splice_stdout}\nstderr:\n{}",
+            connected && splice_out.status.success() && splice_stdout.contains("pong:ping"),
+            "splice failed (connected={connected}):\nstdout:\n{splice_stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&splice_out.stderr)
         );
     }

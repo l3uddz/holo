@@ -474,20 +474,26 @@ mod tests {
     fn remap_owners_remaps_supplementary_gid_preserving_setgid_mode_and_symlinks() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-        let uid = rustix::process::geteuid().as_raw();
-        let primary_gid = rustix::process::getegid().as_raw();
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, b"p").unwrap();
+        let probe_meta = fs::symlink_metadata(&probe).unwrap();
+        let owner_uid = probe_meta.uid();
+        let initial_gid = probe_meta.gid();
+        if owner_uid == 0 || initial_gid == 0 {
+            return;
+        }
         let Ok(groups) = rustix::process::getgroups() else {
             return;
         };
         let Some(alt_gid) = groups
             .into_iter()
             .map(Gid::as_raw)
-            .find(|&g| g != 0 && g != primary_gid)
+            .find(|&g| g != 0 && g != initial_gid && can_chgrp(&probe, owner_uid, g))
         else {
             return;
         };
 
-        let dir = tempfile::tempdir().unwrap();
         let app_root = dir.path().join("app");
         let file = app_root.join("bin");
         let link = app_root.join("link");
@@ -499,10 +505,13 @@ mod tests {
 
         let remap = Remap {
             from: Owner {
-                uid,
-                gid: primary_gid,
+                uid: owner_uid,
+                gid: initial_gid,
             },
-            to: Owner { uid, gid: alt_gid },
+            to: Owner {
+                uid: owner_uid,
+                gid: alt_gid,
+            },
         };
         assert!(!remap_owners(&app_root, remap, &AtomicBool::new(false)).unwrap());
 
@@ -514,22 +523,29 @@ mod tests {
         assert_eq!(link_meta.gid(), alt_gid);
     }
 
+    fn can_chgrp(path: &Path, uid: u32, gid: u32) -> bool {
+        at::chownat(
+            CWD,
+            path,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok()
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn prepare_and_propagate_nocow_dirs_enforce_btrfs_and_nofollow() {
         use std::os::unix::fs::symlink;
 
         const PROBE_ENV: &str = "HOLO_TEST_RESTORE_POST_NOCOW";
-        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
-            let root = PathBuf::from(root_raw);
-            let app_root = root.join("app");
-            note_restored_nocow_children(&app_root, &[]).unwrap();
-            note_restored_nocow_children(&app_root, &[PathBuf::from("."), PathBuf::from("db")])
-                .unwrap();
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_propagate_nocow_probe();
             return;
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let btrfs_wrap = root.join("btrfs-wrap");
         let ext4_wrap = root.join("ext4-wrap");
@@ -552,13 +568,11 @@ mod tests {
         .unwrap();
 
         holo_sys::btrfs::with_test_state(&state, || {
-            // Non-btrfs wrap and empty verified_rel_dirs are no-ops.
             prepare_nocow_dirs(&ext4_wrap, "plex", &[PathBuf::from("db")]).unwrap();
             assert!(!ext4_wrap.join("apps").exists());
             prepare_nocow_dirs(&btrfs_wrap, "plex", &[]).unwrap();
             assert!(!btrfs_wrap.join("apps").exists());
 
-            // Real btrfs wrap marks both `.` and `db` as +C.
             prepare_nocow_dirs(
                 &btrfs_wrap,
                 "plex",
@@ -573,22 +587,13 @@ mod tests {
             };
             assert!(check_nocow(&app_root));
             assert!(check_nocow(&db_dir));
-
-            // set_dir_nocow rejects symlinks and regular files.
             assert!(set_dir_nocow(&link).is_err());
             assert!(set_dir_nocow(&regular).is_err());
         });
 
-        // Exercise `note_restored_nocow_children` / `propagate_fake_nocow` with env seam.
-        let prop_root = root.join("prop");
-        let prop_app = prop_root.join("app");
-        fs::create_dir_all(prop_app.join("db/nested")).unwrap();
-        fs::write(prop_app.join("top.db"), b"top").unwrap();
-        fs::write(prop_app.join("db/nested/child.db"), b"child").unwrap();
-        holo_sys::btrfs::with_test_state(&state, || {
-            set_dir_nocow(&prop_app).unwrap();
-            set_dir_nocow(&prop_app.join("db")).unwrap();
-        });
+        let tmp_root = fs::canonicalize("/tmp").unwrap();
+        let prop_state = root.join("prop-btrfs-state");
+        fs::write(&prop_state, format!("root {}\n", tmp_root.display())).unwrap();
 
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(&exe)
@@ -599,8 +604,8 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("HOLO_TEST_BTRFS_NOCOW", &state)
-            .env(PROBE_ENV, &prop_root)
+            .env("HOLO_TEST_BTRFS_NOCOW", &prop_state)
+            .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -609,14 +614,27 @@ mod tests {
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        holo_sys::btrfs::with_test_state(&state, || {
-            for rel in ["top.db", "db/nested/child.db"] {
-                let f = fs::File::open(prop_app.join(rel)).unwrap();
-                assert!(
-                    holo_sys::btrfs::has_nocow(f.as_fd()).unwrap(),
-                    "{rel} should inherit +C"
-                );
-            }
-        });
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_propagate_nocow_probe() {
+        let dir = crate::test_support::clean_tempdir();
+        let prop_app = dir.path().canonicalize().unwrap().join("app");
+        fs::create_dir_all(prop_app.join("db/nested")).unwrap();
+        fs::write(prop_app.join("top.db"), b"top").unwrap();
+        fs::write(prop_app.join("db/nested/child.db"), b"child").unwrap();
+        set_dir_nocow(&prop_app).unwrap();
+        set_dir_nocow(&prop_app.join("db")).unwrap();
+
+        note_restored_nocow_children(&prop_app, &[]).unwrap();
+        note_restored_nocow_children(&prop_app, &[PathBuf::from("."), PathBuf::from("db")])
+            .unwrap();
+        for rel in ["top.db", "db/nested/child.db"] {
+            let f = fs::File::open(prop_app.join(rel)).unwrap();
+            assert!(
+                holo_sys::btrfs::has_nocow(f.as_fd()).unwrap(),
+                "{rel} should inherit +C"
+            );
+        }
     }
 }

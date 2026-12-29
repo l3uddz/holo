@@ -3029,8 +3029,8 @@ fn take_hex<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a str> {
     let (prefix, tail) = rest
         .split_at_checked(len)
         .context("truncated hex escape in restic tree node name")?;
-    let slice =
-        std::str::from_utf8(prefix).context("invalid UTF-8 boundary in restic hex escape")?;
+    let slice = std::str::from_utf8(prefix)
+        .map_err(|_| anyhow::anyhow!("invalid UTF-8 boundary in restic hex escape"))?;
     *rest = tail;
     Ok(slice)
 }
@@ -3976,7 +3976,19 @@ mod tests {
 
     #[test]
     fn sanitizer_strips_quoted_keywords_and_consumes_multiline_continuations() {
-        let dir = tempfile::tempdir().unwrap();
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_DIAG_SANITIZE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_diag_sanitize_assertions();
+            return;
+        }
+        run_isolated_restic_probe(
+            "restic::tests::sanitizer_strips_quoted_keywords_and_consumes_multiline_continuations",
+            PROBE_ENV,
+        );
+    }
+
+    fn run_diag_sanitize_assertions() {
+        let dir = crate::test_support::clean_tempdir();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
 
         let quoted_keyword = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"http://127.0.0.1:9/connection refused\": unknown boom";
@@ -4021,7 +4033,19 @@ mod tests {
 
     #[test]
     fn sanitizer_url_and_http_verb_boundaries_handle_quotes_and_identifiers() {
-        let dir = tempfile::tempdir().unwrap();
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_URL_SANITIZE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_url_sanitize_assertions();
+            return;
+        }
+        run_isolated_restic_probe(
+            "restic::tests::sanitizer_url_and_http_verb_boundaries_handle_quotes_and_identifiers",
+            PROBE_ENV,
+        );
+    }
+
+    fn run_url_sanitize_assertions() {
+        let dir = crate::test_support::clean_tempdir();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
 
         let two_urls = "first \"s3+http://u:p@host.one/a b\" and second \\\"https://u2:p2@host.two/c d\\x\\\" tail";
@@ -4040,6 +4064,31 @@ mod tests {
         assert_eq!(
             scrubbed_verbs,
             "get \"<url redacted>\" my_get \"//host/KEEP1\" forget \"//host/KEEP2\" (post \"<url redacted>\")"
+        );
+    }
+
+    fn run_isolated_restic_probe(test_name: &str, probe_env: &str) {
+        let exe = env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env(probe_env, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn take_hex_invalid_utf8_boundary_preserves_single_error_without_source_chain() {
+        let err = unquote_restic_name("\\x0é").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "invalid UTF-8 boundary in restic hex escape"
         );
     }
 }

@@ -888,7 +888,7 @@ mod tests {
         // Slashless rule matching a directory must keep that directory empty (`Cache/*`).
         let rules = matcher(["Cache"]).unwrap();
         let walk = walk_excludes(root, false, &rules, &mounts, None).unwrap();
-        let p = root.display().to_string();
+        let p = escape_root_path(root).unwrap();
         assert!(
             walk.patterns.contains(&format!("{p}/Cache/*")),
             "{:?}",
@@ -1211,7 +1211,7 @@ mod tests {
         assert!(is_under_excluded_dir(b"Cache", &excluded));
         assert!(is_under_excluded_dir(b"Cache/sub", &excluded));
         assert!(!is_under_excluded_dir(b"Cache2", &excluded));
-        assert!(!is_under_excluded_dir(b"Cach", &excluded));
+        assert!(!is_under_excluded_dir(b"Cac", &excluded));
 
         assert_eq!(
             escape_rel_parent_fallback("/apps/p", b"").unwrap(),

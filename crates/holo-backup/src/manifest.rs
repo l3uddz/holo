@@ -473,6 +473,17 @@ mod tests {
     fn delta_space_reserve_scales_with_capacity_and_caps_at_one_gib() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
+        const PROBE_ENV: &str = "HOLO_TEST_MANIFEST_SPACE_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            let space = filesystem_space(dir.path()).unwrap();
+            assert!(space.capacity > 0 && space.capacity >= space.free);
+            assert!(free_space(dir.path()).unwrap() > 1);
+            let file = dir.path().join("regular");
+            fs::write(&file, "x").unwrap();
+            assert!(free_space(&file.join("child")).is_err());
+            return;
+        }
         for (capacity, expected) in [
             (0, 0),
             (512 * MIB, 512 * MIB / 100),
@@ -484,13 +495,24 @@ mod tests {
             assert_eq!(delta_space_reserve(capacity), expected);
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let space = filesystem_space(dir.path()).unwrap();
-        assert!(space.capacity > 0 && space.capacity >= space.free);
-        assert!(free_space(dir.path()).unwrap() > 1);
-        let file = dir.path().join("regular");
-        fs::write(&file, "x").unwrap();
-        assert!(free_space(&file.join("child")).is_err());
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "manifest::tests::delta_space_reserve_scales_with_capacity_and_caps_at_one_gib",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
@@ -503,8 +525,8 @@ mod tests {
         assert_eq!(host_name(&cfg).unwrap(), "box1");
 
         let default_cfg = Config::load_from(dir.path().join("c2.toml"), |_| None).unwrap();
-        let detected = host_name(&default_cfg).unwrap();
-        assert!(!detected.is_empty() && detected != "xyzzy", "{detected}");
+        let kernel_host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(host_name(&default_cfg).unwrap(), kernel_host.trim());
 
         let ts = now().unwrap();
         assert!(is_timestamp(ts.as_bytes()), "{ts}");
@@ -582,7 +604,8 @@ mod tests {
     fn backup_dir_and_private_dir_helpers_enforce_isolation_and_permissions() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        // Config rejects whitespace in data_dir/backup_dir, so use whitespace-free /tmp.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
         let priv_dir = root.join("priv");
         private_dir(&priv_dir).unwrap();
