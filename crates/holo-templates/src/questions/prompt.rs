@@ -193,17 +193,18 @@ mod tests {
         );
         let output = Command::new("script")
             .args(["--quiet", "--return", "--command", &command, "/dev/null"])
+            .env("SHELL", "/bin/sh")
             .env("HOLO_TEST_EXE", exe)
             .env(PROBE_ENV, probe_kind)
             .stdin(Stdio::null())
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success(),
-            "probe {probe_kind} failed ({:?}):\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success() && stdout.contains("1 passed"),
+            "probe {probe_kind} failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
         );
     }
 
@@ -211,12 +212,21 @@ mod tests {
     fn ask_stdio_requires_both_stdin_and_stderr_to_be_terminals() {
         const TEST: &str =
             "questions::prompt::tests::ask_stdio_requires_both_stdin_and_stderr_to_be_terminals";
-        if std::env::var_os(PROBE_ENV).as_deref() != Some("non_tty_stdin".as_ref()) {
-            run_in_script_pty(TEST, "non_tty_stdin", "< /dev/null");
-            return;
+        match std::env::var(PROBE_ENV).as_deref() {
+            Ok("non_tty_stdin") => {
+                assert!(!io::stdin().is_terminal());
+                assert!(io::stderr().is_terminal());
+            }
+            Ok("non_tty_stderr") => {
+                assert!(io::stdin().is_terminal());
+                assert!(!io::stderr().is_terminal());
+            }
+            _ => {
+                run_in_script_pty(TEST, "non_tty_stdin", "< /dev/null");
+                run_in_script_pty(TEST, "non_tty_stderr", "2> /dev/null");
+                return;
+            }
         }
-        assert!(!io::stdin().is_terminal());
-        assert!(io::stderr().is_terminal());
         let questions = Metadata::parse(
             "description = 'Test'\n\
              [[questions]]\n\

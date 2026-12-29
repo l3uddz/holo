@@ -680,7 +680,7 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let bin = tmp.path().join("bin");
             fs::create_dir(&bin).unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "compose::tests::resolved_for_backup_cancellable_parses_output_and_stops_when_cancelled",
@@ -688,9 +688,15 @@ mod tests {
                 ])
                 .env(CHILD_BIN_ENV, &bin)
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success(), "child compose probe failed: {status}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child compose probe failed ({:?}):\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         };
 

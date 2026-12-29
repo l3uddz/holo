@@ -380,13 +380,15 @@ pub(crate) fn test_interrupted() -> Interrupt {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader};
     use std::io::{ErrorKind, Write as _};
     use std::os::unix::process::CommandExt as _;
-    use std::path::Path;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use rustix::process::{kill_process, kill_process_group};
+    use rustix::process::kill_process_group;
 
     use super::*;
 
@@ -402,35 +404,28 @@ mod tests {
         }
     }
 
-    fn proc_is_stopped(pid: Pid) -> bool {
-        let path = format!("/proc/{}/stat", pid.as_raw_nonzero());
-        match std::fs::read_to_string(&path) {
-            Ok(stat) => stat
-                .rsplit_once(") ")
-                .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
-            Err(err) if err.kind() == ErrorKind::NotFound => true,
-            Err(_) => false,
-        }
+    fn wait_ready(child: &mut Child) {
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
     }
 
-    fn assert_proc_stopped(pid: Pid, label: &str) {
+    fn wait_for_signal(guard: &mut ReapChild, expected: Signal, label: &str) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !proc_is_stopped(pid) {
-            assert!(Instant::now() < deadline, "{label} {pid:?} stayed alive");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn wait_for_pid(pid_file: &Path) -> Pid {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let child = guard.0.as_mut().unwrap();
         loop {
-            if let Ok(text) = std::fs::read_to_string(pid_file)
-                && let Ok(raw) = text.trim().parse::<i32>()
-                && let Some(pid) = Pid::from_raw(raw)
-            {
-                return pid;
+            if let Some(status) = child.try_wait().unwrap() {
+                guard.0 = None;
+                assert_eq!(
+                    status.signal(),
+                    Some(expected.as_raw()),
+                    "{label} exited with {status:?}"
+                );
+                return;
             }
-            assert!(Instant::now() < deadline, "descendant did not write pid");
+            assert!(Instant::now() < deadline, "{label} stayed alive");
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -478,22 +473,23 @@ mod tests {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         let session = Arc::new(Session {
-            notifications: vec![(Signal::INT, reader)],
+            notifications: vec![(Signal::TERM, reader)],
             state: Mutex::default(),
         });
         let interrupt = Interrupt(Some(Arc::clone(&session)));
         assert!(interrupt.active());
         interrupt.check().unwrap();
 
-        let mut cmd = Command::new("sleep");
-        cmd.arg("15").process_group(0);
-        let guard = ReapChild(Some(interrupt.spawn(&mut cmd).unwrap()));
-        let child_pid = Pid::from_child(guard.0.as_ref().unwrap());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap - TERM; echo ready; exec sleep 15"])
+            .stdout(Stdio::piped())
+            .process_group(0);
+        let mut guard = ReapChild(Some(interrupt.spawn(&mut cmd).unwrap()));
+        wait_ready(guard.0.as_mut().unwrap());
         writer.write_all(&[1]).unwrap();
         let err = interrupt.check().unwrap_err();
         assert!(err.is::<Interrupted>(), "{err:#}");
-        assert_proc_stopped(child_pid, "signaled group");
-        drop(guard);
+        wait_for_signal(&mut guard, Signal::TERM, "signaled group");
     }
 
     #[test]
@@ -538,18 +534,21 @@ mod tests {
     fn registrations_and_scope_drop_clean_up_resources() {
         const CHILD_ENV: &str = "HOLO_TEST_INTERRUPT_SCOPE_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
+            let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "interrupt::tests::registrations_and_scope_drop_clean_up_resources",
                     "--test-threads=1",
                 ])
                 .env(CHILD_ENV, "1")
-                .status()
+                .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                status.success(),
-                "child interrupt scope probe failed: {status}"
+                output.status.success() && stdout.contains("1 passed"),
+                "child interrupt scope probe failed ({:?}):\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
@@ -613,37 +612,35 @@ mod tests {
 
     #[test]
     fn interrupt_wait_kills_surviving_group_descendants_when_interrupted() {
-        struct KillPid(Option<Pid>);
-        impl Drop for KillPid {
-            fn drop(&mut self) {
-                if let Some(pid) = self.0.take() {
-                    let _ = kill_process(pid, Signal::KILL);
-                }
-            }
-        }
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let pid_file = tmp.path().join("desc.pid");
         let session = Arc::new(Session {
             notifications: Vec::new(),
             state: Mutex::default(),
         });
         let interrupt = Interrupt(Some(Arc::clone(&session)));
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"sleep 15 & printf '%s\n' "$!" > "$1.tmp" && mv "$1.tmp" "$1""#,
-            "sh",
-        ])
-        .arg(&pid_file)
-        .process_group(0);
-        let child = interrupt.spawn(&mut cmd).unwrap();
-        let desc = wait_for_pid(&pid_file);
-        let _kill_desc = KillPid(Some(desc));
-        lock(&session.state).first = Some(Signal::INT);
 
-        let err = interrupt.wait(child).unwrap_err();
+        let mut leader_cmd = Command::new("sh");
+        leader_cmd
+            .args(["-c", "read _"])
+            .stdin(Stdio::piped())
+            .process_group(0);
+        let mut leader = ReapChild(Some(interrupt.spawn(&mut leader_cmd).unwrap()));
+        let leader_pgid = i32::try_from(leader.0.as_ref().unwrap().id()).unwrap();
+
+        let mut member = ReapChild(Some(
+            Command::new("sh")
+                .args(["-c", "trap - TERM; echo ready; exec sleep 15"])
+                .stdout(Stdio::piped())
+                .process_group(leader_pgid)
+                .spawn()
+                .unwrap(),
+        ));
+        wait_ready(member.0.as_mut().unwrap());
+
+        drop(leader.0.as_mut().unwrap().stdin.take());
+        lock(&session.state).first = Some(Signal::TERM);
+
+        let err = interrupt.wait(leader.0.take().unwrap()).unwrap_err();
         assert!(err.is::<Interrupted>(), "{err:#}");
-        assert_proc_stopped(desc, "group descendant");
+        wait_for_signal(&mut member, Signal::KILL, "group member");
     }
 }

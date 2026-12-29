@@ -804,8 +804,8 @@ mod tests {
 
     #[test]
     fn run_passes_stdin_and_reports_a_failure() {
-        let (result, out) = run_sh("timeout 2 cat; exit 3", Some("token\n"));
-        assert_eq!(out, "    token\n");
+        let (result, out) = run_sh("timeout 2 cat && { echo eof; exit 3; }", Some("token\n"));
+        assert_eq!(out, "    token\n    eof\n");
         let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("failed"), "{err:#}");
     }

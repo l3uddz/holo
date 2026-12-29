@@ -278,23 +278,13 @@ mod tests {
         config.add_stack("sibling", &sibling).unwrap();
         check_backup_nesting(&config, "outer", &outer).unwrap();
 
-        // Write nested config directly to bypass `add_stack` nesting checks.
-        std::fs::write(
-            dir.path().join("config.toml"),
-            format!(
-                "[stacks]\nouter = \"{}\"\ninner = \"{}\"\n",
-                outer.display(),
-                inner.display()
-            ),
-        )
-        .unwrap();
-        let nested = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let err_outer = check_backup_nesting(&nested, "outer", &outer).unwrap_err();
+        config.add_stack("inner", &inner).unwrap();
+        let err_outer = check_backup_nesting(&config, "outer", &outer).unwrap_err();
         assert!(
             err_outer.to_string().contains("is inside stack"),
             "{err_outer:#}"
         );
-        let err_inner = check_backup_nesting(&nested, "inner", &inner).unwrap_err();
+        let err_inner = check_backup_nesting(&config, "inner", &inner).unwrap_err();
         assert!(
             err_inner.to_string().contains("is inside stack"),
             "{err_inner:#}"
@@ -345,7 +335,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "view::tests::backup_view_and_cancellable_resolve_compose_and_stop_on_cancel",
@@ -353,9 +343,15 @@ mod tests {
                 ])
                 .env(CHILD_BIN_ENV, &bin)
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success(), "child view probe failed: {status}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child view probe failed ({:?}):\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         };
 
@@ -376,14 +372,19 @@ mod tests {
         config.set(Key::DockerGid, "999").unwrap();
         config.add_stack("apps", &stack).unwrap();
 
-        let views = backup_view(&config).unwrap();
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].name, "apps");
-        assert_eq!(views[0].compose.as_ref().unwrap().len(), 1);
+        let assert_web_view = |views: &[StackView]| {
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].name, "apps");
+            let services = views[0].compose.as_ref().unwrap();
+            assert_eq!(services.len(), 1);
+            assert_eq!(services[0].name, "web");
+            assert_eq!(services[0].binds[0].source, PathBuf::from("/opt/web"));
+        };
+
+        assert_web_view(&backup_view(&config).unwrap());
 
         let active = CancelHandle::new();
-        let views_cancel = backup_view_cancellable(&config, &active).unwrap();
-        assert_eq!(views_cancel.len(), 1);
+        assert_web_view(&backup_view_cancellable(&config, &active).unwrap());
 
         let cancelled = CancelHandle::new();
         cancelled.cancel();
