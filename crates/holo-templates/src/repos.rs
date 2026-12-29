@@ -610,23 +610,19 @@ pub(crate) fn check_controller(text: &str) -> Result<()> {
 /// literal and resumes at the immediately following character.
 fn decode_yaml_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
         if let Some(after_slash) = rest.strip_prefix('\\')
             && let Some((decoded, consumed)) = decode_escape(after_slash)
         {
             if let Some(ch) = decoded {
                 out.push(ch);
             }
-            i += 1 + consumed;
+            rest = &after_slash[consumed..];
             continue;
         }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
         out.push(ch);
-        i += ch.len_utf8();
+        rest = &rest[ch.len_utf8()..];
     }
     out
 }
@@ -721,30 +717,29 @@ fn is_verbatim_tag(tail: &str) -> bool {
 }
 
 fn percent_decode(token: &str) -> Vec<u8> {
-    let bytes = token.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(decoded) = decode_percent_byte(bytes, i + 1)
+    let mut rest = token.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        if first == b'%'
+            && let Some((decoded, after)) = decode_percent_byte(tail)
         {
             out.push(decoded);
-            i += 3;
+            rest = after;
             continue;
         }
-        out.push(bytes[i]);
-        i += 1;
+        out.push(first);
+        rest = tail;
     }
     out
 }
 
-fn decode_percent_byte(bytes: &[u8], start: usize) -> Option<u8> {
-    let pair = bytes.get(start..start + 2)?;
+fn decode_percent_byte(bytes: &[u8]) -> Option<(u8, &[u8])> {
+    let (pair, after) = bytes.split_at_checked(2)?;
     let hex = std::str::from_utf8(pair).ok()?;
     if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    u8::from_str_radix(hex, 16).ok()
+    u8::from_str_radix(hex, 16).ok().map(|byte| (byte, after))
 }
 
 #[derive(Serialize)]
@@ -1194,6 +1189,7 @@ mod tests {
             "# comment\u{2029}include:\n  - other.yml\n",
             "include\t: [other.yml]\n",
             "include:\t[other.yml]\n",
+            ": bare\n",
             "services:\n  app:\n    command: |\n      echo hi\ninclude:\n  - other.yml\n",
         ];
         for text in cases {
@@ -1212,6 +1208,7 @@ mod tests {
             "--- # doc start\r\nservices:\r\n  app:\r\n    image: example/app:1\r\n... # doc end\r\n",
             "\"services\":\n  app:\n    image: example/app:1\n'x-meta':\n  include: true\n",
             "x-nested:\n  - item\nservices:\n  app:\n    environment:\n      include: yes\n",
+            "_custom:\n  enabled: true\nservices:\n  app:\n    image: example/app:1\n",
         ];
         for text in cases {
             check_no_include_rendered(text)
@@ -1291,6 +1288,8 @@ mod tests {
             "[% if mode !=x%]\nservices:\n  app:\n    image: example/app:1\n[% endif %]\n",
             "services:\n  app:\n    command: echo done !now 100%\n",
             "services:\n  app:\n    command: echo !word%\n",
+            "services:\n  app:\n    command: echo !<>\n",
+            "services:\n  app:\n    command: echo !<foo bar\n",
         ];
         for text in cases {
             check_controller(text)
@@ -1364,5 +1363,76 @@ mod tests {
             "[% if mode == \"extends\" %]\nservices:\n  app:\n    image: example/app:1\n[% endif %]\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn accepts_template_file_at_exact_size_limit_and_inflated_above_small_threshold() {
+        let mut exact = BODY.to_vec();
+        exact.push(b'#');
+        exact.resize(usize::try_from(TEMPLATE_FILE_LIMIT).unwrap(), b' ');
+        let templates = read_archive(&archive(
+            &[
+                ("exact/compose.yml", &exact),
+                ("exact/template.toml", VALID),
+            ],
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            templates["exact"].as_ref().unwrap().compose.len(),
+            exact.len()
+        );
+    }
+
+    #[test]
+    fn check_no_extends_enforces_raw_tag_and_word_boundaries() {
+        for bad in [
+            "[% if a %], extends:\n",
+            "services:\n  app:\n    extends: # %]\n",
+            "services:\n  app:\n    extends : base\n",
+            "services:\n  app:\n    extends  # note\n",
+            "extends   ",
+        ] {
+            assert!(
+                check_no_extends_raw(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        for ok in [
+            "services:\n  app:\n    environment:\n      MSG: foo extends\n",
+            "services:\n  app:\n    environment:\n      MSG: & extends\n",
+            "services:\n  app:\n    environment:\n      MSG: extends foo\n",
+        ] {
+            check_no_extends(ok)
+                .unwrap_or_else(|err| panic!("unexpected error for {ok:?}: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn decode_yaml_escapes_decodes_all_yaml_1_2_simple_escapes() {
+        let cases = [
+            (r"\\", "\\"),
+            (r#"\""#, "\""),
+            (r"\/", "/"),
+            (r"\0", "\0"),
+            (r"\a", "\u{0007}"),
+            (r"\b", "\u{0008}"),
+            (r"\t", "\t"),
+            ("\\\t", "\t"),
+            (r"\n", "\n"),
+            (r"\v", "\u{000B}"),
+            (r"\f", "\u{000C}"),
+            (r"\r", "\r"),
+            (r"\e", "\u{001B}"),
+            (r"\ ", " "),
+            (r"\N", "\u{0085}"),
+            (r"\_", "\u{00A0}"),
+            (r"\L", "\u{2028}"),
+            (r"\P", "\u{2029}"),
+            (r"\q", r"\q"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(decode_yaml_escapes(input), expected, "{input:?}");
+        }
     }
 }

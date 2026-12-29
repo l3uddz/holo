@@ -366,12 +366,15 @@ fn read_managed(file: &File, path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+const REFUSE_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
 /// A `compose.yml` that is a link, or lies behind one. holo never writes
 /// through a link, so a managed one is an error. Only the first line of a
 /// regular file is read, to tell.
 fn refuse_if_managed(path: &Path) -> Result<Option<Inspected>> {
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = sys::openat(CWD, path, flags, Mode::empty())
+    let file = sys::openat(CWD, path, REFUSE_OPEN_FLAGS, Mode::empty())
         .map(File::from)
         .map_err(io::Error::from)
         .with_context(|| cannot_read(path))?;

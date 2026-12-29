@@ -9,8 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, ErrorKind, IsTerminal as _};
-use std::os::fd::AsFd as _;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -22,7 +21,7 @@ use holo_docker_core::registry;
 use holo_docker_core::stack::{OLD_GROUPS, SERVICE_FILE, Stack, is_dns_label};
 
 use crate::managed;
-use crate::questions::{Answer, Answers, Metadata, Prompts, Questions};
+use crate::questions::{Answer, Answers, Metadata, Questions};
 use crate::render;
 
 /// A built-in template, chosen with `--template`.
@@ -166,22 +165,7 @@ impl Template {
             );
             return Ok(BuiltInAnswers::default());
         }
-        let stdin = io::stdin();
-        let terminal = stdin.is_terminal() && io::stderr().is_terminal();
-        let mut locked = stdin.lock();
-        let mut stderr = io::stderr();
-        let responses = questions.ask(
-            name,
-            set,
-            &BTreeMap::new(),
-            |_| false,
-            &mut Prompts {
-                terminal,
-                echo_fd: terminal.then(|| stdin.as_fd()),
-                input: &mut locked,
-                output: &mut stderr,
-            },
-        )?;
+        let responses = questions.ask_stdio(name, set, &BTreeMap::new(), |_| false)?;
         Ok(BuiltInAnswers(responses.answers))
     }
 }
@@ -401,9 +385,7 @@ pub(crate) fn write(stack: &Stack, name: &str, contents: &str) -> Result<PathBuf
     })?;
     let path = dir.join(SERVICE_FILE);
     if let Err(err) = files::write_durable(&path, contents) {
-        if !path.exists() {
-            let _ = fs::remove_dir(&dir);
-        }
+        let _ = fs::remove_dir(&dir);
         return Err(err);
     }
     Ok(path)
@@ -1198,11 +1180,31 @@ mod tests {
     }
 
     #[test]
-    fn check_free_refuses_dangling_symlink() {
+    fn check_free_refuses_dangling_symlink_and_propagates_inspection_errors() {
         let (tmp, stack) = empty_stack();
         std::os::unix::fs::symlink(tmp.path().join("missing"), tmp.path().join("web")).unwrap();
         let err = check_free(&stack, "web").unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
+
+        fs::write(tmp.path().join("blocker"), "").unwrap();
+        let err = check_free(&stack, "blocker/child").unwrap_err().to_string();
+        assert!(err.contains("failed to inspect"), "{err}");
+    }
+
+    #[test]
+    fn builtin_templates_have_expected_descriptions() {
+        assert_eq!(
+            Template::Dockflare.description(),
+            "Manage Cloudflare tunnel routes"
+        );
+        assert_eq!(
+            Template::Caddy.description(),
+            "Serve direct routes through Caddy"
+        );
+        assert_eq!(
+            Template::Autoheal.description(),
+            "Restart unhealthy containers"
+        );
     }
 
     #[test]

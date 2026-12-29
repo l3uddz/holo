@@ -345,8 +345,18 @@ impl Stack {
 }
 
 fn is_dangling_link(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_symlink() => Ok(!Lookup::Strict.exists(path)?),
+    classify_dangling(path, fs::symlink_metadata(path), || {
+        Lookup::Strict.exists(path)
+    })
+}
+
+fn classify_dangling(
+    path: &Path,
+    meta: std::io::Result<fs::Metadata>,
+    target_exists: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    match meta {
+        Ok(metadata) if metadata.is_symlink() => Ok(!target_exists()?),
         Ok(_) => Ok(false),
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(false)
@@ -977,5 +987,35 @@ mod tests {
         fs::create_dir(tmp.path().join("plex/.disabled")).unwrap();
         let stack = Stack::open(tmp.path()).unwrap();
         assert!(one(&stack, "plex").is_enabled());
+    }
+
+    #[test]
+    fn classify_dangling_distinguishes_regular_symlinks_and_inspect_errors() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("compose.yml");
+        fs::write(&file, "").unwrap();
+        let link = tmp.path().join("link.yml");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+
+        // A regular file is never reported as a dangling link even if target_exists returns false.
+        assert!(!classify_dangling(&file, fs::symlink_metadata(&file), || Ok(false)).unwrap());
+        assert!(classify_dangling(&link, fs::symlink_metadata(&link), || Ok(false)).unwrap());
+        assert!(!classify_dangling(&link, fs::symlink_metadata(&link), || Ok(true)).unwrap());
+        assert!(
+            !classify_dangling(
+                &file,
+                Err(std::io::Error::from(ErrorKind::NotFound)),
+                || Ok(false)
+            )
+            .unwrap()
+        );
+        assert!(
+            classify_dangling(
+                &file,
+                Err(std::io::Error::from(ErrorKind::PermissionDenied)),
+                || Ok(false)
+            )
+            .is_err()
+        );
     }
 }

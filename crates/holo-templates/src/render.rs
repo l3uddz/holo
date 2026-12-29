@@ -130,10 +130,8 @@ fn find_tag(line: &str, number: usize) -> Result<Option<usize>> {
     let mut rest = line;
     loop {
         let tag = rest.find(BLOCK_START);
-        let placeholder = rest
-            .find(NAME_START)
-            .filter(|&start| tag.is_none_or(|tag| start < tag));
-        let Some(start) = placeholder else {
+        let prefix = tag.map_or(rest, |index| &rest[..=index]);
+        let Some(start) = prefix.find(NAME_START) else {
             return Ok(tag.map(|tag| line.len() - rest.len() + tag));
         };
         rest = after_name(&rest[start + NAME_START.len()..]).with_context(|| {
@@ -515,5 +513,41 @@ default = "example"
             format!("{error:#}").contains("larger than 1 MiB"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn bounded_writer_accepts_exact_limit_and_rejects_one_byte_over() {
+        let mut bounded = Bounded(Vec::new());
+        let exact = vec![b'a'; usize::try_from(RENDER_LIMIT).unwrap()];
+        bounded.write_all(&exact).unwrap();
+        let err = bounded.write_all(b"b").unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
+    }
+
+    #[test]
+    fn find_tag_validates_placeholders_before_and_overlapping_a_block_tag() {
+        for source in [
+            "[[% if true %]\n[% endif %]\n",
+            "a: [[ \" [% raw %]\n[% endraw %]\n",
+        ] {
+            let err = validate(source).unwrap_err().to_string();
+            assert!(err.starts_with("line 1: `[[ ]]`"), "{source:?}: {err}");
+        }
+        let err = validate("[[ name ]] [% if true %]\n[% endif %]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must stand alone on one line"), "{err}");
+    }
+
+    #[test]
+    fn block_end_handles_escaped_quotes_nested_quotes_and_percent_operators() {
+        for source in [
+            "[% if value == \"\\\"%]\" %]\nok\n[% endif %]\n",
+            "[% if value == \"'%]\" %]\nok\n[% endif %]\n",
+            "[% if value == \"a\" %]\nok\n[% endif %]\n",
+            "[% if 5 % 2 == 1 %]\nok\n[% endif %]\n",
+        ] {
+            validate(source).unwrap_or_else(|err| panic!("{source:?}: {err:#}"));
+        }
     }
 }

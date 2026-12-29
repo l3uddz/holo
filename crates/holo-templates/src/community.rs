@@ -3,8 +3,6 @@
 //! `holo docker configure`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, IsTerminal as _};
-use std::os::fd::AsFd as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
@@ -18,7 +16,7 @@ use tracing::warn;
 
 use crate::infra::{self, Names};
 use crate::managed::{self, Inspected, Origin};
-use crate::questions::{Answer, Prompts};
+use crate::questions::Answer;
 use crate::repos::{RepoTemplate, Repos};
 use crate::scaffold::{self, Template, check_new_name};
 use crate::template_check::ComposeFile;
@@ -130,22 +128,7 @@ fn configure_builtin(
     ensure_not_edited(&id, found, file, force)?;
     let stored = builtin_stored_answers(&id, file, template, installed);
     let service = &file.header.service;
-    let stdin = io::stdin();
-    let terminal = stdin.is_terminal() && io::stderr().is_terminal();
-    let mut locked = stdin.lock();
-    let mut stderr = io::stderr();
-    let responses = questions.ask(
-        service,
-        set,
-        &stored,
-        |_| false,
-        &mut Prompts {
-            terminal,
-            echo_fd: terminal.then(|| stdin.as_fd()),
-            input: &mut locked,
-            output: &mut stderr,
-        },
-    )?;
+    let responses = questions.ask_stdio(service, set, &stored, |_| false)?;
     let contents = managed::managed_with_answers(template, service, &responses.answers)?;
     if !file.edited && installed == template.version() && file.has_body_of(&contents) {
         note!("nothing changed in {id}");
@@ -279,22 +262,13 @@ impl Draft {
         stored: &BTreeMap<String, Answer>,
     ) -> Result<Self> {
         let env_file = dotenv::read(&stack.root().join(".env"))?;
-        let stdin = io::stdin();
-        let terminal = stdin.is_terminal() && io::stderr().is_terminal();
-        let mut locked = stdin.lock();
-        let mut stderr = io::stderr();
-        let responses = template.metadata.questions.ask(
-            service,
-            set,
-            stored,
-            |variable| is_set(config, &env_file, variable),
-            &mut Prompts {
-                terminal,
-                echo_fd: terminal.then(|| stdin.as_fd()),
-                input: &mut locked,
-                output: &mut stderr,
-            },
-        )?;
+        let responses =
+            template
+                .metadata
+                .questions
+                .ask_stdio(service, set, stored, |variable| {
+                    is_set(config, &env_file, variable)
+                })?;
         let contents = managed::from_repository(template, service, &responses.answers)
             .with_context(|| format!("cannot use the {template}"))?;
         let compose = ComposeFile::read(&contents, &config.preference_exports())
@@ -366,4 +340,64 @@ pub(crate) fn is_set(config: &Config, env_file: &HashMap<String, String>, variab
         },
         |value| !value.is_empty(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn builtin_stored_answers_skips_pre_answer_versions_without_warning_and_reads_newer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body = "# caddy v7 body\nservices: {}\n";
+        let v7 = format!(
+            "# holo-template: template=caddy version=7 service=caddy sha256={}\n{body}",
+            managed::sha256(body.as_bytes())
+        );
+        fs::write(tmp.path().join(SERVICE_FILE), &v7).unwrap();
+        let v7_file = managed::inspect(tmp.path()).unwrap().unwrap();
+
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogBuffer(Arc::clone(&writer)))
+            .finish();
+        let pre = tracing::subscriber::with_default(subscriber, || {
+            builtin_stored_answers("infra/caddy", &v7_file, Template::Caddy, 7)
+        });
+        assert!(pre.is_empty());
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("cannot read the old answers"), "{logged}");
+
+        let answers = Template::Caddy
+            .questions()
+            .unwrap()
+            .resolve_answers("caddy", None, &["http3=true".to_owned()])
+            .unwrap();
+        let v8 = managed::managed_with_version(Template::Caddy, 8, "caddy", &answers).unwrap();
+        fs::write(tmp.path().join(SERVICE_FILE), &v8).unwrap();
+        let v8_file = managed::inspect(tmp.path()).unwrap().unwrap();
+        assert_eq!(
+            builtin_stored_answers("infra/caddy", &v8_file, Template::Caddy, 8).get("http3"),
+            Some(&Answer::Bool(true))
+        );
+    }
 }

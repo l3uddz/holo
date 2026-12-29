@@ -208,9 +208,9 @@ impl Questions {
     /// there are more than `limit`.
     pub(crate) fn combinations(&self, service: &str, limit: usize) -> Result<(Vec<Answers>, bool)> {
         let mut complete = Vec::new();
-        let mut pending = vec![(0, Answers::default())];
-        while let Some((index, answers)) = pending.pop() {
-            let Some(question) = self.0.get(index) else {
+        let mut pending = vec![(self.0.as_slice(), Answers::default())];
+        while let Some((rest, answers)) = pending.pop() {
+            let Some((question, tail)) = rest.split_first() else {
                 if complete.len() == limit {
                     return Ok((complete, true));
                 }
@@ -218,14 +218,14 @@ impl Questions {
                 continue;
             };
             if question.kind == Kind::Variable || !question.applies(&answers) {
-                pending.push((index + 1, answers));
+                pending.push((tail, answers));
                 continue;
             }
             // The last one pushed comes first.
             for answer in question.samples(service)?.into_iter().rev() {
                 let mut answers = answers.clone();
                 answers.0.push((question.name.clone(), answer));
-                pending.push((index + 1, answers));
+                pending.push((tail, answers));
             }
         }
         Ok((complete, false))
@@ -451,7 +451,7 @@ secret = true
         input: &str,
     ) -> (Result<Responses>, String) {
         let mut input = input.as_bytes();
-        let mut output = Vec::new();
+        let mut output = BoundedOutput::default();
         let mut prompts = Prompts {
             terminal,
             echo_fd: None,
@@ -466,7 +466,25 @@ secret = true
             |_| false,
             &mut prompts,
         );
-        (result, String::from_utf8(output).unwrap())
+        (result, String::from_utf8(output.0).unwrap())
+    }
+
+    #[derive(Default)]
+    struct BoundedOutput(Vec<u8>);
+
+    impl Write for BoundedOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            const LIMIT: usize = 64 * 1024;
+            if self.0.len().saturating_add(bytes.len()) > LIMIT {
+                return Err(io::Error::other("prompt test output exceeded limit"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     fn assert_bad(questions: &str, message: &str) {
@@ -716,6 +734,7 @@ secret = true
             (&["access=example-value"], "choose one of"),
             (&["access=3"], "choose one of"),
             (&["gpu=y"], "yes, no, true or false"),
+            (&["gpu=n"], "yes, no, true or false"),
             (
                 &["access=1", "hostname=example-value"],
                 "condition is false",
@@ -791,7 +810,7 @@ secret = true
     fn variables_are_separate_and_secret_input_uses_the_shared_reader() {
         let questions = metadata(&format!("{BOOL}{VAR}")).unwrap().questions;
         let mut input = &b"n\nexample-claim\n"[..];
-        let mut output = Vec::new();
+        let mut output = BoundedOutput::default();
         let mut prompts = Prompts {
             terminal: true,
             echo_fd: None,
@@ -809,7 +828,7 @@ secret = true
             serde_json::to_string(&responses.answers).unwrap(),
             r#"{"gpu":false}"#
         );
-        let output = String::from_utf8(output).unwrap();
+        let output = String::from_utf8(output.0).unwrap();
         assert!(
             output.contains("Enter the claim") && !output.contains("example-claim"),
             "{output}"
@@ -879,7 +898,7 @@ choices = [{ value = "lan" }, { value = "lan", label = "Again" }]
             (true, false, true),
         ] {
             let mut input = if prompted { &b"\n"[..] } else { &b""[..] };
-            let mut output = Vec::new();
+            let mut output = BoundedOutput::default();
             let mut prompts = Prompts {
                 terminal,
                 echo_fd: None,
@@ -898,7 +917,7 @@ choices = [{ value = "lan" }, { value = "lan", label = "Again" }]
             assert!(responses.variables.is_empty());
             assert_eq!(serde_json::to_string(&responses.answers).unwrap(), "{}");
             assert_eq!(
-                String::from_utf8(output)
+                String::from_utf8(output.0)
                     .unwrap()
                     .contains("Enter the claim"),
                 prompted
@@ -1067,5 +1086,12 @@ choices = [{ value = "lan" }, { value = "lan", label = "Again" }]
                 && err.contains("--set gpu=<answer>"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn answers_is_empty_reflects_whether_any_answers_are_recorded() {
+        assert!(Answers::default().is_empty());
+        let non_empty = Answers(vec![("gpu".to_owned(), Answer::Bool(false))]);
+        assert!(!non_empty.is_empty());
     }
 }

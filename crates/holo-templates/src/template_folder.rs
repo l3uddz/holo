@@ -175,10 +175,18 @@ fn read_file(dir: &Path, name: &str) -> Option<Result<String>> {
     read_file_with_id(dir, name).map(|res| res.map(|(text, _)| text))
 }
 
+const TEMPLATE_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
+const ANSWERS_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
 fn read_file_with_id(dir: &Path, name: &str) -> Option<Result<(String, FileId)>> {
     let path = dir.join(name);
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match sys::openat(CWD, &path, flags, Mode::empty()) {
+    let file = match sys::openat(CWD, &path, TEMPLATE_OPEN_FLAGS, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) => return None,
         Err(Errno::LOOP) => {
@@ -261,8 +269,7 @@ fn read_local_template(dir: &Path, name: &str) -> Result<(Contents, Vec<(&'stati
 }
 
 fn read_answers_file(path: &Path) -> Result<(String, FileId)> {
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = sys::openat(CWD, path, flags, Mode::empty())
+    let file = sys::openat(CWD, path, ANSWERS_OPEN_FLAGS, Mode::empty())
         .map(File::from)
         .map_err(io::Error::from)
         .with_context(|| format!("cannot read {}", path.display()))?;
@@ -581,5 +588,16 @@ services:
                 .is_file()
         );
         assert_eq!(fs::read_to_string(&unrelated).unwrap(), "kept\n");
+    }
+
+    #[test]
+    fn check_output_not_input_propagates_non_not_found_metadata_errors() {
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "").unwrap();
+        let err = check_output_not_input(&blocker.join("out.yml"), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot inspect"), "{err}");
     }
 }

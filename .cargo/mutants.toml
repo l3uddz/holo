@@ -11,4 +11,6 @@ exclude_globs = [
 exclude_re = [
     # On x86_64-linux (the only CI/release target), cfg!(all(target_arch = "x86_64", target_os = "linux")) is compile-time true.
     "^crates/holo-update/src/release\\.rs:\\d+:\\d+: replace check_target -> Result<\\(\\)> with Ok\\(\\(\\)\\)$",
+    # Every current built-in Template variant is an infra template (no wildcard arm so future variants must choose).
+    "^crates/holo-templates/src/scaffold\\.rs:\\d+:\\d+: replace Template::is_infra -> bool with true$",
 ]
