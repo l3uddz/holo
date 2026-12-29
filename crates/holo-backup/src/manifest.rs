@@ -426,9 +426,14 @@ mod tests {
 
     #[test]
     fn run_seconds_reverse_the_run_name() {
-        for seconds in [0, 951_782_400, 1_795_984_255, 4_107_542_399] {
+        for seconds in [0, 951_782_400, 1_795_984_255, 4_107_542_399, 4_107_542_400] {
             assert_eq!(run_seconds(&timestamp(seconds)), Some(seconds));
         }
+        assert_eq!(timestamp(4_107_542_400), "21000301T000000Z");
+        assert_eq!(timestamp(1_777_593_600), "20260501T000000Z");
+        assert_eq!(run_seconds("20260501T000000Z"), Some(1_777_593_600));
+        assert_eq!(run_seconds("20261301T000000Z"), None);
+        assert_eq!(run_seconds("20260100T000000Z"), None);
         assert_eq!(run_seconds("latest"), None);
     }
 
@@ -468,16 +473,156 @@ mod tests {
     fn delta_space_reserve_scales_with_capacity_and_caps_at_one_gib() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        assert_eq!(delta_space_reserve(0), 0);
-        assert_eq!(delta_space_reserve(512 * MIB), 512 * MIB / 100);
-        assert_eq!(delta_space_reserve(50 * GIB), 50 * GIB / 100);
-        assert_eq!(delta_space_reserve(100 * GIB), GIB);
-        assert_eq!(delta_space_reserve(10 * 1024 * GIB), GIB);
-        assert_eq!(delta_space_reserve(u64::MAX), GIB);
+        for (capacity, expected) in [
+            (0, 0),
+            (512 * MIB, 512 * MIB / 100),
+            (50 * GIB, 50 * GIB / 100),
+            (100 * GIB, GIB),
+            (10 * 1024 * GIB, GIB),
+            (u64::MAX, GIB),
+        ] {
+            assert_eq!(delta_space_reserve(capacity), expected);
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let space = filesystem_space(dir.path()).unwrap();
-        assert!(space.capacity > 0);
-        assert!(space.capacity >= space.free);
+        assert!(space.capacity > 0 && space.capacity >= space.free);
+        assert!(free_space(dir.path()).unwrap() > 1);
+        let file = dir.path().join("regular");
+        fs::write(&file, "x").unwrap();
+        assert!(free_space(&file.join("child")).is_err());
+    }
+
+    #[test]
+    fn host_name_and_now_report_valid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load_from(dir.path().join("config.toml"), |name| {
+            (name == "HOLO_HOSTNAME").then(|| "box1".to_owned())
+        })
+        .unwrap();
+        assert_eq!(host_name(&cfg).unwrap(), "box1");
+
+        let default_cfg = Config::load_from(dir.path().join("c2.toml"), |_| None).unwrap();
+        let detected = host_name(&default_cfg).unwrap();
+        assert!(!detected.is_empty() && detected != "xyzzy", "{detected}");
+
+        let ts = now().unwrap();
+        assert!(is_timestamp(ts.as_bytes()), "{ts}");
+    }
+
+    #[test]
+    fn manifest_health_and_expected_canonical_id_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let mut manifest = Manifest::new(&cfg, "0.32.0", "20261220T030000Z".into()).unwrap();
+        assert!(manifest.healthy());
+        let mut cfg_arch = Archive::new(Kind::Config, "holo".into(), None, "live");
+        assert_eq!(cfg_arch.expected_canonical_id(), None);
+        cfg_arch.snapshot_id = Some("snap1".into());
+        assert_eq!(cfg_arch.expected_canonical_id(), Some("snap1"));
+        cfg_arch.canonical_id = Some("canon1".into());
+        assert_eq!(cfg_arch.expected_canonical_id(), Some("canon1"));
+        manifest.archives.push(cfg_arch);
+
+        manifest.archives.push(Archive::new(
+            Kind::App,
+            "plex".into(),
+            Some("media".into()),
+            "live",
+        ));
+        let parsed = Manifest::parse(&toml::to_string(&manifest).unwrap()).unwrap();
+        assert!(parsed.healthy());
+
+        manifest.archives[1].status = Status::Failed;
+        assert!(!manifest.healthy());
+    }
+
+    #[test]
+    fn manifest_validate_rejects_duplicate_and_invalid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let mut manifest = Manifest::new(&cfg, "0.32.0", "20261220T030000Z".into()).unwrap();
+        manifest
+            .archives
+            .push(Archive::new(Kind::Config, "holo".into(), None, "live"));
+        manifest.archives.push(Archive::new(
+            Kind::App,
+            "plex".into(),
+            Some("media".into()),
+            "live",
+        ));
+
+        let mut dup = manifest.clone();
+        dup.archives.push(Archive::new(
+            Kind::App,
+            "plex".into(),
+            Some("media".into()),
+            "live",
+        ));
+        assert!(dup.validate().is_err());
+
+        let mut bad_cfg = manifest.clone();
+        bad_cfg.archives[0].name = "bad_name".into();
+        assert!(bad_cfg.validate().is_err());
+
+        let mut bad_app = manifest.clone();
+        bad_app.archives[1].name = ".hidden".into();
+        assert!(bad_app.validate().is_err());
+
+        manifest.stacks.push(Stack {
+            name: "bad/stack".into(),
+            path: PathBuf::from("/tmp/s"),
+            relative: None,
+            labels_unread: false,
+        });
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn backup_dir_and_private_dir_helpers_enforce_isolation_and_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let priv_dir = root.join("priv");
+        private_dir(&priv_dir).unwrap();
+        assert_eq!(
+            fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(private_dir(&priv_dir).is_err());
+
+        let nested = root.join("backups/nested");
+        create_backup_dir(&nested).unwrap();
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let blocker = root.join("file");
+        fs::write(&blocker, "x").unwrap();
+        assert!(create_backup_dir(&blocker.join("child")).is_err());
+
+        let data_dir = root.join("data");
+        let cfg_dir = root.join("cfg");
+        let bak_dir = root.join("bak");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&bak_dir).unwrap();
+        let cfg = Config::load_from(cfg_dir.join("config.toml"), |name| match name {
+            "HOLO_DATA_DIR" => Some(data_dir.display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(bak_dir.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(backup_dir(&cfg).unwrap(), bak_dir);
+
+        // backup_dir inside data_dir is rejected.
+        let inside = Config::load_from(cfg_dir.join("c2.toml"), |name| match name {
+            "HOLO_DATA_DIR" => Some(data_dir.display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(data_dir.join("sub").display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(backup_dir(&inside).is_err());
     }
 }

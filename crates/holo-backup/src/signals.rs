@@ -559,7 +559,10 @@ fn wait_for_restic_exit_with(
         .iter()
         .map(|name| (name.clone(), (start, false)))
         .collect();
-    while has_active_graceful_restic(state) && Instant::now() < deadline {
+    while has_active_graceful_restic(state) {
+        if Instant::now() >= deadline {
+            break;
+        }
         if last_retry.elapsed() >= retry_step && has_unsignaled_graceful(state, signaled) {
             let before = signaled.len();
             cancel_helpers_with(
@@ -938,6 +941,46 @@ impl Drop for BridgeTicket<'_> {
 mod tests {
     use super::*;
 
+    fn wait_child_bounded(child: &mut Child, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_ticket_bounded(mut child: Child, ticket: Ticket<'_>, timeout: Duration) -> ExitStatus {
+        let pid = child.id();
+        let stat_path = format!("/proc/{pid}/stat");
+        let deadline = Instant::now() + timeout;
+        loop {
+            let dead = match std::fs::read_to_string(&stat_path) {
+                Ok(stat) => stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.bytes().next())
+                    .is_some_and(|state| matches!(state, b'Z' | b'X' | b'x')),
+                Err(_) => true,
+            };
+            if dead {
+                return ticket.wait(child).unwrap();
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                drop(ticket);
+                let _ = child.wait();
+                panic!("tracked child did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn stopped_message_includes_recovery_hint_only_when_journal_exists() {
         let plain = stopped_message(SIGINT, false);
@@ -1008,7 +1051,7 @@ mod tests {
             false
         });
 
-        let status = child.wait().unwrap();
+        let status = wait_child_bounded(&mut child, Duration::from_secs(2));
         assert_eq!(attempts, 2);
         assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
     }
@@ -1037,7 +1080,7 @@ mod tests {
             killed.extend_from_slice(names);
         });
         assert_eq!(killed, ["holo-helper-force"]);
-        let status = child.wait().unwrap();
+        let status = wait_child_bounded(&mut child, Duration::from_secs(2));
         assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
     }
 
@@ -1088,13 +1131,13 @@ mod tests {
     fn graceful_shutdown_signals_restic_before_terminating_bridges() {
         use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 
-        let mut restic = Command::new("sleep")
-            .arg("60")
+        let mut restic = Command::new("env")
+            .args(["--default-signal=INT", "sleep", "60"])
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut bridge = Command::new("sleep")
-            .arg("60")
+        let mut bridge = Command::new("env")
+            .args(["--default-signal=TERM", "sleep", "60"])
             .process_group(0)
             .spawn()
             .unwrap();
@@ -1112,14 +1155,14 @@ mod tests {
 
         let wait_state = Arc::clone(&state);
         let reaper = std::thread::spawn(move || {
-            let status = restic.wait().unwrap();
+            let status = wait_child_bounded(&mut restic, Duration::from_secs(3));
             wait_state.host_restic.lock().unwrap().remove(&1);
             status
         });
 
         graceful_shutdown(&[], &state, Duration::from_secs(2));
+        let bridge_status = wait_child_bounded(&mut bridge, Duration::from_secs(2));
         let restic_status = reaper.join().unwrap();
-        let bridge_status = bridge.wait().unwrap();
         assert_eq!(restic_status.signal(), Some(Signal::INT.as_raw()));
         assert_eq!(bridge_status.signal(), Some(Signal::TERM.as_raw()));
     }
@@ -1284,7 +1327,7 @@ mod tests {
         let (long_child, long_ticket) = interrupt.spawn_restic_cleanup(&mut long).unwrap();
         interrupt.state.forced.store(true, Ordering::Release);
         force_kill_tracked(&[], &interrupt.state);
-        let killed = long_ticket.wait(long_child).unwrap();
+        let killed = wait_ticket_bounded(long_child, long_ticket, Duration::from_secs(2));
         assert_eq!(
             killed.signal(),
             Some(Signal::KILL.as_raw()),
@@ -1302,8 +1345,9 @@ mod tests {
     fn spawn_sleep(interrupt: &Interrupt) -> (Child, Ticket<'_>) {
         use std::os::unix::process::CommandExt as _;
 
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30").process_group(0);
+        let mut cmd = Command::new("env");
+        cmd.args(["--default-signal=INT", "sleep", "30"])
+            .process_group(0);
         interrupt.spawn_restic(&mut cmd).unwrap()
     }
 
@@ -1312,7 +1356,7 @@ mod tests {
 
         for (child, ticket) in children {
             assert_eq!(
-                ticket.wait(child).unwrap().signal(),
+                wait_ticket_bounded(child, ticket, Duration::from_secs(2)).signal(),
                 Some(expected.as_raw())
             );
         }
@@ -1380,6 +1424,238 @@ mod tests {
         assert_eq!(
             interrupted.to_string(),
             "verification interrupted; the backup run was saved"
+        );
+    }
+
+    #[test]
+    fn interrupted_display_and_finish_helpers_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+
+        assert_eq!(Cancelled.to_string(), "backup or restore interrupted");
+        assert!(interrupt.check().is_ok());
+        assert_eq!(interrupt.finish("backup", Ok(7usize)).unwrap(), 7);
+        assert_eq!(interrupt.finish_upload(Ok(8usize)).unwrap(), 8);
+
+        interrupt.state.cancelled.store(true, Ordering::Release);
+        assert!(interrupt.check().unwrap_err().is::<Cancelled>());
+        let cmd_err = interrupt
+            .finish::<()>("backup", Err(anyhow::anyhow!("boom")))
+            .unwrap_err();
+        let cmd_int = cmd_err.downcast_ref::<Interrupted>().unwrap();
+        assert_eq!(
+            (cmd_int.after_backup(), cmd_int.to_string().as_str()),
+            (false, "backup interrupted")
+        );
+        assert!(cmd_int.failure().unwrap().to_string().contains("boom"));
+
+        let up_err = interrupt
+            .finish_upload::<()>(Err(Cancelled.into()))
+            .unwrap_err();
+        let up_int = up_err.downcast_ref::<Interrupted>().unwrap();
+        assert!(up_int.after_backup() && up_int.to_string().contains("upload interrupted"));
+    }
+
+    #[test]
+    fn spawn_helpers_track_and_reap_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+
+        let mut hcmd = Command::new("/bin/sh");
+        hcmd.args(["-c", "printf 'helper-err' >&2"])
+            .stderr(std::process::Stdio::piped());
+        let (hchild, hticket) = interrupt.spawn("h1", &mut hcmd).unwrap();
+        assert!(has_active_helpers(&interrupt.state));
+        let hout = hticket.wait_with_output(hchild).unwrap();
+        assert!(hout.status.success() && hout.stderr == b"helper-err");
+        assert!(!has_active_helpers(&interrupt.state));
+    }
+
+    #[test]
+    fn spawn_restic_helper_and_bridge_track_and_reap_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+
+        let mut gcmd = Command::new("true");
+        let (gchild, gticket) = interrupt.spawn_restic_helper("g1", &mut gcmd).unwrap();
+        assert!(has_active_graceful_restic(&interrupt.state));
+        assert!(gticket.wait(gchild).unwrap().success());
+        assert!(!has_active_graceful_restic(&interrupt.state));
+
+        let mut bcmd = Command::new("true");
+        let (bchild, bticket) = interrupt.spawn_bridge(&mut bcmd).unwrap();
+        assert_eq!(interrupt.state.bridges.lock().unwrap().len(), 1);
+        assert!(bticket.wait(bchild).unwrap().success());
+        assert!(interrupt.state.bridges.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spawn_rclone_missing_binary_and_run_probe_cancel_work() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[]).unwrap();
+
+        let mut missing_bin = Command::new("/nonexistent/holo-rclone-bin");
+        assert!(
+            interrupt
+                .spawn_bridge(&mut missing_bin)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("rclone is missing")
+        );
+        assert!(
+            interrupt
+                .spawn_rclone(&mut missing_bin)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("rclone is missing")
+        );
+
+        let mut rcmd = Command::new("env");
+        rcmd.args(["--default-signal=TERM", "sleep", "30"])
+            .process_group(0);
+        let (rchild, rticket) = interrupt.spawn_rclone(&mut rcmd).unwrap();
+        cancel_rclone(&interrupt.state, SIGTERM);
+        let rstat = wait_ticket_bounded(rchild, rticket, Duration::from_secs(2));
+        assert_eq!(rstat.signal(), Some(Signal::TERM.as_raw()));
+
+        let mut ok_probe = Command::new("/bin/sh");
+        ok_probe.args(["-c", "printf ok"]).process_group(0);
+        let pout = interrupt
+            .run_probe(&mut ok_probe, Duration::from_secs(5), "ok probe")
+            .unwrap();
+        assert_eq!(pout.stdout, b"ok");
+        assert!(interrupt.state.probes.lock().unwrap().is_empty());
+
+        let mut slow_probe = Command::new("sleep");
+        slow_probe.arg("10").process_group(0);
+        let perr = interrupt
+            .run_probe(&mut slow_probe, Duration::from_millis(80), "slow probe")
+            .unwrap_err()
+            .to_string();
+        assert!(perr.contains("timed out waiting for slow probe"), "{perr}");
+
+        interrupt.with_cancel_handle(|handle| {
+            assert_eq!(interrupt.state.probes.lock().unwrap().len(), 1);
+            cancel_probes(&interrupt.state);
+            let mut blocked = Command::new("sleep");
+            blocked.arg("10").process_group(0);
+            assert!(handle.output(&mut blocked).is_err());
+        });
+        assert!(interrupt.state.probes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wait_for_restic_exit_retries_unsignaled_and_docker_kill_reports_success() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Late-arriving unsignaled graceful helper gets signaled on retry_step and cleared.
+        let state = Arc::new(State::default());
+        state.children.lock().unwrap().insert(
+            "late-helper".to_owned(),
+            TrackedHelper {
+                pid: 111_111,
+                graceful: true,
+            },
+        );
+        let mut signaled = BTreeSet::new();
+        assert!(has_unsignaled_graceful(&state, &signaled));
+        let clear = Arc::clone(&state);
+        let mut seen = Vec::new();
+        wait_for_restic_exit_with(
+            &state,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            Duration::from_millis(80),
+            &mut signaled,
+            |name| {
+                seen.push(name.to_owned());
+                if seen.len() == 2 {
+                    clear.children.lock().unwrap().remove(name);
+                }
+                true
+            },
+        );
+        assert_eq!(seen, ["late-helper", "late-helper"]);
+        assert!(!has_unsignaled_graceful(&state, &signaled));
+
+        // Fake docker binary verifies run_docker_kill, cancel_helpers, and force_kill_helpers.
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let log_path = bin_dir.path().join("docker.log");
+        let fake_docker = bin_dir.path().join("docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOLO_KILL_LOG\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = vec![
+            ("PATH".to_owned(), bin_dir.path().display().to_string()),
+            ("HOLO_KILL_LOG".to_owned(), log_path.display().to_string()),
+        ];
+
+        assert!(run_docker_kill(
+            &env,
+            &["--signal", "SIGINT", "c1"],
+            None,
+            Duration::from_secs(2)
+        ));
+        state.children.lock().unwrap().insert(
+            "c2".to_owned(),
+            TrackedHelper {
+                pid: 999_999,
+                graceful: false,
+            },
+        );
+        cancel_helpers(&env, &state, HelperCancel::ImmediateNonGraceful, None);
+        force_kill_helpers(&env, &state);
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("kill --signal SIGINT c1"), "{log}");
+        assert!(log.contains("kill c2"), "{log}");
+    }
+
+    #[test]
+    fn stopped_at_once_writes_error_line_to_stderr() {
+        const PROBE_ENV: &str = "HOLO_TEST_STOPPED_AT_ONCE";
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("backup-stopped");
+            std::fs::write(&journal, "").unwrap();
+            stopped_at_once(SIGTERM, &journal);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "signals::tests::stopped_at_once_writes_error_line_to_stderr",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("TMPDIR", tmp.path())
+            .env(PROBE_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("interrupted by SIGTERM; stopped at once")
+                && stderr.contains("backup-stopped"),
+            "{stderr}"
         );
     }
 }

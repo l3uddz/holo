@@ -35,6 +35,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn now_reports_current_unix_timestamp() {
+        assert!(now() > 1_700_000_000);
+    }
+
+    #[test]
     fn the_age_follows_the_run_name() {
         let name = "20261202T155647Z";
         let start = run_seconds(name).unwrap();

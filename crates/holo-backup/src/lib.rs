@@ -349,3 +349,146 @@ fn run_nocow_swap(
         Err(nocow::SwapError::PostExchange(err)) => Err(err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct TestBackupCli {
+        #[command(flatten)]
+        args: BackupArgs,
+    }
+
+    #[derive(clap::Parser)]
+    struct TestRestoreCli {
+        #[command(flatten)]
+        args: RestoreArgs,
+    }
+
+    #[test]
+    fn run_helper_executes_filesystem_commands_and_rejects_bad_bridge_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let live = dir.path().join("live");
+        let old = dir.path().join("old");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("f"), "hello").unwrap();
+
+        let code = run_helper(HelperArgs {
+            command: HelperCommand::Exchange {
+                stage: stage.clone(),
+                live: live.clone(),
+                old,
+            },
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(live.join("f")).unwrap(), "hello");
+
+        let wrap = dir.path().join("wrap");
+        fs::create_dir_all(wrap.join("apps")).unwrap();
+        assert_eq!(
+            run_helper(HelperArgs {
+                command: HelperCommand::RemoveEmpty { path: wrap.clone() },
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!wrap.exists());
+
+        assert_eq!(
+            run_helper(HelperArgs {
+                command: HelperCommand::Remove { path: live.clone() },
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!live.exists());
+
+        assert!(
+            run_helper(HelperArgs {
+                command: HelperCommand::ResticBridge {
+                    socket: dir.path().join("missing.sock"),
+                    sentinel: "wrong".into(),
+                },
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn run_backup_run_restore_and_register_log_secrets_work() {
+        const PROBE_ENV: &str = "HOLO_TEST_LIB_PROBE";
+        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
+            let root = PathBuf::from(root_raw);
+            fs::write(root.join("env.toml"), "API_KEY = \"env-secret\"\n").unwrap();
+            let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+
+            // Non-empty RESTIC_PASSWORD is registered and masked; empty is not.
+            let guard = register_log_secrets(&cfg);
+            assert_eq!(
+                holo_log::mask_text("env-secret pw-lib"),
+                "******** ********"
+            );
+            drop(guard);
+
+            // write_helper_result emits RESULT_PREFIX + JSON to stderr.
+            write_helper_result(&serde_json::json!({"ok": true})).unwrap();
+
+            // run_backup dispatches `rm` and rejects invalid run name.
+            let cli = TestBackupCli::parse_from(["holo", "rm", "not-a-timestamp"]);
+            assert!(run_backup(&cli.args, &cfg, "0.32.0").is_err());
+
+            // run_restore rejects an invalid run name.
+            let restore_cli = TestRestoreCli::parse_from(["holo", "not-a-timestamp"]);
+            assert!(run_restore(&restore_cli.args, &cfg).is_err());
+
+            // run_nocow_swap writes PRE_EXCHANGE_PREFIX on pre-exchange error.
+            assert!(
+                run_nocow_swap(
+                    &root,
+                    &root.join("missing-live"),
+                    &root.join("missing-stage"),
+                    &root.join("old"),
+                    "20261220T030000Z",
+                    "fp",
+                )
+                .is_err()
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::run_backup_run_restore_and_register_log_secrets_work",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("TMPDIR", tmp.path())
+            .env("RESTIC_PASSWORD", "pw-lib")
+            .env(PROBE_ENV, tmp.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{}{{\"ok\":true}}", helper::RESULT_PREFIX)),
+            "{stderr}"
+        );
+        assert!(stderr.contains(helper::PRE_EXCHANGE_PREFIX), "{stderr}");
+    }
+}

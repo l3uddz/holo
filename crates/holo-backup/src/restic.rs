@@ -553,16 +553,18 @@ fn push_literal_spans(text: &str, needle: &str, spans: &mut Vec<RedactionSpan>) 
     if needle.is_empty() {
         return;
     }
-    let mut offset = 0usize;
-    while let Some(rel) = text[offset..].find(needle) {
-        let start = offset + rel;
+    let mut rest = text;
+    while let Some(rel) = rest.find(needle) {
+        let tail = &rest[rel..];
+        let start = text.len() - tail.len();
         spans.push(RedactionSpan {
             start,
             end: start + needle.len(),
             replacement: "********",
         });
-        let step = text[start..].chars().next().map_or(1, char::len_utf8);
-        offset = start + step;
+        let mut chars = tail.chars();
+        let _ = chars.next();
+        rest = chars.as_str();
     }
 }
 
@@ -613,14 +615,17 @@ fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
         line_starts.push(offset);
         offset += chunk.len();
     }
-    let mut i = 0usize;
-    while i < chunks.len() {
-        let line = chunks[i].strip_suffix('\n').unwrap_or(chunks[i]);
+    let mut skip_until = 0usize;
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i < skip_until {
+            continue;
+        }
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
         let (span, next_i) = earliest_diagnostic_span(text, &chunks, &line_starts, i, line);
         if let Some(span) = span {
             spans.push(span);
         }
-        i = next_i;
+        skip_until = next_i;
     }
 }
 
@@ -862,26 +867,16 @@ fn is_already_canonical(detail: &str, allowed: &[&str]) -> bool {
 }
 
 fn strip_quoted_for_classification(lower: &str) -> String {
-    let bytes = lower.as_bytes();
     let mut out = String::with_capacity(lower.len());
-    let mut i = 0usize;
+    let mut chars = lower.chars();
     let mut in_quotes = false;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && in_quotes && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && in_quotes {
+            let _ = chars.next();
+        } else if ch == '"' {
             in_quotes = !in_quotes;
-            i += 1;
-            continue;
-        }
-        if in_quotes {
-            i += 1;
-        } else {
-            let ch = lower[i..].chars().next().unwrap_or(' ');
+        } else if !in_quotes {
             out.push(ch);
-            i += ch.len_utf8();
         }
     }
     out
@@ -960,8 +955,8 @@ fn rclone_continuation_end(
     let rclone_prefixed = line.trim_start().starts_with("rclone:");
     let mut end = line_starts[index] + line.len();
     let mut next_i = index + 1;
-    while next_i < chunks.len() {
-        let next_line = chunks[next_i].strip_suffix('\n').unwrap_or(chunks[next_i]);
+    for (line_idx, chunk) in chunks.iter().enumerate().skip(index + 1) {
+        let next_line = chunk.strip_suffix('\n').unwrap_or(chunk);
         let trimmed = next_line.trim_start();
         let is_continuation = if rclone_prefixed {
             trimmed.starts_with("rclone:")
@@ -973,8 +968,8 @@ fn rclone_continuation_end(
         if !is_continuation {
             break;
         }
-        end = line_starts[next_i] + next_line.len();
-        next_i += 1;
+        end = line_starts[line_idx] + next_line.len();
+        next_i = line_idx + 1;
     }
     (end, next_i)
 }
@@ -984,17 +979,18 @@ fn collect_url_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
     if !text.contains("://") {
         return;
     }
-    let mut cursor = 0usize;
-    while let Some(rel_sep) = text[cursor..].find("://") {
-        let sep = cursor + rel_sep;
-        let after_scheme = sep + 3;
-        let scheme_start = find_scheme_start(text, cursor, sep);
-        let rest = &text[after_scheme..];
-        let body_len = find_url_body_len(text, scheme_start, rest);
-        push_url_body_spans(after_scheme, &rest[..body_len], spans);
+    let mut rest = text;
+    while let Some(rel_sep) = rest.find("://") {
+        let sep_tail = &rest[rel_sep..];
+        let sep = text.len() - sep_tail.len();
+        let after_str = sep_tail.strip_prefix("://").unwrap_or("");
+        let after_scheme = text.len() - after_str.len();
+        let scheme_start = find_scheme_start(text, sep);
+        let body_len = find_url_body_len(text, scheme_start, after_str);
+        push_url_body_spans(after_scheme, &after_str[..body_len], spans);
         // Advance past `://` (not `body_len`) so nested URLs inside a quoted
         // string are also redacted.
-        cursor = after_scheme;
+        rest = after_str;
     }
 }
 
@@ -1015,13 +1011,15 @@ fn collect_http_target_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
     ];
     let lower = text.to_ascii_lowercase();
     for &verb in VERBS {
-        let mut offset = 0usize;
-        while let Some(rel) = lower[offset..].find(verb) {
-            let start = offset + rel;
+        let mut rest = lower.as_str();
+        while let Some(rel) = rest.find(verb) {
+            let verb_tail = &rest[rel..];
+            let start = lower.len() - verb_tail.len();
+            let after_str = verb_tail.strip_prefix(verb).unwrap_or("");
+            let target_start = lower.len() - after_str.len();
             let at_boundary = start == 0
                 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
                     && lower.as_bytes()[start - 1] != b'_';
-            let target_start = start + verb.len();
             if at_boundary {
                 let target_len = find_double_quoted_end(&text.as_bytes()[target_start..]);
                 let target = &text[target_start..target_start + target_len];
@@ -1033,7 +1031,7 @@ fn collect_http_target_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
                     });
                 }
             }
-            offset = target_start;
+            rest = after_str;
         }
     }
 }
@@ -1101,18 +1099,13 @@ fn apply_redaction_spans(text: &str, mut spans: Vec<RedactionSpan>) -> String {
     out
 }
 
-fn find_scheme_start(text: &str, min_start: usize, sep: usize) -> usize {
-    let bytes = text.as_bytes();
-    let mut pos = sep;
-    while pos > min_start {
-        let b = bytes[pos - 1];
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
-            pos -= 1;
-        } else {
-            break;
-        }
-    }
-    pos
+fn find_scheme_start(text: &str, sep: usize) -> usize {
+    let valid_tail = text.as_bytes()[..sep]
+        .iter()
+        .rev()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        .count();
+    sep - valid_tail
 }
 
 fn find_url_body_len(text: &str, scheme_start: usize, rest: &str) -> usize {
@@ -1137,29 +1130,27 @@ fn find_url_body_len(text: &str, scheme_start: usize, rest: &str) -> usize {
 }
 
 fn find_escaped_quoted_end(bytes: &[u8]) -> usize {
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'"' | b'\n' | b'\r')
-            || (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"'))
+    let mut iter = bytes.iter().enumerate().peekable();
+    while let Some((i, &b)) = iter.next() {
+        if matches!(b, b'"' | b'\n' | b'\r')
+            || (b == b'\\' && iter.peek().is_some_and(|&(_, &next)| next == b'"'))
         {
             return i;
         }
-        i += 1;
     }
     bytes.len()
 }
 
 fn find_double_quoted_end(bytes: &[u8]) -> usize {
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
+    let mut iter = bytes.iter().enumerate();
+    while let Some((i, &b)) = iter.next() {
+        if b == b'\\' {
+            let _ = iter.next();
             continue;
         }
-        if matches!(bytes[i], b'"' | b'\n' | b'\r') {
+        if matches!(b, b'"' | b'\n' | b'\r') {
             return i;
         }
-        i += 1;
     }
     bytes.len()
 }
@@ -2996,19 +2987,18 @@ fn tree_contains_dir(blob: &RawTreeBlob, target: &[u8]) -> bool {
 /// Decodes a Restic tree node name encoded with Go's `strconv.Quote` (without
 /// outer quotes) back into exact raw OS filename bytes.
 pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
-    let bytes = quoted.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' {
-            out.push(bytes[i]);
-            i += 1;
+    let mut out = Vec::with_capacity(quoted.len());
+    let mut rest = quoted.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte != b'\\' {
+            out.push(byte);
+            rest = after;
             continue;
         }
-        i += 1;
-        ensure!(i < bytes.len(), "truncated escape in restic tree node name");
-        let esc = bytes[i];
-        i += 1;
+        let (&esc, after_esc) = after
+            .split_first()
+            .context("truncated escape in restic tree node name")?;
+        rest = after_esc;
         match esc {
             b'a' => out.push(0x07),
             b'b' => out.push(0x08),
@@ -3021,11 +3011,11 @@ pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
             b'"' => out.push(b'"'),
             b'\'' => out.push(b'\''),
             b'x' => {
-                let hex = take_hex(quoted, &mut i, 2)?;
+                let hex = take_hex(&mut rest, 2)?;
                 out.push(u8::from_str_radix(hex, 16)?);
             }
-            b'u' => push_unicode_escape(quoted, &mut i, 4, &mut out)?,
-            b'U' => push_unicode_escape(quoted, &mut i, 8, &mut out)?,
+            b'u' => push_unicode_escape(&mut rest, 4, &mut out)?,
+            b'U' => push_unicode_escape(&mut rest, 8, &mut out)?,
             other => bail!(
                 "unsupported escape `\\{}` in restic tree node name",
                 char::from(other)
@@ -3035,25 +3025,18 @@ pub(crate) fn unquote_restic_name(quoted: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn take_hex<'a>(quoted: &'a str, idx: &mut usize, len: usize) -> Result<&'a str> {
-    let end = idx
-        .checked_add(len)
-        .filter(|&end| end <= quoted.len())
+fn take_hex<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a str> {
+    let (prefix, tail) = rest
+        .split_at_checked(len)
         .context("truncated hex escape in restic tree node name")?;
-    let slice = quoted
-        .get(*idx..end)
-        .context("invalid UTF-8 boundary in restic hex escape")?;
-    *idx = end;
+    let slice =
+        std::str::from_utf8(prefix).context("invalid UTF-8 boundary in restic hex escape")?;
+    *rest = tail;
     Ok(slice)
 }
 
-fn push_unicode_escape(
-    quoted: &str,
-    idx: &mut usize,
-    digits: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let hex = take_hex(quoted, idx, digits)?;
+fn push_unicode_escape(rest: &mut &[u8], digits: usize, out: &mut Vec<u8>) -> Result<()> {
+    let hex = take_hex(rest, digits)?;
     let code = u32::from_str_radix(hex, 16)?;
     let ch = char::from_u32(code).context("invalid Unicode scalar in restic tree node name")?;
     let mut buf = [0u8; 4];
@@ -3739,17 +3722,50 @@ mod tests {
         assert!(!tree_contains_dir(&blob, b"missing"));
     }
 
+    struct BoundedBarrier {
+        state: Mutex<usize>,
+        cv: std::sync::Condvar,
+        target: usize,
+    }
+
+    impl BoundedBarrier {
+        fn new(target: usize) -> Self {
+            Self {
+                state: Mutex::new(0),
+                cv: std::sync::Condvar::new(),
+                target,
+            }
+        }
+
+        fn wait(&self, timeout: std::time::Duration) -> bool {
+            let mut count = self.state.lock().unwrap();
+            *count += 1;
+            if *count >= self.target {
+                self.cv.notify_all();
+                return true;
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            while *count < self.target {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                let (next, _) = self.cv.wait_timeout(count, rem).unwrap();
+                count = next;
+            }
+            true
+        }
+    }
+
     #[test]
     fn run_bounded_parallel_bounds_workers_preserves_earliest_error_and_cancels() {
-        use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         // 1. Concurrent execution capped at max_workers.
         let items = [0usize, 1, 2, 3, 4, 5];
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
-        let barrier = Barrier::new(3);
+        let barrier = BoundedBarrier::new(3);
         run_bounded_parallel(
             &items,
             3,
@@ -3758,7 +3774,10 @@ mod tests {
                 let now = active.fetch_add(1, Ordering::AcqRel) + 1;
                 peak.fetch_max(now, Ordering::AcqRel);
                 if idx < 3 {
-                    barrier.wait();
+                    ensure!(
+                        barrier.wait(Duration::from_secs(2)),
+                        "workers did not run in parallel"
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(10));
                 active.fetch_sub(1, Ordering::AcqRel);
@@ -3783,7 +3802,9 @@ mod tests {
                     bail!("err-1");
                 }
                 if idx == 0 {
+                    let deadline = Instant::now() + Duration::from_secs(2);
                     while !idx1_failed.load(Ordering::Acquire) {
+                        ensure!(Instant::now() < deadline, "idx 1 did not run concurrently");
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     bail!("err-0");
@@ -3803,7 +3824,7 @@ mod tests {
         // 3. Cancellation mid-flight returns Cancelled and skips queued items.
         let cancelled = AtomicBool::new(false);
         let started = AtomicUsize::new(0);
-        let cancel_barrier = Barrier::new(2);
+        let cancel_barrier = BoundedBarrier::new(2);
         let cancel_err = run_bounded_parallel(
             &items,
             2,
@@ -3811,7 +3832,10 @@ mod tests {
             |&idx| {
                 started.fetch_add(1, Ordering::AcqRel);
                 if idx < 2 {
-                    cancel_barrier.wait();
+                    ensure!(
+                        cancel_barrier.wait(Duration::from_secs(2)),
+                        "cancel workers did not run concurrently"
+                    );
                     cancelled.store(true, Ordering::Release);
                 }
                 Ok(())
@@ -3948,5 +3972,74 @@ mod tests {
         );
         let minimal: RepoConfig = serde_json::from_str(r#"{"version":2}"#).unwrap();
         assert_eq!(minimal.id, "");
+    }
+
+    #[test]
+    fn sanitizer_strips_quoted_keywords_and_consumes_multiline_continuations() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let quoted_keyword = "CRITICAL: Failed to create file system for \"copy:foo\": Propfind \"http://127.0.0.1:9/connection refused\": unknown boom";
+        assert_eq!(
+            sanitize(&config, None, "", quoted_keyword),
+            "CRITICAL: Failed to create file system for \"copy:foo\": remote initialization failed (details redacted; run `rclone lsd` to diagnose)"
+        );
+
+        let multi = "line zero\nline one\nrclone: CRITICAL: Failed to create file system for \"copy:foo\": failed to get bearer token using \"/tmp/t\": SEC1\nrclone: could not parse line: SEC2\nrclone: could not parse line: SEC3\nFatal: parse \"https://bad/SEC4\"\n";
+        let mut diag_spans = Vec::new();
+        collect_diagnostic_spans(multi, &mut diag_spans);
+        assert_eq!(diag_spans.len(), 2, "expected 1 multiline + 1 Fatal span");
+        let scrubbed_multi = sanitize(&config, None, "", multi);
+        for leaked in ["SEC1", "SEC2", "SEC3", "SEC4"] {
+            assert!(!scrubbed_multi.contains(leaked), "{scrubbed_multi}");
+        }
+        assert!(
+            scrubbed_multi.contains("Fatal: parse <url redacted>"),
+            "{scrubbed_multi}"
+        );
+
+        // Non-rclone Fatal line at index >= 2 consumes continuation lines and advances `next_i`.
+        let chunks = [
+            "a\n",
+            "b\n",
+            "Fatal: failed to create file system: err\n",
+            "continuation line\n",
+            "Warning: next\n",
+        ];
+        let starts = [0, 2, 4, 45, 63];
+        assert_eq!(
+            rclone_continuation_end(&chunks, &starts, 2, chunks[2].trim_end()),
+            (62, 4)
+        );
+        let single_chunks = ["a\n", "b\n", "Fatal: err\n", "Warning: next\n"];
+        let single_starts = [0, 2, 4, 15];
+        assert_eq!(
+            rclone_continuation_end(&single_chunks, &single_starts, 2, "Fatal: err"),
+            (14, 3)
+        );
+    }
+
+    #[test]
+    fn sanitizer_url_and_http_verb_boundaries_handle_quotes_and_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+
+        let two_urls = "first \"s3+http://u:p@host.one/a b\" and second \\\"https://u2:p2@host.two/c d\\x\\\" tail";
+        assert_eq!(
+            sanitize(&config, None, "", two_urls),
+            "first \"s3+http://***@host.one/<redacted>\" and second \\\"https://***@host.two/<redacted>\\\" tail"
+        );
+        assert_eq!(find_escaped_quoted_end(b"abc\"def"), 3);
+        assert_eq!(find_escaped_quoted_end(b"abc\\ndef"), 8);
+        assert_eq!(find_escaped_quoted_end(b"abc\ndef"), 3);
+        assert_eq!(find_escaped_quoted_end(b"abc\\\"def"), 3);
+        assert_eq!(find_scheme_start("prefix \"s3.v2-a+b://x", 17), 8);
+
+        let verbs = "get \"//host/SECRET0\" my_get \"//host/KEEP1\" forget \"//host/KEEP2\" (post \"//host/SECRET3\")";
+        let scrubbed_verbs = sanitize(&config, None, "", verbs);
+        assert_eq!(
+            scrubbed_verbs,
+            "get \"<url redacted>\" my_get \"//host/KEEP1\" forget \"//host/KEEP2\" (post \"<url redacted>\")"
+        );
     }
 }

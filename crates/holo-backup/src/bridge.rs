@@ -301,12 +301,13 @@ fn splice_stdio(stream: UnixStream) -> Result<()> {
 fn copy_stream(reader: &mut impl io::Read, writer: &mut impl io::Write) -> Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
+        match std::num::NonZeroUsize::new(reader.read(&mut buf)?) {
+            None => return Ok(()),
+            Some(n) => {
+                writer.write_all(&buf[..n.get()])?;
+                writer.flush()?;
+            }
         }
-        writer.write_all(&buf[..n])?;
-        writer.flush()?;
     }
 }
 
@@ -318,6 +319,14 @@ pub(crate) fn container_socket_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct StopOnDrop(Arc<AtomicBool>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     #[test]
     fn client_rejects_unexpected_sentinel() {
@@ -405,8 +414,15 @@ mod tests {
                     },
                 );
             });
+            let _stop_guard = StopOnDrop(Arc::clone(&shutdown));
             for msg in [b"first-dry-run".as_slice(), b"second-restore".as_slice()] {
                 let mut client = UnixStream::connect(&sock).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 client.write_all(msg).unwrap();
                 client.shutdown(Shutdown::Write).unwrap();
                 let mut reply = Vec::new();
@@ -459,6 +475,204 @@ mod tests {
                 && !kept.contains("TOKEN-FATAL")
                 && !kept.contains("TOKEN-LAST"),
             "{kept}"
+        );
+    }
+
+    #[test]
+    fn container_socket_path_and_stderr_classification_cover_all_keywords() {
+        assert_eq!(
+            container_socket_path(),
+            PathBuf::from("/run/holo/rclone.sock")
+        );
+
+        for keyword in ["CRITICAL", "failed", "FATAL"] {
+            let slot = Mutex::new(None);
+            record_stderr_text(
+                &format!("2026/01/01 INFO : warmup\n2026/01/01 DEBUG : trace\n{keyword}: detail\n"),
+                str::to_owned,
+                &slot,
+            );
+            assert_eq!(
+                slot.into_inner().unwrap().as_deref(),
+                Some(format!("{keyword}: detail").as_str())
+            );
+        }
+
+        for benign in ["2026/01/01 INFO : ok\n", "2026/01/01 DEBUG : ok\n"] {
+            let slot = Mutex::new(None);
+            record_stderr_text(benign, str::to_owned, &slot);
+            assert!(slot.into_inner().unwrap().is_none(), "{benign}");
+        }
+        let fallback = Mutex::new(None);
+        record_stderr_text(
+            "2026/01/01 INFO : ok\nunexpected line\n",
+            str::to_owned,
+            &fallback,
+        );
+        assert_eq!(
+            fallback.into_inner().unwrap().as_deref(),
+            Some("unexpected line")
+        );
+    }
+
+    #[test]
+    fn truncate_after_fatal_rclone_line_triggers_on_all_five_patterns() {
+        for trigger in [
+            "failed to get bearer token using \"/tmp/tok\"",
+            "failed to create file system for \"r:\"",
+            "failed to load config file \"/tmp/rclone.conf\"",
+            "could not parse line: bad",
+            "couldn't parse config item \"k\"",
+        ] {
+            let raw = format!("prefix\n{trigger}\nLEAKED_AFTER\n");
+            let kept = truncate_after_fatal_rclone_line(&raw);
+            assert!(kept.contains(trigger), "{kept}");
+            assert!(!kept.contains("LEAKED_AFTER"), "{kept}");
+        }
+    }
+
+    #[test]
+    fn capture_stderr_records_child_error_text() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf 'ERROR: boom\\n' >&2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let slot = Mutex::new(None);
+        capture_stderr(child.stderr.take(), &str::to_owned, &slot);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(slot.into_inner().unwrap().as_deref(), Some("ERROR: boom"));
+    }
+
+    #[test]
+    fn with_bridge_attaches_rclone_error_except_on_cancelled_and_client_splices_stdio() {
+        const BRIDGE_PROBE_ENV: &str = "HOLO_TEST_BRIDGE_PROBE";
+        const SPLICE_SOCK_ENV: &str = "HOLO_TEST_SPLICE_SOCK";
+
+        if let Some(sock) = std::env::var_os(SPLICE_SOCK_ENV) {
+            run_client(Path::new(&sock), SENTINEL).unwrap();
+            return;
+        }
+        if std::env::var_os(BRIDGE_PROBE_ENV).is_some() {
+            run_with_bridge_probe();
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let short_tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let fake_rclone = bin_dir.path().join("rclone");
+        std::fs::write(
+            &fake_rclone,
+            "#!/bin/sh\nprintf 'ERROR: fake-bridge-boom\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "bridge::tests::with_bridge_attaches_rclone_error_except_on_cancelled_and_client_splices_stdio",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", bin_dir.path())
+            .env("TMPDIR", short_tmp.path())
+            .env(BRIDGE_PROBE_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&probe_out.stdout);
+        assert!(
+            probe_out.status.success() && stdout.contains("1 passed"),
+            "probe failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&probe_out.stderr)
+        );
+        verify_client_splice_child(&exe, SPLICE_SOCK_ENV);
+    }
+
+    fn run_with_bridge_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            holo_config::Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::new(&config).unwrap();
+
+        let ok = with_bridge("r2:b/h/repo", None, &interrupt, str::to_owned, |bdir| {
+            assert!(bdir.join(SOCKET_NAME).exists());
+            Ok(42usize)
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+
+        let touch_socket = |bdir: &Path| {
+            let mut client = UnixStream::connect(bdir.join(SOCKET_NAME)).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut out = Vec::new();
+            let _ = client.read_to_end(&mut out);
+        };
+        let err = with_bridge(
+            "r2:b/h/repo",
+            None,
+            &interrupt,
+            str::to_owned,
+            |bdir| -> Result<()> {
+                touch_socket(bdir);
+                anyhow::bail!("op failed");
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("op failed"), "{err}");
+        assert!(err.contains("(rclone: ERROR: fake-bridge-boom)"), "{err}");
+
+        let cancel_err = with_bridge(
+            "r2:b/h/repo",
+            None,
+            &interrupt,
+            str::to_owned,
+            |bdir| -> Result<()> {
+                touch_socket(bdir);
+                Err(Cancelled.into())
+            },
+        )
+        .unwrap_err();
+        assert!(cancel_err.is::<Cancelled>(), "{cancel_err:#}");
+    }
+
+    fn verify_client_splice_child(exe: &Path, sock_env: &str) {
+        let sock_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = sock_dir.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut incoming = Vec::new();
+            stream.read_to_end(&mut incoming).unwrap();
+            stream.write_all(b"pong:").unwrap();
+            stream.write_all(&incoming).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "bridge::tests::with_bridge_attaches_rclone_error_except_on_cancelled_and_client_splices_stdio",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(sock_env, &sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"ping").unwrap();
+        let splice_out = child.wait_with_output().unwrap();
+        server.join().unwrap();
+        let splice_stdout = String::from_utf8_lossy(&splice_out.stdout);
+        assert!(
+            splice_out.status.success() && splice_stdout.contains("pong:ping"),
+            "splice failed:\nstdout:\n{splice_stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&splice_out.stderr)
         );
     }
 }

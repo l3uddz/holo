@@ -125,4 +125,42 @@ mod tests {
         assert_eq!(fs::read_to_string(live.join("f")).unwrap(), "second");
         assert_eq!(fs::read_to_string(old.join("f")).unwrap(), "first");
     }
+
+    #[test]
+    fn clear_inherited_acl_sets_private_mode_and_errors_on_missing_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("private");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        clear_inherited_acl(&target).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(clear_inherited_acl(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn directory_reports_non_not_found_errors_and_remove_guards_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("regular");
+        fs::write(&file, "x").unwrap();
+        // ENOTDIR must surface as Err rather than Ok(false).
+        assert!(directory(&file.join("child")).is_err());
+        assert!(!directory(&dir.path().join("absent")).unwrap());
+
+        let removable = dir.path().join("old-copy");
+        fs::create_dir_all(removable.join("nested")).unwrap();
+        fs::write(removable.join("nested/f"), "bye").unwrap();
+        remove(&removable).unwrap();
+        assert!(!removable.exists());
+        // Removing an already-absent directory is a no-op.
+        remove(&removable).unwrap();
+
+        // Refuses to remove a directory containing a mount point (root `/` is always mounted).
+        let err = remove(Path::new("/")).unwrap_err().to_string();
+        assert!(err.contains("refuse to delete a mount point"), "{err}");
+    }
 }

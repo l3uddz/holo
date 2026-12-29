@@ -211,25 +211,20 @@ struct SeedCtx<'a, F> {
 }
 
 impl<F: FnMut(u64, u64)> SeedCtx<'_, F> {
-    fn run(&mut self, mut reader: BufReader<File>) -> Result<()> {
-        let mut raw = Vec::new();
-        loop {
+    fn run(&mut self, reader: BufReader<File>) -> Result<()> {
+        if self.interrupted.load(Ordering::Acquire) {
+            self.outcome.interrupted = true;
+            return Ok(());
+        }
+        for entry in reader.split(0) {
             if self.interrupted.load(Ordering::Acquire) {
                 self.outcome.interrupted = true;
                 return Ok(());
             }
-            raw.clear();
-            let read = reader
-                .read_until(0, &mut raw)
-                .context("read seed file list")?;
-            if read == 0 {
-                return Ok(());
-            }
-            if raw.last() == Some(&0) {
-                raw.pop();
-            }
+            let raw = entry.context("read seed file list")?;
             self.seed_one(&raw)?;
         }
+        Ok(())
     }
 
     fn seed_one(&mut self, raw_rel: &[u8]) -> Result<()> {
@@ -566,7 +561,9 @@ fn is_miss_clone_error(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(debug_assertions)]
     use std::os::unix::fs::{MetadataExt as _, symlink};
+    #[cfg(debug_assertions)]
     use std::os::unix::net::UnixListener;
 
     use super::*;
@@ -925,5 +922,180 @@ mod tests {
         let _opened = at::openat(CWD, &fifo, LIVE_FILE_FLAGS, Mode::empty()).unwrap();
         let after = rustix::io::read(&watch_fd, &mut buf).unwrap();
         assert!(after > 0, "expected IN_OPEN on direct FIFO open");
+    }
+
+    #[test]
+    fn split_relative_components_rejects_unsafe_paths() {
+        for bad in [
+            b"".as_slice(),
+            b"/abs",
+            b"dir/",
+            b".",
+            b"..",
+            b"a/../b",
+            b"a/./b",
+            b"a//b",
+        ] {
+            assert_eq!(split_relative_components(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            split_relative_components(b"a/b/c.bin"),
+            Some((vec![b"a".as_slice(), b"b".as_slice()], b"c.bin".as_slice()))
+        );
+    }
+
+    #[test]
+    fn resource_exhaustion_and_fatal_clone_errnos_are_classified() {
+        for e in [Errno::NOMEM, Errno::MFILE, Errno::NFILE] {
+            let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+            assert!(
+                is_resource_exhaustion_errno(e)
+                    && is_resource_exhaustion_io(&io_err)
+                    && is_fatal_clone_error(&io_err)
+            );
+        }
+        assert!(!is_resource_exhaustion_errno(Errno::NOENT));
+        assert!(!is_resource_exhaustion_io(&io::Error::from_raw_os_error(
+            Errno::NOENT.raw_os_error()
+        )));
+        assert!(!is_resource_exhaustion_io(&io::Error::other("custom")));
+        for fatal in [Errno::NOSPC, Errno::DQUOT, Errno::ROFS] {
+            assert!(is_fatal_clone_error(&io::Error::from_raw_os_error(
+                fatal.raw_os_error()
+            )));
+        }
+        assert!(!is_fatal_clone_error(&io::Error::from_raw_os_error(
+            Errno::IO.raw_os_error()
+        )));
+    }
+
+    #[test]
+    fn miss_clone_errnos_match_recoverable_errors_only() {
+        for raw in [EUCLEAN_RAW, Errno::IO.raw_os_error()] {
+            assert!(is_miss_clone_error(&io::Error::from_raw_os_error(raw)));
+        }
+        assert!(!is_miss_clone_error(&io::Error::from_raw_os_error(
+            Errno::PIPE.raw_os_error()
+        )));
+    }
+
+    #[test]
+    fn handle_clone_error_and_common_prefix_len_behave_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_fd = at::openat(CWD, dir.path(), DIR_OPEN_FLAGS, Mode::empty()).unwrap();
+        fs::write(dir.path().join("miss"), b"").unwrap();
+        let mut skipped = 0u64;
+        handle_clone_error(
+            dir_fd.as_fd(),
+            OsStr::new("miss"),
+            io::Error::from_raw_os_error(Errno::IO.raw_os_error()),
+            &mut skipped,
+        )
+        .unwrap();
+        assert_eq!(skipped, 1);
+        assert!(!dir.path().join("miss").exists());
+
+        fs::write(dir.path().join("pipe"), b"").unwrap();
+        assert!(
+            handle_clone_error(
+                dir_fd.as_fd(),
+                OsStr::new("pipe"),
+                io::Error::from_raw_os_error(Errno::PIPE.raw_os_error()),
+                &mut skipped,
+            )
+            .is_err()
+        );
+        assert!(!dir.path().join("pipe").exists());
+
+        let fd_a = at::openat(CWD, dir.path(), DIR_OPEN_FLAGS, Mode::empty()).unwrap();
+        let fd_b = at::openat(CWD, dir.path(), DIR_OPEN_FLAGS, Mode::empty()).unwrap();
+        let chain = vec![(b"a".to_vec(), fd_a), (b"b".to_vec(), fd_b)];
+        assert_eq!(common_prefix_len(&chain, &[b"a", b"b", b"c"]), 2);
+        assert_eq!(common_prefix_len(&chain, &[b"a", b"x"]), 1);
+        assert_eq!(common_prefix_len(&chain, &[b"z"]), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_ctx_tracks_skips_duplicates_and_throttled_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("plex");
+        let wrap = root.join(".plex.restore-prog");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&wrap).unwrap();
+        fs::write(live.join("one.bin"), b"1111").unwrap();
+        fs::write(live.join("zero.bin"), b"").unwrap();
+
+        let state = root.join("btrfs-state");
+        fs::write(&state, format!("root {}\n", root.display())).unwrap();
+
+        // Direct checks on `live_entry_is_nonempty_regular` and `verify_open_live_file`.
+        let live_fd = at::openat(CWD, &live, DIR_OPEN_FLAGS, Mode::empty()).unwrap();
+        assert!(live_entry_is_nonempty_regular(live_fd.as_fd(), OsStr::new("one.bin")).unwrap());
+        assert!(!live_entry_is_nonempty_regular(live_fd.as_fd(), OsStr::new("zero.bin")).unwrap());
+        let zero_fd =
+            at::openat(live_fd.as_fd(), "zero.bin", LIVE_FILE_FLAGS, Mode::empty()).unwrap();
+        holo_sys::btrfs::with_test_state(&state, || {
+            assert!(
+                verify_open_live_file(live_fd.as_fd(), zero_fd)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(same_mount_live(live_fd.as_fd(), live_fd.as_fd()).unwrap());
+        });
+
+        // Raw list with empty record, nocow record, bad `..` path, valid file, and duplicate entry.
+        let list_path = root.join("raw-list");
+        fs::write(&list_path, b"\0db/x\0../esc\0one.bin\0one.bin\0").unwrap();
+        let nocow = vec![PathBuf::from("db")];
+        let interrupted = AtomicBool::new(false);
+        let mut reports = Vec::new();
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let outcome = holo_sys::btrfs::with_test_state(&state, || {
+            let (live_root_fd, wrap_fd) = open_same_btrfs_roots(&live, &wrap).unwrap().unwrap();
+            let mut ctx = SeedCtx {
+                live: LiveDirCache::new(live_root_fd),
+                stage: StageDirCache::new(wrap_fd, OsString::from("plex")),
+                nocow_dirs: &nocow,
+                interrupted: &interrupted,
+                outcome: SeedOutcome::default(),
+                last_progress: past,
+                last_reported_files: 0,
+                on_progress: |bytes, files| reports.push((bytes, files)),
+            };
+            ctx.run(BufReader::new(File::open(&list_path).unwrap()))
+                .unwrap();
+            // Calling again with no new seeded files must not emit a duplicate report.
+            ctx.last_progress = past;
+            ctx.maybe_report_progress();
+            ctx.outcome
+        });
+        assert_eq!(outcome.seeded_files, 1);
+        assert_eq!(outcome.seeded_bytes, 4);
+        assert_eq!(outcome.skipped_files, 4);
+        assert_eq!(reports, [(4, 1)]);
+
+        // Empty list with zero seeded files must emit ZERO progress calls.
+        let empty_list = root.join("empty-list");
+        fs::write(&empty_list, b"").unwrap();
+        let mut empty_reports = 0usize;
+        holo_sys::btrfs::with_test_state(&state, || {
+            seed_from_live(
+                &SeedRequest {
+                    live_root: &live,
+                    wrap_dir: &wrap,
+                    app_name: "plex",
+                    list_path: &empty_list,
+                    nocow_dirs: &[],
+                },
+                &interrupted,
+                |_, _| empty_reports += 1,
+            )
+            .unwrap();
+        });
+        assert_eq!(empty_reports, 0);
     }
 }

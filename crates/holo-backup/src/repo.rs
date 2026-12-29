@@ -317,18 +317,18 @@ pub(crate) fn encode_app_tag(name: &str) -> String {
 /// Decodes an `app:` tag value produced by [`encode_app_tag`].
 pub(crate) fn decode_app_tag(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = raw.get(i + 1..i + 3)?;
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('%') {
+            let hex = after.get(..2)?;
             let value = u8::from_str_radix(hex, 16).ok()?;
             out.push(char::from(value));
-            i += 3;
+            rest = &after[2..];
         } else {
-            let ch = raw[i..].chars().next()?;
+            let mut chars = rest.chars();
+            let ch = chars.next()?;
             out.push(ch);
-            i += ch.len_utf8();
+            rest = chars.as_str();
         }
     }
     Some(out)

@@ -746,7 +746,7 @@ fn go_runes(mut bytes: &[u8]) -> Vec<char> {
                 }
                 out.push('\u{FFFD}');
                 // Go's utf8.DecodeRuneInString advances 1 byte on any invalid sequence.
-                bytes = &bytes[valid_len + 1..];
+                bytes = bytes[valid_len..].get(1..).unwrap_or(&[]);
             }
         }
     }
@@ -880,7 +880,8 @@ mod tests {
         fs::create_dir(root.join("dir_mount")).unwrap();
         fs::write(root.join("dir_mount/inside"), b"y").unwrap();
         fs::write(root.join("file_mount"), b"z").unwrap();
-        rustix::fs::mkfifoat(rustix::fs::CWD, root.join("pipe"), rustix::fs::Mode::RUSR).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, root.join("pipe1"), rustix::fs::Mode::RUSR).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, root.join("pipe2"), rustix::fs::Mode::RUSR).unwrap();
         let _sock = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
 
         let mounts = HashSet::from([root.join("dir_mount"), root.join("file_mount")]);
@@ -904,7 +905,12 @@ mod tests {
             walk.patterns
         );
         assert!(
-            walk.patterns.contains(&format!("{p}/pipe")),
+            walk.patterns.contains(&format!("{p}/pipe1")),
+            "{:?}",
+            walk.patterns
+        );
+        assert!(
+            walk.patterns.contains(&format!("{p}/pipe2")),
             "{:?}",
             walk.patterns
         );
@@ -913,8 +919,8 @@ mod tests {
             "{:?}",
             walk.patterns
         );
-        // 2 mount warnings + 1 FIFO warning; socket is silent.
-        assert_eq!(walk.warnings, 3);
+        // 2 mount warnings + 2 FIFO warnings; socket is silent.
+        assert_eq!(walk.warnings, 4);
     }
 
     #[test]
@@ -1129,5 +1135,234 @@ mod tests {
         let negated_rules = matcher(["*", "!/keep?.txt"]).unwrap();
         let kept_res = find_raced_excludes("/apps/alpha", &kept_non_utf8, &negated_rules).unwrap();
         assert!(kept_res.patterns.is_empty(), "{:?}", kept_res.patterns);
+    }
+
+    #[test]
+    fn raced_excludes_skip_excluded_subtrees_and_warn_on_fifos_only() {
+        let rules = matcher(["Cache/", "*.tmp"]).unwrap();
+        let nodes = vec![
+            RawLsNode {
+                raw_rel: b"Cache".to_vec(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"Cache/sub".to_vec(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"Cache/sub/deep.tmp".to_vec(),
+                kind: "file".into(),
+                size: 1,
+            },
+            RawLsNode {
+                raw_rel: b"Cache2".to_vec(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"Cache2/raced.tmp".to_vec(),
+                kind: "file".into(),
+                size: 1,
+            },
+            RawLsNode {
+                raw_rel: b"orphan/drop.tmp".to_vec(),
+                kind: "file".into(),
+                size: 1,
+            },
+            RawLsNode {
+                raw_rel: b"pipe1".to_vec(),
+                kind: "fifo".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"pipe2".to_vec(),
+                kind: "fifo".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"sock".to_vec(),
+                kind: "socket".into(),
+                size: 0,
+            },
+        ];
+        let walk = find_raced_excludes("/apps/plex", &nodes, &rules).unwrap();
+        for expected in [
+            "/apps/plex/Cache/*",
+            "/apps/plex/Cache2/raced.tmp",
+            "/apps/plex/orphan/drop.tmp",
+            "/apps/plex/pipe1",
+            "/apps/plex/sock",
+        ] {
+            assert!(
+                walk.patterns.iter().any(|p| p == expected),
+                "missing {expected} in {:?}",
+                walk.patterns
+            );
+        }
+        assert!(!walk.patterns.iter().any(|p| p.contains("Cache/sub")));
+        assert_eq!((walk.warnings, walk.special_warnings.len()), (2, 2));
+    }
+
+    #[test]
+    fn raced_parent_helpers_enforce_boundaries_and_kept_dirs_only() {
+        let excluded = vec![b"Cache".to_vec()];
+        assert!(is_under_excluded_dir(b"Cache", &excluded));
+        assert!(is_under_excluded_dir(b"Cache/sub", &excluded));
+        assert!(!is_under_excluded_dir(b"Cache2", &excluded));
+        assert!(!is_under_excluded_dir(b"Cach", &excluded));
+
+        assert_eq!(
+            escape_rel_parent_fallback("/apps/p", b"").unwrap(),
+            "/apps/p"
+        );
+        assert_eq!(
+            escape_rel_parent_fallback("/apps/p", b"a/b").unwrap(),
+            "/apps/p/a/b"
+        );
+        assert!(escape_rel_parent_fallback("/apps/p", b"bad\xff").is_err());
+
+        let rules = matcher(["Cache/"]).unwrap();
+        let mut escaped_parents = BTreeMap::new();
+        let mut excluded_dirs = Vec::new();
+        let mut dir_walk = ExcludeWalk::default();
+        let kept_dir = RawLsNode {
+            raw_rel: b"keepdir".to_vec(),
+            kind: "dir".into(),
+            size: 0,
+        };
+        let kept_file = RawLsNode {
+            raw_rel: b"keepfile".to_vec(),
+            kind: "file".into(),
+            size: 1,
+        };
+        let drop_dir = RawLsNode {
+            raw_rel: b"Cache".to_vec(),
+            kind: "dir".into(),
+            size: 0,
+        };
+        let children = [
+            (&kept_dir, b"keepdir".as_slice()),
+            (&kept_file, b"keepfile".as_slice()),
+            (&drop_dir, b"Cache".as_slice()),
+        ];
+        collect_raced_in_dir(
+            "/apps/p",
+            &Ok("/apps/p".to_owned()),
+            &children,
+            &BTreeSet::new(),
+            &rules,
+            &mut excluded_dirs,
+            &mut escaped_parents,
+            &mut dir_walk,
+        )
+        .unwrap();
+        assert_eq!(
+            escaped_parents.keys().cloned().collect::<Vec<_>>(),
+            vec![b"keepdir".to_vec()]
+        );
+    }
+
+    #[test]
+    fn exclude_file_and_go_runes_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("excludes.txt");
+        write_exclude_file(&file, &["/a".to_owned(), "/b/*".to_owned()]).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "/a\n/b/*\n");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(write_exclude_file(dir.path(), &[]).is_err());
+        assert_eq!(go_runes_string(b"a\xe2\x82b"), "a\u{FFFD}\u{FFFD}b");
+    }
+
+    #[test]
+    fn inode_and_is_not_found_checks_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("item");
+        fs::write(&file, b"x").unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(entry_inode(&file, &meta), meta.ino());
+        assert!(entry_inode(&file, &meta) > 1);
+        check_snapshot_inode(&file, false, 2).unwrap();
+        check_snapshot_inode(&file, true, 3).unwrap();
+        assert!(check_snapshot_inode(&file, true, 2).is_err());
+
+        assert!(is_not_found(&anyhow::Error::new(std::io::Error::from(
+            ErrorKind::NotFound
+        ))));
+        assert!(!is_not_found(&anyhow::Error::new(std::io::Error::from(
+            ErrorKind::PermissionDenied
+        ))));
+        assert!(!is_not_found(&anyhow::anyhow!("other")));
+    }
+
+    #[test]
+    fn walk_dir_and_read_dir_entries_distinguish_vanished_from_other_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("regular");
+        fs::write(&file, b"x").unwrap();
+
+        let empty = matcher(std::iter::empty::<&str>()).unwrap();
+        let root_escaped = escape_root_path(dir.path());
+        let mut walk = ExcludeWalk::default();
+        walk_dir(
+            dir.path(),
+            &dir.path().join("vanished"),
+            &root_escaped,
+            false,
+            &empty,
+            &HashSet::new(),
+            None,
+            &mut walk,
+        )
+        .unwrap();
+        assert_eq!(walk.warnings, 1);
+
+        let missing_root = dir.path().join("missing-root");
+        let mut walk_root = ExcludeWalk::default();
+        assert!(
+            walk_dir(
+                &missing_root,
+                &missing_root,
+                &root_escaped,
+                false,
+                &empty,
+                &HashSet::new(),
+                None,
+                &mut walk_root,
+            )
+            .is_err()
+        );
+        assert!(
+            walk_dir(
+                dir.path(),
+                &file,
+                &root_escaped,
+                false,
+                &empty,
+                &HashSet::new(),
+                None,
+                &mut walk_root,
+            )
+            .is_err()
+        );
+
+        let unsearchable = dir.path().join("no-exec");
+        fs::create_dir(&unsearchable).unwrap();
+        fs::write(unsearchable.join("item"), b"x").unwrap();
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o400)).unwrap();
+        let can_stat = fs::symlink_metadata(unsearchable.join("item")).is_ok();
+        let res = read_dir_entries(&unsearchable);
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o700)).unwrap();
+        if !can_stat {
+            assert!(res.is_err(), "EACCES must not be skipped as NotFound");
+        }
     }
 }

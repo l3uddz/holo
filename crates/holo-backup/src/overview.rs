@@ -286,3 +286,196 @@ pub fn schedule_cancellable(cancel: &CancelHandle) -> Result<ScheduleStatus> {
 
 pub use crate::repo::{EXPECTED_TARGET_ENV, ExpectedBackupTarget};
 pub use holo_log::size;
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    use super::*;
+    use crate::restic::Snapshot;
+
+    #[test]
+    fn display_and_remote_published_state_match_variants() {
+        for (state, text, published) in [
+            (LocalRunState::Complete, "complete", true),
+            (LocalRunState::Failed(2), "failed: 2", true),
+            (LocalRunState::Incomplete, "incomplete", false),
+            (LocalRunState::Unreadable("bad".into()), "unreadable", false),
+        ] {
+            assert_eq!(state.to_string(), text);
+            let run = RemoteRun {
+                name: "20261201T030000Z".into(),
+                state,
+                apps: 1,
+                bytes: 10,
+            };
+            assert_eq!(run.is_published(), published);
+        }
+    }
+
+    #[test]
+    fn config_accessors_report_local_remote_and_mtime_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bak = root.join("bak");
+        fs::create_dir_all(bak.join("repo/snapshots")).unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |name| match name {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("1".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("box1".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(local_enabled(&cfg));
+        assert_eq!(local_repo_dir(&cfg), Some(bak.join("repo")));
+        assert_eq!(effective_host(&cfg).as_deref(), Some("box1"));
+        assert_eq!(
+            remote_location(&cfg).as_deref(),
+            Some("r2:bucket/box1/repo")
+        );
+        assert!(repo_snapshots_mtime(&cfg).is_some());
+
+        let cfg_direct = Config::load_from(root.join("direct.toml"), |name| match name {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("0".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!local_enabled(&cfg_direct));
+        assert_eq!(remote_location(&cfg_direct), None);
+        assert_eq!(repo_snapshots_mtime(&cfg_direct), None);
+    }
+
+    #[test]
+    fn groups_to_local_filters_by_host_and_maps_states() {
+        let snaps: Vec<Snapshot> = serde_json::from_str(
+            r#"[
+              {"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:100","modes:live"]},
+              {"id":"a1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:app","app:plex","stack:media","mode:live"]},
+              {"id":"c2","hostname":"other","tags":["holo","run:20261201T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}
+            ]"#,
+        )
+        .unwrap();
+        let rows = groups_to_local(repo::group_snapshots(snaps), "box1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "20261202T030000Z");
+        assert_eq!(rows[0].state, LocalRunState::Complete);
+        assert_eq!(rows[0].apps, 1);
+        assert_eq!(rows[0].bytes, 100);
+        assert_eq!(rows[0].modes, "live");
+    }
+
+    #[test]
+    fn overview_queries_local_remote_and_schedule_via_isolated_tools() {
+        const PROBE_ENV: &str = "HOLO_TEST_OVERVIEW_PROBE";
+        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
+            run_overview_probe(&std::path::PathBuf::from(root_raw));
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let root = bin_dir.path().canonicalize().unwrap();
+        let fake_restic = root.join("restic");
+        fs::write(
+            &fake_restic,
+            r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+printf '[{"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"c2","hostname":"other","tags":["holo","run:20261201T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_restic, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_rclone = root.join("rclone");
+        fs::write(&fake_rclone, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "overview::tests::overview_queries_local_remote_and_schedule_via_isolated_tools",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &root)
+            .env("TMPDIR", &root)
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("RESTIC_PASSWORD", "test-pass")
+            .env(PROBE_ENV, &root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn overview_cfg(
+        path: std::path::PathBuf,
+        bak: &std::path::Path,
+        keep_local: &str,
+        remote: Option<&str>,
+    ) -> Config {
+        Config::load_from(path, |name| match name {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some(keep_local.to_owned()),
+            "HOLO_BACKUP_REMOTE" => remote.map(str::to_owned),
+            "HOLO_HOSTNAME" => Some("box1".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    fn run_overview_probe(root: &std::path::Path) {
+        let bak = root.join("bak");
+        let cancel = CancelHandle::new();
+
+        let empty_cfg = overview_cfg(
+            root.join("empty.toml"),
+            &root.join("missing-bak"),
+            "1",
+            None,
+        );
+        assert_eq!(local_runs(&empty_cfg).unwrap(), []);
+        assert!(remote_runs(&empty_cfg).unwrap().is_none());
+
+        fs::create_dir_all(bak.join("repo")).unwrap();
+        fs::write(bak.join("repo/config"), "{}").unwrap();
+        let direct_cfg = overview_cfg(root.join("direct.toml"), &bak, "0", None);
+        assert_eq!(local_runs(&direct_cfg).unwrap(), []);
+
+        let cfg = overview_cfg(root.join("config.toml"), &bak, "1", Some("r2:bucket"));
+        assert_active_overview(&cfg, &cancel);
+    }
+
+    fn assert_active_overview(cfg: &Config, cancel: &CancelHandle) {
+        let local = local_runs(cfg).unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].name, "20261202T030000Z");
+        assert_eq!(local_runs_cancellable(cfg, cancel).unwrap(), local);
+        assert_active_remote_and_schedule(cfg, cancel);
+    }
+
+    fn assert_active_remote_and_schedule(cfg: &Config, cancel: &CancelHandle) {
+        let remote = remote_runs(cfg).unwrap().unwrap();
+        assert_eq!(remote.location, "r2:bucket/box1/repo");
+        assert_eq!(remote.runs.len(), 1);
+        assert_eq!(remote.runs[0].name, "20261202T030000Z");
+        assert_eq!(
+            remote_runs_cancellable(cfg, cancel).unwrap().unwrap().runs,
+            remote.runs
+        );
+        assert!(matches!(schedule().unwrap(), ScheduleStatus::Off));
+        assert!(matches!(
+            schedule_cancellable(cancel).unwrap(),
+            ScheduleStatus::Off
+        ));
+    }
+}

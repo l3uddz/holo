@@ -384,4 +384,188 @@ mod tests {
             assert_eq!(sets_drive_chunk_size(&config), sets, "{config}");
         }
     }
+
+    #[test]
+    fn read_diagnostics_classifies_json_errors() {
+        let input = concat!(
+            "\r\n",
+            "{\"level\":\"notice\",\"msg\":\"starting\"}\r\n",
+            "{\"level\":\"error\",\"object\":\"a\",\"msg\":\"boom secret1\"}\n",
+            "{\"level\":\"error\",\"object\":\"a\",\"msg\":\"boom secret1 detail\"}\n",
+            "{\"level\":\"error\",\"object\":\"b\",\"msg\":\"other\"}\n",
+            "plain stderr\n",
+        );
+        let mut shown = Vec::new();
+        let diag = read_diagnostics(
+            io::Cursor::new(input),
+            &|s| s.replace("secret1", "********"),
+            |line| shown.push(line.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(diag.first_error.as_deref(), Some("a: boom ********"));
+        assert!(diag.more_errors);
+        assert_eq!(diag.last.as_deref(), Some("plain stderr"));
+        assert_eq!(shown.len(), 5);
+        assert_eq!(shown[0], "starting");
+
+        let mut single = Diagnostics::default();
+        assert_eq!(
+            single.message(br#"{"level":"error","msg":"first"}"#),
+            "first"
+        );
+        single.message(br#"{"level":"error","msg":"first extended"}"#);
+        assert!(!single.more_errors);
+        single.message(br#"{"level":"error","msg":"unrelated"}"#);
+        assert!(single.more_errors);
+    }
+
+    #[test]
+    fn read_diagnostics_suppresses_lines_after_fatal_config_triggers() {
+        for trigger in [
+            "failed to get bearer token using \"/tmp/tok\"",
+            "failed to create file system for \"r:\"",
+            "failed to load config file \"/tmp/rclone.conf\"",
+            "could not parse line: bad",
+            "couldn't parse config item \"k\"",
+        ] {
+            let text = format!("{trigger}\nTRAILING_LEAK\n");
+            let mut lines = Vec::new();
+            let d = read_diagnostics(io::Cursor::new(text), &str::to_owned, |line| {
+                lines.push(line.to_owned());
+            })
+            .unwrap();
+            assert_eq!(lines, [trigger]);
+            assert_eq!(d.last.as_deref(), Some(trigger));
+        }
+    }
+
+    #[test]
+    fn read_stdout_formats_success_utf8_and_verbosity_hints() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let ok = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: b"hello".to_vec(),
+            diagnostics: Diagnostics::default(),
+            verbose: false,
+        };
+        assert_eq!(read_stdout("config", ok).unwrap(), "hello");
+
+        let bad_utf8 = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: vec![0xff],
+            diagnostics: Diagnostics::default(),
+            verbose: false,
+        };
+        assert!(read_stdout("config", bad_utf8).is_err());
+
+        let make_fail =
+            |first: Option<&str>, last: Option<&str>, more: bool, verbose: bool| Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                diagnostics: Diagnostics {
+                    first_error: first.map(str::to_owned),
+                    last: last.map(str::to_owned),
+                    first_cause: None,
+                    more_errors: more,
+                },
+                verbose,
+            };
+        let msg_more = read_stdout("config", make_fail(Some("first"), None, true, false))
+            .unwrap_err()
+            .to_string();
+        assert!(msg_more.contains("run with -v"), "{msg_more}");
+
+        let msg_v = read_stdout("config", make_fail(Some("first"), None, true, true))
+            .unwrap_err()
+            .to_string();
+        assert!(!msg_v.contains("run with -v"), "{msg_v}");
+
+        let msg_one = read_stdout("config", make_fail(None, Some("only"), false, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg_one.contains(": only") && !msg_one.contains("run with -v"),
+            "{msg_one}"
+        );
+    }
+
+    #[test]
+    fn drive_chunk_size_and_run_use_rclone_config_redacted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const PROBE_ENV: &str = "HOLO_TEST_RCLONE_PROBE";
+        if let Some(mode) = std::env::var_os(PROBE_ENV) {
+            run_rclone_probe(mode.to_str().unwrap());
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let script = bin_dir.path().join("rclone");
+
+        for (mode, body, extra_env) in [
+            (
+                "default",
+                "#!/bin/sh\nprintf '[a]\\ntype = drive\\n'\n",
+                None,
+            ),
+            (
+                "custom",
+                "#!/bin/sh\nprintf '[a]\\ntype = drive\\nchunk_size = 64M\\n'\n",
+                None,
+            ),
+            (
+                "env",
+                "#!/bin/sh\nexit 99\n",
+                Some((DRIVE_CHUNK_SIZE, "32M")),
+            ),
+            ("fail", "#!/bin/sh\nprintf 'err\\n' >&2\nexit 1\n", None),
+        ] {
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "rclone::tests::drive_chunk_size_and_run_use_rclone_config_redacted",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", bin_dir.path())
+            .env("TMPDIR", bin_dir.path())
+            .env(PROBE_ENV, mode);
+            if let Some((k, v)) = extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "mode {mode} failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn run_rclone_probe(mode: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::new(&config).unwrap();
+        match mode {
+            "default" => {
+                assert_eq!(drive_chunk_size(&config, &interrupt).unwrap(), Some("128M"));
+                let out = run(&interrupt, "config", ["redacted"], &str::to_owned).unwrap();
+                assert!(out.contains("type = drive"), "{out}");
+            }
+            "custom" | "env" => {
+                assert_eq!(drive_chunk_size(&config, &interrupt).unwrap(), None);
+            }
+            "fail" => {
+                assert!(run(&interrupt, "config", ["redacted"], &str::to_owned).is_err());
+                assert_eq!(drive_chunk_size(&config, &interrupt).unwrap(), None);
+            }
+            other => panic!("unexpected mode {other}"),
+        }
+    }
 }

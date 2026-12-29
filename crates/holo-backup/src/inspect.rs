@@ -688,4 +688,264 @@ mod tests {
             assert!(check_run_name(bad).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn formatting_helpers_cover_run_state_stacks_and_rows() {
+        let mut manifest = sample_manifest();
+        assert_eq!(run_state(&manifest), "failed: 1");
+        manifest.archives.pop();
+        assert_eq!(run_state(&manifest), "complete");
+
+        assert_eq!(stacks_list(&manifest, &str::to_owned), "infra, apps");
+        manifest.stacks.clear();
+        assert_eq!(stacks_list(&manifest, &str::to_owned), "-");
+
+        assert_eq!(
+            archive_row(&manifest.archives[0], &str::to_owned)[6],
+            "5 files"
+        );
+        assert_eq!(
+            archive_row(&manifest.archives[1], &str::to_owned)[6],
+            "1 file"
+        );
+    }
+
+    #[test]
+    fn details_helpers_emit_warnings_and_skipped_entries() {
+        let clean = Archive::new(Kind::App, "clean".into(), Some("apps".into()), "live");
+        assert!(!has_details(&clean));
+        let mut warn_only = clean.clone();
+        warn_only.warnings = 1;
+        assert!(has_details(&warn_only));
+        let mut skip_only = clean.clone();
+        skip_only.skipped.push(PathBuf::from("a/b"));
+        assert!(has_details(&skip_only));
+        let mut out = Vec::new();
+        write_details(&mut out, &[clean, warn_only, skip_only], &str::to_owned).unwrap();
+        let detail_text = String::from_utf8(out).unwrap();
+        assert!(
+            detail_text.contains("apps/clean warnings: 1\n")
+                && detail_text.contains("apps/clean skipped: a/b\n"),
+            "{detail_text}"
+        );
+    }
+
+    #[test]
+    fn enrich_config_archive_and_mask_with_secrets_handle_zero_and_empty_inputs() {
+        let mut manifest = sample_manifest();
+        let snap_zero: Snapshot = serde_json::from_str(
+            r#"{"id":"new1","original":"orig1","hostname":"h","tags":[],"summary":{"data_added_packed":77,"total_bytes_processed":0}}"#,
+        )
+        .unwrap();
+        enrich_config_archive(&mut manifest, &snap_zero);
+        assert_eq!(manifest.archives[0].snapshot_id.as_deref(), Some("new1"));
+        assert_eq!(manifest.archives[0].canonical_id.as_deref(), Some("orig1"));
+        assert_eq!(
+            (manifest.archives[0].size, manifest.archives[0].bytes_read),
+            (77, 4096)
+        );
+
+        let snap_nonzero: Snapshot = serde_json::from_str(
+            r#"{"id":"new2","hostname":"h","tags":[],"summary":{"data_added_packed":88,"total_bytes_processed":9999}}"#,
+        )
+        .unwrap();
+        enrich_config_archive(&mut manifest, &snap_nonzero);
+        assert_eq!(
+            (manifest.archives[0].size, manifest.archives[0].bytes_read),
+            (88, 9999)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("env.toml"), "K = \"cfgsec\"\n").unwrap();
+        let cfg = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        assert_eq!(
+            mask_with_secrets(
+                &cfg,
+                "pwsec",
+                &[String::new(), "exsec".to_owned()],
+                "cfgsec pwsec exsec ok",
+            ),
+            "******** ******** ******** ok"
+        );
+        assert_eq!(
+            mask_with_secrets(&cfg, "", &[String::new()], "plain"),
+            "plain"
+        );
+    }
+
+    #[test]
+    fn show_rm_and_load_published_run_work_with_fake_restic() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const PROBE_ENV: &str = "HOLO_TEST_INSPECT_PROBE";
+        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
+            run_inspect_probe(&PathBuf::from(root_raw));
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let root = bin_dir.path().canonicalize().unwrap();
+        let fake_restic = root.join("restic");
+        std::fs::write(
+            &fake_restic,
+            r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+dump_file() {
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line"
+  done < "$1"
+}
+for arg in "$@"; do
+  case "$arg" in
+    snapshots)
+      dump_file "$HOLO_FAKE_SNAPS"
+      exit 0
+      ;;
+    dump)
+      for a in "$@"; do
+        case "$a" in
+          /manifest.toml) dump_file "$HOLO_FAKE_MANIFEST"; exit 0 ;;
+          /env.toml) exit 1 ;;
+        esac
+      done
+      exit 1
+      ;;
+    cat)
+      printf '{"version":2,"id":"repo123"}\n'
+      exit 0
+      ;;
+    forget|prune|cache|ls)
+      exit 0
+      ;;
+  esac
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_restic, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest_path = root.join("manifest.toml");
+        let snaps_path = root.join("snaps.json");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "inspect::tests::show_rm_and_load_published_run_work_with_fake_restic",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &root)
+            .env("TMPDIR", &root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("RESTIC_PASSWORD", "test-pass")
+            .env("HOLO_FAKE_MANIFEST", &manifest_path)
+            .env("HOLO_FAKE_SNAPS", &snaps_path)
+            .env(PROBE_ENV, &root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("20261202T030000Z"), "{stdout}");
+        assert!(stdout.contains("\"format\": 2"), "{stdout}");
+    }
+
+    fn run_inspect_probe(root: &std::path::Path) {
+        let (cfg, repo_arg, groups) = prepare_inspect_probe_fixture(root);
+        let restic = Restic::prepare(&cfg, repo::cache_dir(), None, None).unwrap();
+
+        let mut dup = groups[1].clone();
+        dup.extra_configs.push(dup.config.clone().unwrap());
+        assert!(
+            verify_group_manifest(&restic, &cfg, &repo_arg, &dup, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            verify_group_manifest(&restic, &cfg, &repo_arg, &groups[1], None)
+                .unwrap()
+                .is_some()
+        );
+        assert_load_published_run(&restic, &cfg, &repo_arg, &groups);
+        assert_eq!(
+            show(&cfg, "latest", false, None, false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            show(&cfg, "latest", false, None, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            rm(&cfg, "20261202T030000Z", false).unwrap(),
+            ExitCode::SUCCESS
+        );
+    }
+
+    fn assert_load_published_run(
+        restic: &Restic,
+        cfg: &Config,
+        repo_arg: &str,
+        groups: &[GroupedRun],
+    ) {
+        for query in ["latest", "20261202T030000Z"] {
+            assert_eq!(
+                load_published_run(restic, cfg, repo_arg, groups, "box1", query, None)
+                    .unwrap()
+                    .group
+                    .time,
+                "20261202T030000Z"
+            );
+        }
+        for bad in ["bad", "20261203T030000Z"] {
+            assert!(load_published_run(restic, cfg, repo_arg, groups, "box1", bad, None).is_err());
+        }
+    }
+
+    fn prepare_inspect_probe_fixture(root: &std::path::Path) -> (Config, String, Vec<GroupedRun>) {
+        let bak = root.join("bak");
+        std::fs::create_dir_all(bak.join("repo")).unwrap();
+        std::fs::write(bak.join("repo/config"), "{}").unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |name| match name {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("1".to_owned()),
+            "HOLO_HOSTNAME" => Some("box1".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+        let manifest = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261202T030000Z".into(),
+            host: "box1".into(),
+            data_dir: root.join("data"),
+            stacks_dir: None,
+            default_stacks_dir: true,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: vec![Archive::new(Kind::Config, "holo".into(), None, "live")],
+        };
+        std::fs::write(
+            root.join("manifest.toml"),
+            toml::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let snaps_json = r#"[
+          {"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},
+          {"id":"c2","hostname":"other","tags":["holo","run:20261203T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}
+        ]"#;
+        std::fs::write(root.join("snaps.json"), snaps_json).unwrap();
+        let snaps: Vec<Snapshot> = serde_json::from_str(snaps_json).unwrap();
+        (
+            cfg,
+            bak.join("repo").display().to_string(),
+            repo::group_snapshots(snaps),
+        )
+    }
 }

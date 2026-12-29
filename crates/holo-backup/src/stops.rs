@@ -404,15 +404,15 @@ enum NocowMatch {
 }
 
 fn add_dependents(providers: &BTreeMap<usize, usize>, chosen: &mut BTreeSet<usize>) {
-    loop {
-        let before = chosen.len();
+    for _ in 0..providers.len() {
+        let mut added = false;
         for (&dependent, provider) in providers {
             if chosen.contains(provider) {
-                chosen.insert(dependent);
+                added |= chosen.insert(dependent);
             }
         }
-        if chosen.len() == before {
-            return;
+        if !added {
+            break;
         }
     }
 }
@@ -940,6 +940,226 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("paused")
+        );
+    }
+
+    #[test]
+    fn multi_hop_dependents_restore_mode_and_broad_binds_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let app = data.join("db");
+        fs::create_dir(&app).unwrap();
+
+        let containers = Containers {
+            items: serde_json::from_value(serde_json::json!([
+                ["cc", "/c", [], "container:bb", null, false, false],
+                ["bb", "/b", [], "container:aa", null, false, false],
+                ["aa", "/a", [{"Type": "bind", "Source": &app, "RW": false}], "bridge", null, false, false],
+                ["dd", "/broad", [{"Type": "bind", "Source": &data, "RW": true}], "bridge", null, false, false]
+            ]))
+            .unwrap(),
+            secrets: vec!["s3cr3t".to_owned()],
+        };
+        let mut warned = BTreeSet::new();
+        let bak = containers.for_backup(&app, &data, &mut warned).unwrap();
+        assert!(bak.stop.is_empty() && warned.contains("dd"));
+
+        let restore_names: Vec<_> = containers
+            .for_restore(&app, &data)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(restore_names, ["a", "b", "c"]);
+
+        let both = Containers {
+            items: serde_json::from_value(serde_json::json!([[
+                "ee",
+                "/both-s3cr3t",
+                [
+                    {"Type": "bind", "Source": &app, "RW": true},
+                    {"Type": "bind", "Source": &data, "RW": false}
+                ],
+                "bridge",
+                null,
+                false,
+                false
+            ]]))
+            .unwrap(),
+            secrets: vec!["s3cr3t".to_owned()],
+        };
+        assert_eq!(both.for_nocow(&[app], &data).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn secret_masking_missing_and_validate_ids_helpers_work() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("env.toml"), "TOK = \"env-tok\"\n").unwrap();
+        let cfg = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let secrets = collect_mask_secrets(&cfg);
+        assert!(secrets.contains(&"env-tok".to_owned()) && !secrets.contains(&String::new()));
+        assert_eq!(mask_secrets(&secrets, "hit env-tok"), "hit ********");
+
+        assert!(missing("Error: No such container: abc", "container"));
+        assert!(missing(
+            "Error response from daemon: No such object: abc",
+            "object"
+        ));
+        assert!(!missing("Error: permission denied", "container"));
+        validate_ids(&["0123abcdef".to_owned()]).unwrap();
+        assert!(validate_ids(&[String::new()]).is_err());
+        assert!(validate_ids(&["not-hex".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn stopped_guard_recover_and_read_containers_work_with_fake_docker() {
+        const PROBE_ENV: &str = "HOLO_TEST_STOPS_PROBE";
+        if let Some(root_raw) = std::env::var_os(PROBE_ENV) {
+            run_stops_probe(&PathBuf::from(root_raw));
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let root = bin_dir.path().canonicalize().unwrap();
+        let fake_docker = root.join("docker");
+        fs::write(
+            &fake_docker,
+            r#"#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  ps)
+    if [ "$1" = "-q" ]; then printf 'aa11\n'; else printf 'aa11\n'; fi
+    exit 0
+    ;;
+  inspect)
+    printf '"aa11" "/app1" [] "bridge" null false false\n'
+    exit 0
+    ;;
+  stop)
+    printf 'stop:%s\n' "$1" >> "$HOLO_STOPS_LOG"
+    if [ "$1" = "dead02" ]; then printf 'stop failed\n' >&2; exit 1; fi
+    exit 0
+    ;;
+  start)
+    printf 'start:%s\n' "$1" >> "$HOLO_STOPS_LOG"
+    if [ "$1" = "de0003" ]; then
+      printf 'Error response from daemon: No such container: de0003\nError: failed to start containers: de0003\n' >&2
+      exit 1
+    fi
+    if [ "$1" = "fa0004" ]; then
+      printf 'Error: daemon refused start\n' >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "stops::tests::stopped_guard_recover_and_read_containers_work_with_fake_docker",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &root)
+            .env("TMPDIR", &root)
+            .env("HOLO_STOPS_LOG", root.join("ops.log"))
+            .env(PROBE_ENV, &root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn target(id: &str, name: &str) -> Target {
+        Target {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn run_stops_probe(root: &Path) {
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::new(&cfg).unwrap();
+
+        assert_eq!(Containers::read(&cfg).unwrap().items.len(), 1);
+        assert_eq!(
+            Containers::read_cancellable(&cfg, &interrupt, Duration::from_secs(5))
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        assert!(!pending(&cfg));
+        recover(&cfg).unwrap();
+
+        let mut empty = Stopped::stop(&cfg, "plex", Vec::new(), &interrupt).unwrap();
+        assert!(!empty.any());
+        empty.start().unwrap();
+
+        let mut guard = Stopped::stop(
+            &cfg,
+            "plex",
+            vec![target("aa11", "a"), target("bb22", "b")],
+            &interrupt,
+        )
+        .unwrap();
+        assert!(guard.any() && pending(&cfg));
+        guard.start().unwrap();
+        assert!(!pending(&cfg));
+
+        {
+            let _drop_guard =
+                Stopped::stop(&cfg, "plex", vec![target("aa11", "a")], &interrupt).unwrap();
+            assert!(pending(&cfg));
+        }
+        assert!(!pending(&cfg));
+        verify_stops_error_and_recovery_paths(root, &cfg, &interrupt);
+    }
+
+    fn verify_stops_error_and_recovery_paths(root: &Path, cfg: &Config, interrupt: &Interrupt) {
+        let mut vanish_ok =
+            Stopped::stop(cfg, "plex", vec![target("de0003", "gone")], interrupt).unwrap();
+        vanish_ok.start().unwrap();
+
+        let mut vanish_strict =
+            Stopped::stop(cfg, "plex", vec![target("de0003", "gone")], interrupt).unwrap();
+        assert!(vanish_strict.start_strict().is_err());
+        assert!(!pending(cfg));
+
+        let mut failing =
+            Stopped::stop(cfg, "plex", vec![target("fa0004", "bad")], interrupt).unwrap();
+        assert!(failing.start().is_err());
+        assert!(pending(cfg));
+        fs::remove_file(journal(cfg)).unwrap();
+
+        save(
+            &journal(cfg),
+            &Journal::new(
+                "plex",
+                vec![target("aa11", "present"), target("ff99", "missing")],
+            ),
+            false,
+        )
+        .unwrap();
+        recover(cfg).unwrap();
+        assert!(!pending(cfg));
+        let log = fs::read_to_string(root.join("ops.log")).unwrap();
+        assert!(
+            log.contains("stop:bb22\nstop:aa11\nstart:aa11\nstart:bb22"),
+            "{log}"
         );
     }
 }
