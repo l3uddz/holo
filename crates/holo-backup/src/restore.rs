@@ -2168,7 +2168,10 @@ mod tests {
                 .is_none()
         );
         let seed_dir = prepare_seed_dir(true, Some(&nodes), &[]).unwrap().unwrap();
-        assert!(seed_dir.path().exists());
+        assert_eq!(
+            fs::read(seed_dir.path().join(restore_seed::SEED_LIST_FILE)).unwrap(),
+            b"db.bin\0"
+        );
 
         let data = root.join("d-live");
         let other_data = root.join("d-other");
@@ -2247,17 +2250,23 @@ mod tests {
             other => panic!("expected shortfall, got {other:?}"),
         }
 
-        // print_hint covers Deploy, Start (active + empty), and None.
+        assert_print_hints(&cfg);
+    }
+
+    fn assert_print_hints(cfg: &Config) {
         let ((), h_logs) = crate::test_support::capture_logs(|| {
-            print_hint(&cfg, None);
-            print_hint(&cfg, Some(Hint::Deploy));
-            print_hint(&cfg, Some(Hint::Start(vec!["a1".into()])));
-            print_hint(&cfg, Some(Hint::Start(vec!["missing".into()])));
+            print_hint(cfg, None);
+            print_hint(cfg, Some(Hint::Deploy));
+            print_hint(cfg, Some(Hint::Start(vec!["a1".into()])));
+        });
+        let ((), empty_start_logs) = crate::test_support::capture_logs(|| {
+            print_hint(cfg, Some(Hint::Start(vec!["missing".into()])));
         });
         assert!(
             h_logs.contains("holo docker up` when ready")
-                && h_logs.contains("holo docker up apps` to start a1"),
-            "{h_logs}"
+                && h_logs.contains("holo docker up apps` to start a1")
+                && empty_start_logs.is_empty(),
+            "h_logs={h_logs}\nempty={empty_start_logs}"
         );
     }
 
@@ -2272,7 +2281,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let bin_dir = crate::test_support::exec_tempdir();
         let bin_root = bin_dir.path().canonicalize().unwrap();
-        let root = bin_root.join("work");
+        let work_dir = crate::test_support::clean_tempdir();
+        let root = work_dir.path().canonicalize().unwrap();
         let data = root.join("data");
         fs::create_dir_all(data.join("mounted")).unwrap();
         fs::create_dir_all(data.join("parent/child")).unwrap();
@@ -2400,7 +2410,7 @@ case "$cmd" in
     elif [ -f "$XDG_CACHE_HOME/bad-root" ]; then
       printf '{"message_type":"node","path":"/other/file","type":"file"}\n'
     else
-      printf '{"message_type":"node","path":"/apps/plex","type":"dir"}\n{"message_type":"node","path":"/apps/plex/db.bin","type":"file","size":100}\n'
+      printf '{"message_type":"node","path":"/apps/plex","type":"dir"}\n{"message_type":"node","path":"/apps/plex/db","type":"dir"}\n{"message_type":"node","path":"/apps/plex/db.bin","type":"file","size":100}\n'
     fi
     exit 0
     ;;
@@ -2442,9 +2452,13 @@ case "$1" in
     ;;
   stop)
     if [ -f "$XDG_CACHE_HOME/stop-fail" ]; then printf 'stop boom\n' >&2; exit 1; fi
+    printf 'stop %s\n' "$2" >> "$XDG_CACHE_HOME/events.log"
     exit 0
     ;;
-  start) exit 0 ;;
+  start)
+    printf 'start %s\n' "$2" >> "$XDG_CACHE_HOME/events.log"
+    exit 0
+    ;;
   run)
     if [ "$2" = "--rm" ]; then
       # Drain stdin for restic-restore helper; check subcommand in last args.
@@ -2463,6 +2477,7 @@ case "$1" in
           exit 0
           ;;
         *"exchange"*)
+          printf 'exchange\n' >> "$XDG_CACHE_HOME/events.log"
           printf 'exchange\n' >> "$XDG_CACHE_HOME/helper-ops.log"
           exit 0
           ;;
@@ -2586,10 +2601,12 @@ exit 1
             run(&mk_args(true, true, None), cfg).unwrap(),
             ExitCode::SUCCESS
         );
+        assert!(!cfg.path().exists(), "dry-run must not write config.toml");
         assert_eq!(
             run(&mk_args(true, false, None), cfg).unwrap(),
             ExitCode::SUCCESS
         );
+        assert!(cfg.path().is_file(), "apply must write config.toml");
         assert_eq!(
             run(&mk_args(true, true, Some(bak.join("repo"))), cfg).unwrap(),
             ExitCode::SUCCESS
@@ -2618,26 +2635,41 @@ exit 1
             vec!["arch-secret".to_owned()]
         );
 
+        verify_restore_plan_preview_and_nodes(
+            &reloaded, &restic, &loaded, &args_apps, data, cache, &interrupt,
+        );
+    }
+
+    fn verify_restore_plan_preview_and_nodes(
+        reloaded: &Config,
+        restic: &Restic,
+        loaded: &LoadedRun,
+        args_apps: &RestoreArgs,
+        data: &Path,
+        cache: &Path,
+        interrupt: &Interrupt,
+    ) {
         let remap = Remap {
             from: Owner { uid: 999, gid: 999 },
-            to: Owner::current(&reloaded),
+            to: Owner::current(reloaded),
         };
-        let mut plan = Plan::build(
-            &args_apps,
-            &reloaded,
-            &restic,
-            &loaded,
-            remap,
-            Some(&interrupt),
-        )
-        .unwrap();
+        let mut plan =
+            Plan::build(args_apps, reloaded, restic, loaded, remap, Some(interrupt)).unwrap();
         plan.check_space_apply().unwrap();
         plan.check_space_dry_run().unwrap();
         assert_eq!(plan.status(), ExitCode::SUCCESS);
         plan.apps[0].seed_eligible = true;
-        plan.preload_seed_nodes(&reloaded, &restic, &loaded.target, &interrupt)
+        plan.preload_seed_nodes(reloaded, restic, &loaded.target, interrupt)
             .unwrap();
-        assert!(plan.apps[0].nodes.is_some());
+        let preloaded = plan.apps[0].nodes.as_ref().unwrap();
+        assert!(
+            preloaded.contains(&RawLsNode {
+                raw_rel: b"db.bin".to_vec(),
+                kind: "file".into(),
+                size: 100,
+            }),
+            "{preloaded:?}"
+        );
 
         fs::write(cache.join("running"), "").unwrap();
         fs::write(
@@ -2648,22 +2680,27 @@ exit 1
             ),
         )
         .unwrap();
-        let ((), prev_logs) = crate::test_support::capture_logs(|| {
-            plan.preview(&reloaded, false, &interrupt).unwrap();
-            plan.preview(&reloaded, true, &interrupt).unwrap();
-        });
+        let ((), keep_logs) =
+            crate::test_support::capture_logs(|| plan.preview(reloaded, false, interrupt).unwrap());
+        let ((), discard_logs) =
+            crate::test_support::capture_logs(|| plan.preview(reloaded, true, interrupt).unwrap());
         assert!(
-            prev_logs.contains("move the old app folder")
-                && prev_logs.contains("discard the old app folder")
-                && prev_logs.contains("stop container plex"),
-            "{prev_logs}"
+            keep_logs.contains("move the old app folder")
+                && !keep_logs.contains("discard the old app folder")
+                && keep_logs.contains("stop container plex"),
+            "{keep_logs}"
+        );
+        assert!(
+            discard_logs.contains("discard the old app folder")
+                && !discard_logs.contains("move the old app folder")
+                && discard_logs.contains("stop container plex"),
+            "{discard_logs}"
         );
         fs::remove_file(cache.join("running")).unwrap();
 
         fs::write(cache.join("bad-root"), "").unwrap();
         assert!(
-            load_verified_app_nodes(&restic, &reloaded, &loaded.target, "plex", "a1", None)
-                .is_err()
+            load_verified_app_nodes(restic, reloaded, &loaded.target, "plex", "a1", None).is_err()
         );
         fs::remove_file(cache.join("bad-root")).unwrap();
     }
@@ -2707,17 +2744,25 @@ exit 1
         assert!(
             idle == ["plex"]
                 && reuse_logs.contains("reused 90 B from live folder")
-                && payload.contains("\"check_delta_space\":true"),
+                && payload.contains("\"check_delta_space\":true")
+                && payload.contains("\"nocow_dirs\":[\"db\"]")
+                && payload.contains("\"exclude_btrfs_xattrs\":true"),
             "idle={idle:?}\nlogs={reuse_logs}\npayload={payload}"
         );
 
-        // Running container restarted -> idle is empty; bytes_skipped == 0 does not log reuse.
+        // Running container restarted in stop -> exchange -> start order; bytes_skipped == 0 logs no reuse.
+        let events_path = cache.join("events.log");
+        let before_t2 = fs::read_to_string(&events_path).unwrap_or_default();
         fs::write(cache.join("running"), "").unwrap();
         let (idle2, plain_logs) =
             crate::test_support::capture_logs(|| ctx.execute(vec![mk_app("T2", false)]).unwrap());
+        let after_t2 = fs::read_to_string(&events_path).unwrap();
+        let t2_events: Vec<&str> = after_t2[before_t2.len()..].lines().collect();
         assert!(
-            idle2.is_empty() && !plain_logs.contains("reused "),
-            "idle2={idle2:?}\nlogs={plain_logs}"
+            idle2.is_empty()
+                && !plain_logs.contains("reused ")
+                && t2_events == ["stop aa11", "exchange", "start aa11"],
+            "idle2={idle2:?}\nevents={t2_events:?}\nlogs={plain_logs}"
         );
 
         // Stop failure runs remove-cleanup on wrap dir; SpaceShortfall cleans up and returns Err.

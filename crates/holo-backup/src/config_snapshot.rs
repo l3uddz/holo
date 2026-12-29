@@ -1582,21 +1582,22 @@ mod tests {
     fn open_nonblocking_rejects_symlinks_and_never_blocks_on_fifo() {
         const PROBE_ENV: &str = "HOLO_TEST_CFG_OPEN_NONBLOCK_PROBE";
         if crate::test_support::is_probe_child(PROBE_ENV) {
-            let tmp = crate::test_support::clean_tempdir();
-            let reg = tmp.path().join("reg");
+            let work = PathBuf::from(std::env::var_os("HOLO_TEST_WORK").unwrap());
+            let reg = work.join("reg");
             fs::write(&reg, b"ok").unwrap();
             assert!(open_nonblocking(&reg).is_ok());
 
-            let link = tmp.path().join("link");
+            let link = work.join("link");
             std::os::unix::fs::symlink(&reg, &link).unwrap();
             assert!(open_nonblocking(&link).is_err());
 
-            let fifo = tmp.path().join("pipe");
+            let fifo = work.join("pipe");
             make_fifo(&fifo);
             assert!(open_nonblocking(&fifo).is_ok());
             return;
         }
         let exe = std::env::current_exe().unwrap();
+        let work = crate::test_support::clean_tempdir();
         let mut child = std::process::Command::new(&exe)
             .args([
                 "--exact",
@@ -1604,6 +1605,7 @@ mod tests {
                 "--nocapture",
             ])
             .env_clear()
+            .env("HOLO_TEST_WORK", work.path())
             .env(PROBE_ENV, crate::test_support::probe_token())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1611,8 +1613,14 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "open_nonblocking probe failed: {status}");
+            if child.try_wait().unwrap().is_some() {
+                let out = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "stdout:\n{stdout}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -1904,7 +1912,7 @@ mod tests {
         let f3 = root.join("f3");
         fs::write(&f1, b"hello").unwrap();
         fs::write(&f2, b"hello").unwrap();
-        fs::write(&f3, b"world!").unwrap();
+        fs::write(&f3, b"world").unwrap();
         assert_eq!(hash(&f1).unwrap().1, 5);
         assert_ne!(hash(&f1).unwrap(), hash(&f3).unwrap());
 
@@ -2027,23 +2035,35 @@ mod tests {
     const FAKE_CFG_RESTIC: &str = r#"#!/bin/sh
 if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
 cmd=""
-repo=""
 target=""
 prev=""
 tags=""
+snap=""
 for a in "$@"; do
-  if [ "$prev" = "-r" ]; then repo="$a"; fi
   if [ "$prev" = "--target" ]; then target="$a"; fi
   if [ "$prev" = "--add" ]; then tags="$tags $a"; fi
   case "$a" in
     backup|tag|forget|ls|dump|restore|cat) cmd="$a" ;;
+    *)
+      if [ "$cmd" = "tag" ] || [ "$cmd" = "forget" ]; then
+        case "$prev" in
+          -r|--password-file|--retry-lock|--remove|--add) ;;
+          *)
+            case "$a" in
+              -*) ;;
+              *) snap="$a" ;;
+            esac
+            ;;
+        esac
+      fi
+      ;;
   esac
   prev="$a"
 done
 case "$XDG_CACHE_HOME" in
   /*)
     if [ -d "$XDG_CACHE_HOME" ]; then
-      printf '%s|%s|%s\n' "$cmd" "$repo" "$tags" >> "$XDG_CACHE_HOME/restic.log"
+      printf '%s|%s|%s\n' "$cmd" "$snap" "$tags" >> "$XDG_CACHE_HOME/restic.log"
     fi
     ;;
 esac
@@ -2191,8 +2211,12 @@ exit 1
             stacks: Vec::new(),
             archives: vec![Archive::new(Kind::Config, "holo".into(), None, "live")],
         };
+        let log_path = cache.join("restic.log");
+        let before_ok = fs::read_to_string(&log_path).unwrap_or_default();
         let staged = stage(cfg, "cfg-pw").unwrap();
         let committed = commit(restic, cfg, &repo_arg, &staged, &manifest, interrupt).unwrap();
+        let after_ok = fs::read_to_string(&log_path).unwrap();
+        let ok_log = &after_ok[before_ok.len()..];
         assert_eq!(
             (
                 committed.snapshot_id.as_str(),
@@ -2201,6 +2225,10 @@ exit 1
             ),
             ("prom-1", 120, 450)
         );
+        assert!(
+            ok_log.contains("tag|pend-1| state:complete\n") && !ok_log.contains("state:failed:"),
+            "{ok_log}"
+        );
 
         let mut fail_manifest = manifest.clone();
         let mut failed_app = Archive::new(Kind::App, "plex".into(), Some("apps".into()), "live");
@@ -2208,10 +2236,12 @@ exit 1
         fail_manifest.archives.push(failed_app);
         let staged2 = stage(cfg, "cfg-pw").unwrap();
         commit(restic, cfg, &repo_arg, &staged2, &fail_manifest, interrupt).unwrap();
-        let log = fs::read_to_string(cache.join("restic.log")).unwrap();
+        let after_fail = fs::read_to_string(&log_path).unwrap();
+        let fail_log = &after_fail[after_ok.len()..];
         assert!(
-            log.contains("state:complete") && log.contains("state:failed:1"),
-            "{log}"
+            fail_log.contains("tag|pend-1| state:failed:1\n")
+                && !fail_log.contains("state:complete"),
+            "{fail_log}"
         );
 
         verify_commit_errors_and_env_secrets(restic, cfg, &repo_arg, cache, &manifest, interrupt);
@@ -2225,19 +2255,28 @@ exit 1
         manifest: &Manifest,
         interrupt: &Interrupt,
     ) {
+        let log_path = cache.join("restic.log");
+        let before_e3 = fs::read_to_string(&log_path).unwrap_or_default();
         fs::write(cache.join("backup-exit3"), "").unwrap();
         let staged3 = stage(cfg, "cfg-pw").unwrap();
-        assert!(commit(restic, cfg, repo_arg, &staged3, manifest, interrupt).is_err());
+        let e3_res = commit(restic, cfg, repo_arg, &staged3, manifest, interrupt);
         fs::remove_file(cache.join("backup-exit3")).unwrap();
+        let after_e3 = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            e3_res.is_err() && after_e3[before_e3.len()..].contains("forget|pend-bad|\n"),
+            "{}",
+            &after_e3[before_e3.len()..]
+        );
 
         fs::write(cache.join("tag-fail"), "").unwrap();
         let staged4 = stage(cfg, "cfg-pw").unwrap();
-        assert!(commit(restic, cfg, repo_arg, &staged4, manifest, interrupt).is_err());
+        let tag_res = commit(restic, cfg, repo_arg, &staged4, manifest, interrupt);
         fs::remove_file(cache.join("tag-fail")).unwrap();
-        let log2 = fs::read_to_string(cache.join("restic.log")).unwrap();
+        let after_tag = fs::read_to_string(&log_path).unwrap();
         assert!(
-            log2.lines().filter(|l| l.starts_with("forget|")).count() >= 2,
-            "{log2}"
+            tag_res.is_err() && after_tag[after_e3.len()..].contains("forget|pend-1|\n"),
+            "{}",
+            &after_tag[after_e3.len()..]
         );
 
         fs::write(cache.join("no-env"), "").unwrap();

@@ -1237,6 +1237,7 @@ exit 1
             .env("XDG_CACHE_HOME", &cache)
             .env("XDG_RUNTIME_DIR", bin_root.join("rt"))
             .env("RESTIC_PASSWORD", "mod-pw")
+            .env("HOLO_TEST_NOW", "20261220T030000Z")
             .env("HOLO_TEST_ALLOW_DYNAMIC_HELPER", "1")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
@@ -1311,7 +1312,8 @@ exit 1
             crate::test_support::capture_logs(|| create(cfg, "0.32.0", &dry_args).unwrap());
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(
-            dry_logs.contains("would remove run 20261219T030000Z")
+            dry_logs.contains("plex (live):")
+                && dry_logs.contains("would remove run 20261219T030000Z")
                 && dry_logs.contains("keeping run 20261218T030000Z: it belongs to host other"),
             "{dry_logs}"
         );
@@ -1389,7 +1391,7 @@ exit 1
             "{added}"
         );
 
-        // Unhealthy prior verify does not panic; remote-only create saves host healthy state.
+        // Remote-only backup completion saves host healthy state.
         let remote_cfg = Config::load_from(bak.join("rem.toml"), |k| match k {
             "HOLO_DATA_DIR" => Some(cfg.data_dir().display().to_string()),
             "HOLO_BACKUP_KEEP_LOCAL" => Some("0".into()),

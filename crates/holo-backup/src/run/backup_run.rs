@@ -927,9 +927,6 @@ mod tests {
                 "plain".to_owned(),
             )
         );
-
-        assert_helper_error_variants();
-        assert_exit3_descriptions();
     }
 
     fn assert_helper_error_variants() {
@@ -1024,8 +1021,9 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let bin_dir = crate::test_support::exec_tempdir();
         let bin_root = bin_dir.path().canonicalize().unwrap();
+        let work_dir = crate::test_support::clean_tempdir();
+        let root = work_dir.path().canonicalize().unwrap();
         let cache = bin_root.join("cache");
-        let root = bin_root.join("work");
         let data = root.join("data");
         let sub_mount = data.join("mounted");
         let child_mount = data.join("haschild/nested");
@@ -1166,10 +1164,20 @@ prev=""
 for a in "$@"; do
   case "$a" in
     backup|tag|forget|ls|rewrite|snapshots|cat) cmd="$a" ;;
+    *)
+      if [ "$cmd" = "ls" ] || [ "$cmd" = "rewrite" ] || [ "$cmd" = "forget" ]; then
+        case "$prev" in
+          -r|--password-file|--retry-lock|--exclude-file) ;;
+          *)
+            case "$a" in
+              -*) ;;
+              *) snap="$a" ;;
+            esac
+            ;;
+        esac
+      fi
+      ;;
   esac
-  if [ "$cmd" = "ls" ] && [ "$a" != "ls" ] && [ "$a" != "--json" ] && [ "$a" != "--no-cache" ] && [ "$prev" != "-r" ] && [ "$prev" != "--password-file" ]; then
-    snap="$a"
-  fi
   prev="$a"
 done
 case "$XDG_CACHE_HOME" in
@@ -1189,11 +1197,10 @@ case "$cmd" in
     exit 0
     ;;
   rewrite)
-    if [ -f "$XDG_CACHE_HOME/rewrite-fail" ]; then exit 1; fi
+    printf '1\n' > "$XDG_CACHE_HOME/rewrote"
     exit 0
     ;;
   ls)
-    if [ -f "$XDG_CACHE_HOME/ls-fail" ]; then exit 1; fi
     if [ "$snap" = "snap-v" ]; then
       printf '{"message_type":"node","path":"/apps/alpha","type":"dir"}\n{"message_type":"node","path":"/apps/alpha/ok.txt","type":"file","size":4}\n'
     elif [ "$snap" = "snap-raced" ] || [ -f "$XDG_CACHE_HOME/still-raced" ]; then
@@ -1208,11 +1215,11 @@ case "$cmd" in
       printf '[]\n'
       exit 0
     fi
-    if [ -f "$XDG_CACHE_HOME/same-id" ]; then
-      printf '[{"id":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":10,"total_bytes_processed":20,"total_files_processed":1}}]\n'
-      exit 0
+    if [ -f "$XDG_CACHE_HOME/rewrote" ]; then
+      printf '[{"id":"snap-clean","original":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":12,"total_bytes_processed":34,"total_files_processed":2}},{"id":"stray-1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:alpha","stack:media","mode:stopped"]}]\n'
+    else
+      printf '[{"id":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":30,"total_bytes_processed":60,"total_files_processed":3}},{"id":"stray-1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:alpha","stack:media","mode:stopped"]}]\n'
     fi
-    printf '[{"id":"snap-clean","original":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":12,"total_bytes_processed":34,"total_files_processed":2}},{"id":"stray-1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:alpha","stack:media","mode:stopped"]}]\n'
     exit 0
     ;;
 esac
@@ -1255,10 +1262,6 @@ case "$1" in
       printf '{"message_type":"error","item":"/apps/alpha/db","error":{"message":"open /apps/alpha/db: permission denied"}}\n' >&2
       printf '{"message_type":"summary","snapshot_id":"snap-f","data_added_packed":0,"total_bytes_processed":0,"total_files_processed":0}\n'
       exit 3
-    fi
-    if [ -f "$XDG_CACHE_HOME/helper-no-id" ]; then
-      printf '{"message_type":"summary","data_added_packed":0,"total_bytes_processed":0,"total_files_processed":0}\n'
-      exit 0
     fi
     if [ -f "$XDG_CACHE_HOME/helper-raced" ]; then
       printf 'holo-helper-walk-warnings 2\n' >&2
@@ -1357,6 +1360,8 @@ exit 0
             interrupt: &interrupt,
         };
 
+        assert_helper_error_variants();
+        assert_exit3_descriptions();
         verify_empty_and_live_rewrite(&runner, &cfg, &data, &cache);
         verify_stopped_exit3_and_rewrite_failures(&runner, &cfg, &data, &cache);
     }
@@ -1408,6 +1413,8 @@ exit 0
         );
 
         // Live mode with raced excluded file triggers rewrite + verification.
+        let log_path = cache.join("restic.log");
+        let before_live = fs::read_to_string(&log_path).unwrap_or_default();
         let mut beta = App::stub("beta", "media", data.join("beta"));
         beta.rules.exclude.push(crate::manifest::Rule {
             pattern: "cache/*.tmp".into(),
@@ -1427,7 +1434,21 @@ exit 0
             )
             .unwrap();
         fs::remove_file(cache.join("helper-raced")).unwrap();
-        assert!(!out2.app_failed && out2.had_failed_or_rewritten);
+        let after_live = fs::read_to_string(&log_path).unwrap();
+        let live_ops: Vec<&str> = after_live[before_live.len()..].lines().collect();
+        let ls_raced = live_ops.iter().position(|l| *l == "ls|snap-raced").unwrap();
+        let rw_raced = live_ops
+            .iter()
+            .position(|l| *l == "rewrite|snap-raced")
+            .unwrap();
+        let ls_clean = live_ops.iter().position(|l| *l == "ls|snap-clean").unwrap();
+        assert!(
+            !out2.app_failed
+                && out2.had_failed_or_rewritten
+                && ls_raced < rw_raced
+                && rw_raced < ls_clean,
+            "live_ops={live_ops:?}"
+        );
         let b_arch = out2
             .manifest
             .archives
@@ -1492,7 +1513,9 @@ exit 0
             .unwrap();
         assert_eq!(a_arch.warnings, 3);
 
-        // Fatal exit 3 forgets partial snapshot and marks app failed.
+        // Fatal exit 3 forgets partial snapshot `snap-f` and marks app failed.
+        let log_path = cache.join("restic.log");
+        let before_fatal = fs::read_to_string(&log_path).unwrap_or_default();
         fs::write(cache.join("helper-exit3-fatal"), "").unwrap();
         let staged2 = config_snapshot::stage(cfg, "run-pw").unwrap();
         let out2 = stopped_runner
@@ -1507,9 +1530,16 @@ exit 0
             )
             .unwrap();
         fs::remove_file(cache.join("helper-exit3-fatal")).unwrap();
-        assert!(out2.app_failed && out2.had_failed_or_rewritten);
+        let after_fatal = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            out2.app_failed
+                && out2.had_failed_or_rewritten
+                && after_fatal[before_fatal.len()..].contains("forget|snap-f\n"),
+            "{}",
+            &after_fatal[before_fatal.len()..]
+        );
 
-        // Helper failure forgets stray snapshots and records failure.
+        // Helper failure forgets stray snapshot `stray-1` and records failure.
         fs::write(cache.join("helper-fail"), "").unwrap();
         let staged3 = config_snapshot::stage(cfg, "run-pw").unwrap();
         let out3 = stopped_runner
@@ -1524,7 +1554,12 @@ exit 0
             )
             .unwrap();
         fs::remove_file(cache.join("helper-fail")).unwrap();
-        assert!(out3.app_failed);
+        let after_fail = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            out3.app_failed && after_fail[after_fatal.len()..].contains("forget|stray-1\n"),
+            "{}",
+            &after_fail[after_fatal.len()..]
+        );
 
         verify_rewrite_error_variants(runner, &mk_alpha(), data, cache);
     }
@@ -1616,6 +1651,8 @@ exit 0
         );
         fs::remove_file(cache.join("forget-fail")).unwrap();
 
+        let log_path = cache.join("restic.log");
+        let before_restart = fs::read_to_string(&log_path).unwrap_or_default();
         fs::write(cache.join("start-fail"), "").unwrap();
         let helper = Helper::prepare(runner.config, runner.interrupt).unwrap();
         let stopped_runner = BackupRun {
@@ -1624,21 +1661,25 @@ exit 0
         };
         let mut a2 = Archive::new(Kind::App, "alpha".into(), Some("media".into()), "stopped");
         let mut warned = BTreeSet::new();
-        assert!(
-            stopped_runner
-                .backup_one_app(
-                    &helper,
-                    alpha,
-                    BackupMode::Stopped,
-                    None,
-                    "20261220T030000Z",
-                    "nuc",
-                    &mut warned,
-                    &mut a2
-                )
-                .is_err()
+        let restart_res = stopped_runner.backup_one_app(
+            &helper,
+            alpha,
+            BackupMode::Stopped,
+            None,
+            "20261220T030000Z",
+            "nuc",
+            &mut warned,
+            &mut a2,
         );
         fs::remove_file(cache.join("start-fail")).unwrap();
         fs::remove_file(cache.join("has-container")).unwrap();
+        let after_restart = fs::read_to_string(&log_path).unwrap();
+        let restart_ops = &after_restart[before_restart.len()..];
+        assert!(
+            restart_res.is_err()
+                && restart_ops.contains("forget|snap-ok\n")
+                && restart_ops.contains("forget|stray-1\n"),
+            "{restart_ops}"
+        );
     }
 }
