@@ -836,4 +836,118 @@ services:
             }
         );
     }
+
+    #[test]
+    fn split_key_rejects_indicator_prefixed_lines_and_unescapes_all_yaml_escapes() {
+        for line in [
+            "- a: 1", "[a]: 1", "{a}: 1", "&a: 1", "*a: 1", "!t: 1", "? a: 1", "| a: 1", "> a: 1",
+            "# a: 1",
+        ] {
+            assert_eq!(split_key(line), None, "{line:?}");
+        }
+
+        let cases = [
+            (r#""\x41""#, "A"),
+            (r#""\u0042""#, "B"),
+            (r#""\U00000043""#, "C"),
+            (r#""\0""#, "\0"),
+            (r#""\a""#, "\u{7}"),
+            (r#""\b""#, "\u{8}"),
+            (r#""\t""#, "\t"),
+            ("\"\\\t\"", "\t"),
+            (r#""\n""#, "\n"),
+            (r#""\v""#, "\u{b}"),
+            (r#""\f""#, "\u{c}"),
+            (r#""\r""#, "\r"),
+            (r#""\e""#, "\u{1b}"),
+            (r#""\N""#, "\u{85}"),
+            (r#""\_""#, "\u{a0}"),
+            (r#""\L""#, "\u{2028}"),
+            (r#""\P""#, "\u{2029}"),
+            (r#""\ ""#, " "),
+            (r#""\"""#, "\""),
+            (r#""\/""#, "/"),
+            (r#""\\""#, "\\"),
+        ];
+        for (raw, expected) in cases {
+            let (decoded, _) = scalar::split_value(raw).unwrap();
+            assert_eq!(decoded.as_deref(), Some(expected), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn scan_enforces_open_end_and_indent_multiples() {
+        // Inserting BEFORE an open-ended clipped block scalar at EOF is allowed.
+        let before_open =
+            "services:\n  web:\n    labels:\n      a: \"1\"\n  other:\n    command: |\n      hello";
+        let out = edit(before_open, &[label("b", "2")]);
+        assert!(out.contains("\"b\": \"2\"\n"), "{out}");
+
+        // A file ending on a block scalar header with no body line has no open_end.
+        let header_only = "services:\n  other:\n    command: |";
+        assert!(apply(header_only, "web", &[label("a", "1")]).is_ok());
+
+        // New service under `services:` uses 3 * indent for map entries; 4-space indent
+        // on an empty service uses 2 * indent and 3 * indent.
+        let new_svc = edit(
+            "services:\n  other:\n    image: nginx\n",
+            &[label("a", "1")],
+        );
+        assert!(new_svc.contains("      \"a\": \"1\"\n"), "{new_svc}");
+        assert_eq!(
+            edit("services:\n    web:\n", &[label("a", "1")]),
+            "services:\n    web:\n        labels:\n            \"a\": \"1\"\n"
+        );
+    }
+
+    #[test]
+    fn scan_rejects_lists_tabs_and_respects_sibling_anchors() {
+        // Anchor on preceding sibling service must not block editing `web`.
+        let sibling_anchor =
+            "services:\n  other:\n    image: &img nginx\n  web:\n    labels:\n      a: \"1\"\n";
+        assert!(apply(sibling_anchor, "web", &[label("b", "2")]).is_ok());
+
+        for text in [
+            "services:\n  - web\n",
+            "services:\n  web:\n    labels:\n      a: \"1\"\n      -\n",
+            "services:\n  web:\n    labels:\n      a: \"1\"\n      - b=2\n",
+        ] {
+            assert_eq!(refused(text).reason, "a list instead of a map", "{text}");
+        }
+        assert_eq!(
+            refused("services:\n  \tweb: {}\n").reason,
+            "a tab in the indentation"
+        );
+    }
+
+    #[test]
+    fn open_quote_enforces_comment_tag_escape_and_flow_boundaries() {
+        let cases: &[(&[u8], bool, usize)] = &[
+            (b"[#, 'open", true, 1),
+            (b"[ # , 'open", false, 1),
+            (b"a: x!foo: 'open", true, 0),
+            (b"\"\"", false, 0),
+            (b"'a''b'", false, 0),
+            (b"'a''", true, 0),
+            (b"'a\\' ", false, 0),
+            (b"\"a\\\"b\"", false, 0),
+            (b"a[ , 'open", false, 0),
+            (b"]", false, 0),
+            (b"a, 'open", false, 0),
+            (b"[a:'open", true, 1),
+            (b"a:'open", false, 0),
+            (b"a- 'open", false, 0),
+            (b"-'open", false, 0),
+        ];
+        for &(line, expected_open, expected_flow) in cases {
+            let mut flow = 0;
+            assert_eq!(
+                open_quote(line, &mut flow),
+                expected_open,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+            assert_eq!(flow, expected_flow, "{}", String::from_utf8_lossy(line));
+        }
+    }
 }

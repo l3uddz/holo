@@ -494,11 +494,14 @@ fn remove_skeleton(created: Option<&(Dir, Version)>) -> bool {
         .is_ok()
 }
 
+const FOLLOW_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
 /// The contents of `path`, following a link, or `None` when nothing is
 /// there. A FIFO never blocks the read; another file type is an error.
 fn read_followed(path: &Path) -> Result<Option<Vec<u8>>> {
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match sys::openat(CWD, path, flags, Mode::empty()) {
+    let file = match sys::openat(CWD, path, FOLLOW_OPEN_FLAGS, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) if fs::symlink_metadata(path).is_err() => return Ok(None),
         Err(Errno::NOENT) => bail!("{} is a link to a missing file", path.display()),
@@ -590,5 +593,56 @@ mod tests {
                 "{invalid}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn edit_in_editor_distinguishes_lock_errors_from_held_stack_lock() {
+        const CHILD_ENV: &str = "HOLO_TEST_OVERRIDE_LOCK_CHILD";
+        const TEST: &str =
+            "overrides::tests::edit_in_editor_distinguishes_lock_errors_from_held_stack_lock";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .env("VISUAL", "sh -c 'echo \"# edited\" >> \"$1\"' _")
+                .env_remove("EDITOR")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "override lock probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let conf_dir = tmp.path().join("conf");
+        let stack_dir = tmp.path().join("apps");
+        fs::create_dir_all(&conf_dir).unwrap();
+        fs::create_dir_all(stack_dir.join("web")).unwrap();
+        fs::write(stack_dir.join("web/compose.yml"), "services: {}\n").unwrap();
+        let mut config = Config::load_from(conf_dir.join("config.toml"), |_| None).unwrap();
+        config.add_stack("apps", &stack_dir).unwrap();
+        // Block lock directory creation with a regular file (ENOTDIR, not StackLockHeld).
+        fs::write(conf_dir.join("locks"), "").unwrap();
+
+        let stack = Stack::open(&stack_dir).unwrap();
+        let service = stack.services().unwrap().remove(0);
+        let target = Override {
+            config: &config,
+            stack_name: "apps",
+            stack: &stack,
+            service: &service,
+            id: "apps/web".to_owned(),
+            compose: "web",
+        };
+        let err = format!("{:#}", target.edit_in_editor().unwrap_err());
+        assert!(
+            err.contains("because the stack lock could not be acquired")
+                && !err.contains("when it ends"),
+            "{err}"
+        );
     }
 }

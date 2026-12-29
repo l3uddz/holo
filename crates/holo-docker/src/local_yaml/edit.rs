@@ -136,7 +136,7 @@ fn check_exposed(doc: &Doc<'_>, removed: &[usize]) -> Result<(), Refused> {
         .iter()
         .filter(|(end, _)| removed.contains(end))
     {
-        for index in (end + 1..doc.lines.len()).filter(|index| !removed.contains(index)) {
+        for index in (end..doc.lines.len()).filter(|index| !removed.contains(index)) {
             if doc.indent(index).is_some() {
                 break;
             }

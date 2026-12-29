@@ -233,6 +233,10 @@ fn present(docker: &Docker<'_>, candidates: Vec<String>) -> Result<Vec<String>, 
     }
     let out = docker.output(&["image", "ls", "-a", "-q", "--no-trunc"])?;
     let ids: HashSet<&str> = out.split_whitespace().collect();
+    filter_present(candidates, &ids)
+}
+
+fn filter_present(candidates: Vec<String>, ids: &HashSet<&str>) -> Result<Vec<String>, Keep> {
     if !ids.iter().all(|id| is_image_id(id)) {
         return Err(Keep::Warn(
             "`docker image ls` printed an invalid image ID".to_owned(),
@@ -767,5 +771,43 @@ mod tests {
     fn shortens_ids() {
         assert_eq!(short(&id('a')), "aaaaaaaaaaaa");
         assert_eq!(short("sha256:12"), "12");
+    }
+
+    #[test]
+    fn parse_row_parses_oneoff_true_and_filter_present_logs_missing_ids() {
+        struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let img_a = id('a');
+        let img_b = id('b');
+        let row = parse_row(&format!("c1 {img_a} True nginx:1")).unwrap();
+        assert!(row.oneoff);
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::level_filters::LevelFilter::DEBUG)
+            .with_writer(move || LogBuffer(std::sync::Arc::clone(&writer)))
+            .finish();
+        let kept = tracing::subscriber::with_default(subscriber, || {
+            filter_present(
+                vec![img_a.clone(), img_b.clone()],
+                &HashSet::from([img_a.as_str()]),
+            )
+        })
+        .unwrap();
+        assert_eq!(kept, std::slice::from_ref(&img_a));
+        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("bbbbbbbbbbbb is already gone"), "{logs}");
+        assert!(!logs.contains("aaaaaaaaaaaa is already gone"), "{logs}");
     }
 }

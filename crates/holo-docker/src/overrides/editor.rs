@@ -165,10 +165,14 @@ fn signal_all(pids: &[Pid], signal: Signal) {
     }
 }
 
+fn should_warn_signal_err(err: Errno) -> bool {
+    err != Errno::SRCH
+}
+
 fn signal_shell(child: &Child, signal: Signal) {
     // The child is still unreaped, so its PID cannot be reused.
     if let Err(err) = kill_process(Pid::from_child(child), signal)
-        && err != Errno::SRCH
+        && should_warn_signal_err(err)
     {
         warn!(
             "cannot forward {} to the editor shell: {err}",
@@ -281,5 +285,51 @@ mod tests {
             direct_children_from_proc(dir.path(), 55),
             vec![Pid::from_raw(100).unwrap()]
         );
+    }
+
+    #[test]
+    fn should_warn_signal_err_ignores_only_esrch() {
+        assert!(!should_warn_signal_err(Errno::SRCH));
+        assert!(should_warn_signal_err(Errno::PERM));
+    }
+
+    #[test]
+    fn editor_signals_drop_unregisters_signal_recorders() {
+        use signal_hook::consts::SIGUSR1;
+
+        const CHILD_ENV: &str = "HOLO_TEST_EDITOR_SIGNALS_DROP";
+        const TEST: &str =
+            "overrides::editor::tests::editor_signals_drop_unregisters_signal_recorders";
+        if env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "editor signals probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Keep SIGUSR1 handled harmlessly after `EditorSignals` drops.
+        let keeper = Arc::new(AtomicBool::new(false));
+        let keep_id = flag::register(SIGUSR1, Arc::clone(&keeper)).unwrap();
+        let watched = Arc::new(AtomicBool::new(false));
+        let watched_id = flag::register(SIGUSR1, Arc::clone(&watched)).unwrap();
+        let signals = EditorSignals {
+            defaults: ConditionalDefaults::register(&[], "test").unwrap(),
+            hangup: Arc::default(),
+            terminate: Arc::default(),
+            recorders: vec![watched_id],
+        };
+        drop(signals);
+        low_level::raise(SIGUSR1).unwrap();
+        assert!(keeper.load(Ordering::SeqCst));
+        assert!(!watched.load(Ordering::SeqCst));
+        low_level::unregister(keep_id);
     }
 }

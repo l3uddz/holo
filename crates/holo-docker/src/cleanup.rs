@@ -181,7 +181,8 @@ mod tests {
                     old_media\tmedia\t\t\n\
                     holo_tunnel_media\tmedia\tdirect\t\n\
                     holo_other_media\tmedia\tother\t\n\
-                    holo_plain\t\t\t\n";
+                    holo_plain\t\t\t\n\
+                    holo_\t\t\t\n";
         assert_eq!(candidates(&config(&tmp), rows), Vec::<String>::new());
     }
 

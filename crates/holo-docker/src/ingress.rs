@@ -1409,5 +1409,74 @@ mod tests {
         }})));
         assert_eq!(plan.routes().count(), 0);
         assert_eq!(plan.warnings, Vec::<String>::new());
+
+        let host_plan = Fixture::new().plan(&direct_media(&json!({
+            "network_mode": "host",
+            "labels": {
+                "holo.ingress": "direct",
+                "holo.caddy": "media.example.org"
+            }
+        })));
+        assert!(host_plan.is_empty());
+        assert!(WiringLabels::None.is_empty());
+        assert!(WiringLabels::Extra(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn unreached_dockflare_route_checks_links_controller_kind_and_shared_network_keys() {
+        let fx = Fixture::new();
+
+        // Reachable via link network -> no warning.
+        let linked = fx.plan(&json!({"ui": {
+            "labels": {"dockflare.enable": "true", "holo.networks": "shared"},
+            "networks": {"app_net": null}
+        }}));
+        assert!(linked.warnings.is_empty(), "{:?}", linked.warnings);
+
+        // Host network_mode without holo.networks or controller -> no warning.
+        let host_mode = fx.plan(&json!({"ui": {
+            "network_mode": "host",
+            "labels": {"dockflare.enable": "true"}
+        }}));
+        assert!(host_mode.warnings.is_empty(), "{:?}", host_mode.warnings);
+
+        // Direct controller sharing the same network does NOT satisfy Dockflare reachability.
+        let direct_ctrl = fx.plan(&json!({
+            "caddy": {
+                "labels": {"holo.ingress.controller": "direct"},
+                "networks": {"shared": null}
+            },
+            "ui": {
+                "labels": {"dockflare.enable": "true"},
+                "networks": {"shared": null}
+            }
+        }));
+        assert_eq!(direct_ctrl.warnings.len(), 1);
+
+        // Tunnel controller on a different network does NOT reach the service.
+        let tunnel_other = fx.plan(&json!({
+            "cf": {
+                "labels": {"holo.ingress.controller": "tunnel"},
+                "networks": {"other_net": null}
+            },
+            "ui": {
+                "labels": {"dockflare.enable": "true"},
+                "networks": {"app_net": null}
+            }
+        }));
+        assert_eq!(tunnel_other.warnings.len(), 1);
+
+        // Tunnel controller sharing a network reaches the service.
+        let tunnel_shared = fx.plan(&json!({
+            "cf": {
+                "labels": {"holo.ingress.controller": "tunnel"},
+                "networks": {"shared": null}
+            },
+            "ui": {
+                "labels": {"dockflare.enable": "true"},
+                "networks": {"shared": null}
+            }
+        }));
+        assert_eq!(tunnel_shared.warnings, Vec::<String>::new());
     }
 }

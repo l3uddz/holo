@@ -393,3 +393,156 @@ pub(crate) fn put_back(before: &Snapshot, err: anyhow::Error) -> anyhow::Error {
     }
     err
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::io::{self, Write};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    use holo_templates::managed;
+    use holo_templates::scaffold::Template;
+
+    use super::*;
+
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_warn(f: impl FnOnce()) -> String {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::level_filters::LevelFilter::WARN)
+            .with_writer(move || LogBuffer(Arc::clone(&writer)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn warn_outdated_caddy_warns_only_below_version_seven_and_removes_leftover_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("infra");
+        let caddy_dir = root.join("caddy");
+        fs::create_dir_all(&caddy_dir).unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+
+        let current = Template::Caddy.version();
+        let template_text = managed::managed(Template::Caddy, "caddy").unwrap();
+        let write_version = |ver: u32| {
+            let text =
+                template_text.replacen(&format!("version={current}"), &format!("version={ver}"), 1);
+            fs::write(caddy_dir.join("compose.yml"), text).unwrap();
+        };
+
+        write_version(7);
+        let stack = Stack::open(&root).unwrap();
+        let deployment = Deployment::new("infra", &stack, &config);
+        let v7_logs = capture_warn(|| deployment.warn_outdated_caddy());
+        assert!(v7_logs.is_empty(), "{v7_logs}");
+
+        write_version(6);
+        let v6_logs = capture_warn(|| deployment.warn_outdated_caddy());
+        assert!(v6_logs.contains("version 6 is outdated"), "{v6_logs}");
+
+        let staged = root.join(compose::STAGED_AUTO_FILE);
+        fs::write(&staged, "stale\n").unwrap();
+        deployment.remove_leftover_staging().unwrap();
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn recover_concurrent_network_create_and_login_env_fallback() {
+        const BIN_ENV: &str = "HOLO_TEST_DEPLOY_PROBE_BIN";
+        const TEST: &str =
+            "deploy::tests::recover_concurrent_network_create_and_login_env_fallback";
+        let Some(bin_dir) = std::env::var_os(BIN_ENV) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(BIN_ENV, &bin)
+                .env("GHCR_TOKEN", "")
+                .env("GHCR_USER", "")
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        bin.as_path(),
+                        std::path::Path::new("/usr/bin"),
+                        std::path::Path::new("/bin"),
+                    ])
+                    .unwrap(),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "deploy probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("apps");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(".holo-stack"), "").unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.set_variable("GHCR_USER", "alice").unwrap();
+        config.set_variable("GHCR_TOKEN", "stored-token").unwrap();
+
+        let bin = PathBuf::from(bin_dir);
+        let net_list = bin.join("nets");
+        let docker_log = bin.join("docker.log");
+        let stdin_log = bin.join("stdin.log");
+        let docker = bin.join("docker");
+        fs::write(
+            &docker,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"$HOLO_TEST_DEPLOY_PROBE_BIN/docker.log\"\n\
+             if [ \"$1\" = login ]; then cat >> \"$HOLO_TEST_DEPLOY_PROBE_BIN/stdin.log\"; fi\n\
+             if [ \"$1\" = network ] && [ \"$2\" = ls ]; then cat \"$HOLO_TEST_DEPLOY_PROBE_BIN/nets\"; fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stack = Stack::open(&root).unwrap();
+        let deployment = Deployment::new("apps", &stack, &config);
+
+        fs::write(&net_list, "other\n").unwrap();
+        assert!(
+            deployment
+                .recover_concurrent_network_create("holo_apps", anyhow::anyhow!("create failed"))
+                .is_err()
+        );
+        fs::write(&net_list, "holo_apps\n").unwrap();
+        deployment
+            .recover_concurrent_network_create("holo_apps", anyhow::anyhow!("create failed"))
+            .unwrap();
+
+        deployment.login(&HashMap::new(), None).unwrap();
+        let log = fs::read_to_string(&docker_log).unwrap();
+        assert!(
+            log.contains("login ghcr.io -u alice --password-stdin"),
+            "{log}"
+        );
+        assert_eq!(fs::read_to_string(&stdin_log).unwrap(), "stored-token");
+    }
+}

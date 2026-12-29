@@ -280,66 +280,99 @@ fn flag_and_scan(
     stats: &mut PrepareStats,
 ) -> Result<()> {
     ctx.interrupt.check()?;
-    let flag_report = match set_nocow_tree_until(dir_fd, || ctx.interrupt.stopping()) {
-        Ok(report) => report,
-        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-            ctx.interrupt.check()?;
-            return Ok(());
-        }
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            stats.incomplete += 1;
-            let addr = ctx.hint_addr(target);
-            warn!(
-                "{}",
-                ctx.mask(&format!(
-                    "service `{}`: {} could not be checked or updated for btrfs nodatacow due to permissions; \
-                     run `holo system btrfs nocow {addr} --dry-run` to inspect it",
-                    target.service,
-                    target.host_path.display()
-                ))
-            );
-            return Ok(());
-        }
-        Err(err) => {
-            stats.incomplete += 1;
-            warn!(
-                "{}",
-                ctx.mask(&format!(
-                    "service `{}`: could not set btrfs nodatacow (+C) on {}: {err}",
-                    target.service,
-                    target.host_path.display()
-                ))
-            );
-            return Ok(());
-        }
+    let Some(flag_report) = stats.record_flag(
+        ctx,
+        target,
+        set_nocow_tree_until(dir_fd, || ctx.interrupt.stopping()),
+    )?
+    else {
+        return Ok(());
     };
-    stats.flagged += flag_report.updated;
-    stats.already_set += flag_report.already_set;
-
     ctx.interrupt.check()?;
-    match scan_cow_tree_until(dir_fd, Some(DEFAULT_SCAN_CAP), || ctx.interrupt.stopping()) {
-        Ok(scan) => {
-            if flag_report.unreadable > 0 || scan.unreadable > 0 || scan.capped {
-                stats.incomplete += 1;
+    stats.record_scan(
+        ctx,
+        target,
+        flag_report,
+        scan_cow_tree_until(dir_fd, Some(DEFAULT_SCAN_CAP), || ctx.interrupt.stopping()),
+    )
+}
+
+impl PrepareStats {
+    fn record_flag(
+        &mut self,
+        ctx: &PrepareContext<'_>,
+        target: &Target,
+        result: io::Result<FlagReport>,
+    ) -> Result<Option<FlagReport>> {
+        let flag_report = match result {
+            Ok(report) => report,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                ctx.interrupt.check()?;
+                return Ok(None);
             }
-            warn_scan_findings(ctx, target, flag_report, &scan);
-        }
-        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-            ctx.interrupt.check()?;
-        }
-        Err(err) => {
-            stats.incomplete += 1;
-            warn!(
-                "{}",
-                ctx.mask(&format!(
-                    "service `{}`: could not scan {} for existing Copy-on-Write files: {err}",
-                    target.service,
-                    target.host_path.display()
-                ))
-            );
-        }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                self.incomplete += 1;
+                let addr = ctx.hint_addr(target);
+                warn!(
+                    "{}",
+                    ctx.mask(&format!(
+                        "service `{}`: {} could not be checked or updated for btrfs nodatacow due to permissions; \
+                         run `holo system btrfs nocow {addr} --dry-run` to inspect it",
+                        target.service,
+                        target.host_path.display()
+                    ))
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                self.incomplete += 1;
+                warn!(
+                    "{}",
+                    ctx.mask(&format!(
+                        "service `{}`: could not set btrfs nodatacow (+C) on {}: {err}",
+                        target.service,
+                        target.host_path.display()
+                    ))
+                );
+                return Ok(None);
+            }
+        };
+        self.flagged += flag_report.updated;
+        self.already_set += flag_report.already_set;
+        Ok(Some(flag_report))
     }
-    Ok(())
+
+    fn record_scan(
+        &mut self,
+        ctx: &PrepareContext<'_>,
+        target: &Target,
+        flag_report: FlagReport,
+        result: io::Result<CowScan>,
+    ) -> Result<()> {
+        match result {
+            Ok(scan) => {
+                if flag_report.unreadable > 0 || scan.unreadable > 0 || scan.capped {
+                    self.incomplete += 1;
+                }
+                warn_scan_findings(ctx, target, flag_report, &scan);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                ctx.interrupt.check()?;
+            }
+            Err(err) => {
+                self.incomplete += 1;
+                warn!(
+                    "{}",
+                    ctx.mask(&format!(
+                        "service `{}`: could not scan {} for existing Copy-on-Write files: {err}",
+                        target.service,
+                        target.host_path.display()
+                    ))
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn warn_scan_findings(
@@ -383,6 +416,376 @@ fn warn_scan_findings(
                 target.service,
                 target.host_path.display()
             ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs(f: impl FnOnce()) -> String {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::level_filters::LevelFilter::INFO)
+            .with_writer(move || LogBuffer(Arc::clone(&writer)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+    }
+
+    fn test_ctx<'a>(
+        config: &'a Config,
+        data: &Path,
+        interrupt: &'a Interrupt,
+    ) -> PrepareContext<'a> {
+        PrepareContext {
+            config,
+            stack_name: "media",
+            canon_data: data.to_path_buf(),
+            folders: BTreeSet::from(["plex".to_owned()]),
+            interrupt,
+        }
+    }
+
+    fn target(bind_source: PathBuf, host_path: PathBuf) -> Target {
+        Target {
+            service: "plex".to_owned(),
+            container_path: PathBuf::from("/config/db"),
+            bind_source,
+            host_path,
+        }
+    }
+
+    #[test]
+    fn record_flag_tracks_counts_and_classifies_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let noop = Interrupt::noop();
+        let ctx = test_ctx(&config, tmp.path(), &noop);
+        let tgt = target(tmp.path().to_path_buf(), tmp.path().join("db"));
+
+        let mut stats = PrepareStats::default();
+        let rep = stats
+            .record_flag(
+                &ctx,
+                &tgt,
+                Ok(FlagReport {
+                    updated: 2,
+                    already_set: 3,
+                    unreadable: 0,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.updated, stats.flagged, stats.already_set), (2, 2, 3));
+
+        let intr_logs = capture_logs(|| {
+            assert!(
+                stats
+                    .record_flag(&ctx, &tgt, Err(io::Error::from(io::ErrorKind::Interrupted)))
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        assert!(intr_logs.is_empty() && stats.incomplete == 0);
+
+        let perm_logs = capture_logs(|| {
+            stats
+                .record_flag(
+                    &ctx,
+                    &tgt,
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                )
+                .unwrap();
+        });
+        assert!(perm_logs.contains("due to permissions") && stats.incomplete == 1);
+
+        let io_logs = capture_logs(|| {
+            stats
+                .record_flag(&ctx, &tgt, Err(io::Error::other("io")))
+                .unwrap();
+        });
+        assert!(
+            io_logs.contains("could not set btrfs nodatacow (+C)")
+                && !io_logs.contains("due to permissions")
+                && stats.incomplete == 2
+        );
+    }
+
+    #[test]
+    fn record_scan_tracks_incomplete_conditions_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let noop = Interrupt::noop();
+        let ctx = test_ctx(&config, tmp.path(), &noop);
+        let tgt = target(tmp.path().to_path_buf(), tmp.path().join("db"));
+        let zero_flag = FlagReport::default();
+
+        let cases = [
+            (zero_flag, CowScan::default(), 0),
+            (
+                FlagReport {
+                    unreadable: 1,
+                    ..zero_flag
+                },
+                CowScan::default(),
+                1,
+            ),
+            (
+                zero_flag,
+                CowScan {
+                    unreadable: 1,
+                    ..CowScan::default()
+                },
+                1,
+            ),
+            (
+                zero_flag,
+                CowScan {
+                    capped: true,
+                    ..CowScan::default()
+                },
+                1,
+            ),
+        ];
+        for (flag, scan, expected) in cases {
+            let mut stats = PrepareStats::default();
+            stats.record_scan(&ctx, &tgt, flag, Ok(scan)).unwrap();
+            assert_eq!(stats.incomplete, expected);
+        }
+
+        let mut stats = PrepareStats::default();
+        let intr_logs = capture_logs(|| {
+            stats
+                .record_scan(
+                    &ctx,
+                    &tgt,
+                    zero_flag,
+                    Err(io::Error::from(io::ErrorKind::Interrupted)),
+                )
+                .unwrap();
+        });
+        assert!(intr_logs.is_empty() && stats.incomplete == 0);
+
+        let err_logs = capture_logs(|| {
+            stats
+                .record_scan(&ctx, &tgt, zero_flag, Err(io::Error::other("io")))
+                .unwrap();
+        });
+        assert!(err_logs.contains("could not scan") && stats.incomplete == 1);
+    }
+
+    #[test]
+    fn warn_scan_findings_formats_cow_unreadable_and_capped_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let noop = Interrupt::noop();
+        let ctx = test_ctx(&config, tmp.path(), &noop);
+        let tgt = target(tmp.path().to_path_buf(), tmp.path().join("db"));
+
+        let silent = capture_logs(|| {
+            warn_scan_findings(&ctx, &tgt, FlagReport::default(), &CowScan::default());
+        });
+        assert!(silent.is_empty(), "{silent}");
+
+        let scan_only = capture_logs(|| {
+            warn_scan_findings(
+                &ctx,
+                &tgt,
+                FlagReport::default(),
+                &CowScan {
+                    cow_files: 1,
+                    cow_bytes: 1024,
+                    unreadable: 2,
+                    capped: false,
+                    ..CowScan::default()
+                },
+            );
+        });
+        assert!(scan_only.contains("1 existing file(s)") && scan_only.contains("2 unreadable"));
+
+        let flag_only = capture_logs(|| {
+            warn_scan_findings(
+                &ctx,
+                &tgt,
+                FlagReport {
+                    unreadable: 2,
+                    ..FlagReport::default()
+                },
+                &CowScan::default(),
+            );
+        });
+        assert!(flag_only.contains("2 unreadable") && !flag_only.contains("existing file(s)"));
+
+        let combined = capture_logs(|| {
+            warn_scan_findings(
+                &ctx,
+                &tgt,
+                FlagReport {
+                    unreadable: 1,
+                    ..FlagReport::default()
+                },
+                &CowScan {
+                    unreadable: 2,
+                    capped: true,
+                    ..CowScan::default()
+                },
+            );
+        });
+        assert!(combined.contains("3 unreadable") && combined.contains("check limit"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn prepare_tracks_btrfs_counts_and_incomplete_targets() {
+        use holo_sys::btrfs::with_test_state;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let stack_dir = tmp.path().join("media");
+        fs::create_dir_all(data.join("plex/already")).unwrap();
+        fs::create_dir_all(stack_dir.join("plex")).unwrap();
+        fs::write(stack_dir.join("plex/compose.yml"), "services: {}\n").unwrap();
+        let stack = Stack::open(&stack_dir).unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config
+            .set(holo_config::Key::DataDir, &data.display().to_string())
+            .unwrap();
+        let state = tmp.path().join("btrfs.state");
+        fs::write(
+            &state,
+            format!(
+                "root {}\nnonbtrfs {}\n",
+                data.display(),
+                stack_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let noop = Interrupt::noop();
+        let run_prepare = |targets: &[Target]| {
+            capture_logs(|| {
+                with_test_state(&state, || {
+                    prepare(&config, "media", &stack, targets, &noop).unwrap();
+                });
+            })
+        };
+
+        let already = target(data.join("plex"), data.join("plex/already"));
+        let first_logs = run_prepare(std::slice::from_ref(&already));
+        assert_eq!(
+            first_logs
+                .matches("preparing btrfs nodatacow directories")
+                .count(),
+            1
+        );
+
+        let logs = run_prepare(&[target(data.join("plex"), data.join("plex/newdir")), already]);
+        assert_eq!(
+            logs.matches("preparing btrfs nodatacow directories")
+                .count(),
+            1
+        );
+        assert!(
+            logs.contains("1 created, 1 flagged, 1 already set"),
+            "{logs}"
+        );
+
+        let file_target = data.join("plex/regular");
+        fs::write(&file_target, "x").unwrap();
+        let incomplete_logs = run_prepare(&[
+            target(data.join("plex"), data.join("plex/already")),
+            target(data.join("plex"), file_target),
+        ]);
+        assert!(
+            incomplete_logs.contains("1 incomplete target(s)"),
+            "{incomplete_logs}"
+        );
+
+        let create_fail_logs = run_prepare(&[
+            target(
+                data.join("plex"),
+                data.join("plex/sub1").join("x".repeat(256)),
+            ),
+            target(
+                data.join("plex"),
+                data.join("plex/sub2").join("y".repeat(256)),
+            ),
+        ]);
+        assert!(
+            create_fail_logs.contains("2 incomplete target(s)"),
+            "{create_fail_logs}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn warn_unreadable_marks_only_btrfs_paths_incomplete() {
+        use holo_sys::btrfs::with_test_state;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let stack_dir = tmp.path().join("media");
+        fs::create_dir_all(data.join("plex")).unwrap();
+        fs::create_dir_all(&stack_dir).unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let state = tmp.path().join("btrfs.state");
+        fs::write(
+            &state,
+            format!(
+                "root {}\nnonbtrfs {}\n",
+                data.display(),
+                stack_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let noop = Interrupt::noop();
+        let ctx = test_ctx(&config, &data, &noop);
+        let tgt = target(data.join("plex"), data.join("plex/db"));
+        let mut btrfs_stats = PrepareStats::default();
+        let mut ext4_stats = PrepareStats::default();
+        let unreadable_logs = capture_logs(|| {
+            with_test_state(&state, || {
+                warn_unreadable(
+                    &ctx,
+                    &tgt,
+                    &data.join("plex"),
+                    &io::Error::from(io::ErrorKind::PermissionDenied),
+                    &mut btrfs_stats,
+                );
+                warn_unreadable(
+                    &ctx,
+                    &tgt,
+                    &stack_dir,
+                    &io::Error::from(io::ErrorKind::PermissionDenied),
+                    &mut ext4_stats,
+                );
+            });
+        });
+        assert_eq!((btrfs_stats.incomplete, ext4_stats.incomplete), (1, 0));
+        assert!(
+            unreadable_logs.contains("due to permissions"),
+            "{unreadable_logs}"
         );
     }
 }
