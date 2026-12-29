@@ -582,17 +582,14 @@ mod tests {
         const BIN_ENV: &str = "HOLO_TEST_OVERVIEW_BIN";
         const TEST: &str = "overview::tests::overview_returns_stacks_from_isolated_docker_and_read_services_flags_errors";
         let Some(bin_dir) = std::env::var_os(BIN_ENV) else {
-            let tmp = TempDir::new().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
             let bin = tmp.path().join("bin");
             fs::create_dir(&bin).unwrap();
-            let output = Command::new(std::env::current_exe().unwrap())
+            let output = Command::new(&exe)
                 .args(["--exact", TEST, "--test-threads=1"])
                 .env(BIN_ENV, &bin)
-                .env(
-                    "PATH",
-                    std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                        .unwrap(),
-                )
+                .env("PATH", &bin)
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
