@@ -728,6 +728,13 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 
+    fn clear_default_acl(dir: &Path) {
+        match rustix::fs::removexattr(dir, "system.posix_acl_default") {
+            Ok(()) | Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => {}
+            Err(err) => panic!("unexpected removexattr error: {err}"),
+        }
+    }
+
     #[test]
     fn create_temp_applies_private_mode_under_permissive_umask() {
         const CHILD_ENV: &str = "HOLO_TEST_FS_UMASK_CHILD";
@@ -748,6 +755,8 @@ mod tests {
         // Single-threaded isolated child process: safe to set process umask.
         rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
         let tmp = TempDir::new().unwrap();
+        // Clear any inherited default ACL so the new files strictly obey umask.
+        clear_default_acl(tmp.path());
         let (private, _f1) = create_temp_with_counter(
             &tmp.path().join("env.toml"),
             AtomicWrite::private(),

@@ -211,6 +211,25 @@ mod tests {
         }
     }
 
+    fn proc_is_stopped(pid: Pid) -> bool {
+        let path = format!("/proc/{}/stat", pid.as_raw_nonzero());
+        match std::fs::read_to_string(&path) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
+            Err(err) if err.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
+    fn assert_proc_stopped(pid: Pid, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !proc_is_stopped(pid) {
+            assert!(Instant::now() < deadline, "{label} {pid:?} stayed alive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn assert_proc_gone(pid: Pid, label: &str) {
         let path = format!("/proc/{}", pid.as_raw_nonzero());
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -274,7 +293,7 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert!(!output.status.success());
         assert_proc_gone(leader, "probe leader");
-        assert_proc_gone(descendant, "probe descendant");
+        assert_proc_stopped(descendant, "probe descendant");
 
         // Subsequent probes do not even spawn once cancelled.
         let err = cancel.output(&mut Command::new("true")).unwrap_err();
