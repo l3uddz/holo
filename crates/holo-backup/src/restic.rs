@@ -5344,34 +5344,38 @@ exit 1
         );
         let logged = fs::read_to_string(&ops_log).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
-        for expected in [
-            "init --repository-version 2",
-            "init --from-repo /src --copy-chunker-params",
-            "rewrite --forget s1 --exclude-file",
-            "copy --from-repo /src --from-password-file",
-            "forget --retry-lock 30s --prune --max-unused 5%",
-            "forget --retry-lock 30s s1",
-            "prune --max-unused 5% --compression auto --pack-size 64 --retry-lock 30s --dry-run",
-            "check --retry-lock 30s --read-data",
-            "check --retry-lock 30s --read-data-subset 1/5",
-            "unlock",
-            "list locks --no-lock",
-            "restore s1 --target",
-        ] {
+        let rewrite_suffix = format!(
+            " rewrite --forget s1 --exclude-file {} --retry-lock 30s",
+            work.join("ex").display()
+        );
+        let restore_suffix = format!(" restore s1 --target {} --no-lock", work.display());
+        let exact_suffixes = [
+            " init --repository-version 2",
+            rewrite_suffix.as_str(),
+            " forget --retry-lock 30s --prune --max-unused 5% --compression auto --pack-size 64 s1",
+            " forget --retry-lock 30s s1",
+            " prune --max-unused 5% --compression auto --pack-size 64 --retry-lock 30s --dry-run",
+            " check --retry-lock 30s --read-data",
+            " check --retry-lock 30s --read-data-subset 1/5",
+            " unlock",
+            " list locks --no-lock",
+            restore_suffix.as_str(),
+        ];
+        for expected in exact_suffixes {
             assert!(
-                lines.iter().any(|l| {
-                    l.ends_with(expected)
-                        || (expected.contains("--exclude-file") && l.contains(expected))
-                        || (expected.contains("--from-password-file") && l.contains(expected))
-                        || (expected.contains("--copy-chunker-params") && l.contains(expected))
-                        || (expected.contains("--prune --max-unused 5%") && l.contains(expected))
-                        || (expected.contains("restore s1 --target")
-                            && l.contains(expected)
-                            && l.ends_with("--no-lock"))
-                }),
+                lines.iter().any(|l| l.ends_with(expected)),
                 "missing `{expected}` in:\n{logged}"
             );
         }
+        assert!(
+            lines.iter().any(|l| l
+                .contains(" init --from-repo /src --copy-chunker-params --from-password-file "))
+                && lines.iter().any(|l| {
+                    l.contains(" copy --from-repo /src --from-password-file ")
+                        && l.ends_with(" --compression auto --pack-size 64 s1")
+                }),
+            "missing init/copy --from-repo lines in:\n{logged}"
+        );
         run_restic_error_and_edge_variants(restic, cfg, work);
     }
 

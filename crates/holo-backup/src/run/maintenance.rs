@@ -3339,6 +3339,7 @@ exit 1
         // Reject when a copied app snapshot is not confirmed on remote before config copy.
         fs::write(fx.state.join("skip_copy_mutate"), "").unwrap();
         fs::write(fx.state.join("remote.snaps.ndjson"), "").unwrap();
+        let before_unconfirmed = read_ops(&fx.state).len();
         let unconfirmed_err = copy_one_run(
             &fx.restic,
             cfg,
@@ -3352,11 +3353,15 @@ exit 1
         )
         .unwrap_err()
         .to_string();
+        let unconfirmed_ops = read_ops(&fx.state)[before_unconfirmed..].to_vec();
         fs::remove_file(fx.state.join("skip_copy_mutate")).unwrap();
-        assert!(
-            dup_err.contains("was not confirmed complete")
-                && unconfirmed_err.contains("copied app snapshot plex was not confirmed on remote"),
-            "dup={dup_err}, unconfirmed={unconfirmed_err}"
+        assert_eq!(
+            (
+                dup_err.contains("was not confirmed complete"),
+                unconfirmed_err.contains("copied app snapshot plex was not confirmed on remote"),
+                unconfirmed_ops,
+            ),
+            (true, true, vec!["copy|remote|la2".to_owned()])
         );
     }
 
