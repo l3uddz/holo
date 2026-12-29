@@ -254,7 +254,11 @@ mod tests {
     #[test]
     fn check_reports_unclassified_commands_and_remote_poll_gate_checks_both_flags() {
         let bad = clap::Command::new("holo").subcommand(clap::Command::new("mystery"));
-        assert_ne!(check(&bad), Vec::<String>::new());
+        assert!(
+            check(&bad)
+                .iter()
+                .any(|err| err == "Unclassified command: mystery")
+        );
 
         assert!(should_refresh_after_remote_poll(true, true));
         assert!(!should_refresh_after_remote_poll(false, true));
@@ -278,10 +282,14 @@ mod tests {
             let conf = tmp.path().join("config");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::create_dir_all(conf.join("holo")).unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
             let output = Command::new(&exe)
                 .args(["--exact", TEST, "--test-threads=1"])
+                .env_clear()
                 .env(CONF_ENV, &conf)
                 .env(BIN_ENV, &bin)
+                .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", &conf)
                 .env("PATH", &bin)
                 .output()

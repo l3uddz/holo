@@ -491,18 +491,17 @@ mod tests {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_worker = Arc::clone(&seen);
-        let refresh =
-            Refresh::start_with(Duration::from_millis(200), move |show_backups, force, _| {
-                seen_worker
-                    .lock()
-                    .unwrap()
-                    .push((show_backups.load(Ordering::Acquire), force));
-                Ok(Snapshot {
-                    stacks: Overview::default(),
-                    backups: None,
-                })
+        let refresh = Refresh::start_with(Duration::from_secs(8), move |show_backups, force, _| {
+            seen_worker
+                .lock()
+                .unwrap()
+                .push((show_backups.load(Ordering::Acquire), force));
+            Ok(Snapshot {
+                stacks: Overview::default(),
+                backups: None,
             })
-            .unwrap();
+        })
+        .unwrap();
 
         let wait_for = |target: usize| {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -544,10 +543,14 @@ mod tests {
             let conf = tmp.path().join("config");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::create_dir_all(conf.join("holo")).unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
             std::fs::write(conf.join("holo/config.toml"), "backup_keep_local = 0\n").unwrap();
             let output = Command::new(&exe)
                 .args(["--exact", TEST, "--test-threads=1"])
+                .env_clear()
                 .env(BIN_ENV, &bin)
+                .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", &conf)
                 .env("PATH", &bin)
                 .output()

@@ -495,9 +495,10 @@ mod tests {
     #[test]
     fn pending_line_keeps_up_to_8kib_and_read_error_classification_covers_all_cases() {
         let mut pending = PendingLine::default();
-        let long = vec![b'x'; 2_000];
-        pending.append(&long);
-        assert_eq!(pending.take().len(), 2_000);
+        pending.append(&vec![b'x'; 8_192]);
+        assert_eq!(pending.take().len(), 8_192);
+        pending.append(&vec![b'y'; 8_193]);
+        assert_eq!(pending.take().len(), 8_192);
 
         assert_eq!(
             classify_read_error(io::ErrorKind::Interrupted, false),
@@ -554,8 +555,13 @@ mod tests {
 
         // `stop_and_reap` falls back to `child.kill()` when group kill returns EPERM.
         let mut child = Command::new("sleep").arg("15").spawn().unwrap();
+        let pid = child.id();
+        let started = Instant::now();
         stop_and_reap(&mut child, Err(Errno::PERM));
-        assert!(child.try_wait().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let status = child.try_wait().unwrap().unwrap();
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {

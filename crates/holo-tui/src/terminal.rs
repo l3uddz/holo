@@ -620,7 +620,9 @@ mod tests {
     }
 
     fn run_term_probe(test_name: &str, env_key: &str) {
-        let output = Command::new(std::env::current_exe().unwrap())
+        let output = Command::new("env")
+            .arg("--default-signal=USR1")
+            .arg(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--test-threads=1"])
             .env(env_key, "1")
             .output()

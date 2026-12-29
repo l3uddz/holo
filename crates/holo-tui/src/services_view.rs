@@ -505,14 +505,11 @@ mod tests {
         assert_eq!(stack_status(&base, false), ("?".into(), Theme::DIM));
 
         let disabled = StackOverview {
+            name: "apps".into(),
+            path: PathBuf::from("/srv/apps"),
             enabled: false,
-            ..StackOverview {
-                name: "apps".into(),
-                path: PathBuf::from("/srv/apps"),
-                enabled: false,
-                issue: None,
-                rows: Vec::new(),
-            }
+            issue: None,
+            rows: Vec::new(),
         };
         assert_eq!(
             stack_status(&disabled, true),
@@ -631,18 +628,8 @@ mod tests {
             buf_text(&render_body(&mut app, 80, 10, Theme::plain())).contains("No matching stacks")
         );
 
-        app.view.as_mut().unwrap().stacks[0].name = "other".into();
-        app.filter = Some(PaneFilter {
-            pane: Pane::Stacks,
-            query: String::new(),
-            editing: true,
-        });
-        assert!(
-            !buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
-                .contains("No matching stacks")
-        );
-
-        // Services filter: matched shows no notice, unmatched shows "No matching services".
+        // Services filter: matched shows no notice, unmatched shows "No matching services",
+        // empty query on zero services shows no notice.
         app.filter = Some(PaneFilter {
             pane: Pane::Services,
             query: "web".into(),
@@ -660,6 +647,17 @@ mod tests {
         });
         assert!(
             buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
+                .contains("No matching services")
+        );
+
+        app.view.as_mut().unwrap().stacks[0].rows.clear();
+        app.filter = Some(PaneFilter {
+            pane: Pane::Services,
+            query: String::new(),
+            editing: true,
+        });
+        assert!(
+            !buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
                 .contains("No matching services")
         );
     }
