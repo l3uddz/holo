@@ -742,8 +742,9 @@ remaining:            30 blobs / 40.1 MiB
         let exe = std::env::current_exe().unwrap();
         let bin_dir = crate::test_support::exec_tempdir();
         let bin_root = bin_dir.path().canonicalize().unwrap();
-        let cache_dir = bin_root.join("cache");
-        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_tmp = crate::test_support::clean_tempdir();
+        let cache_dir = cache_tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(cache_dir.join("holo/restic")).unwrap();
         crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_REMOTE_RESTIC);
         crate::test_support::write_exec_script(
             &bin_root.join("rclone"),
@@ -784,6 +785,15 @@ remaining:            30 blobs / 40.1 MiB
             }),
             "expected synced local+remote run in ls --all:\n{ls_all_section}"
         );
+        assert!(
+            ls_all_section.lines().any(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.contains(&"20261219T030000Z")
+                    && words.contains(&"remote")
+                    && words.contains(&"complete")
+            }),
+            "expected complete remote-only run in ls --all:\n{ls_all_section}"
+        );
         let fmt_section = stdout
             .split("---WRITE-LS-START---\n")
             .nth(1)
@@ -806,20 +816,27 @@ if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
 cmd=""
 repo=""
 prev=""
-last=""
+forget_args=""
 for a in "$@"; do
   if [ "$prev" = "-r" ]; then repo="$a"; fi
-  case "$a" in
-    cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
-  esac
+  if [ "$cmd" = "forget" ]; then
+    forget_args="${forget_args:+$forget_args }$a"
+  else
+    case "$a" in
+      cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
+    esac
+  fi
   prev="$a"
-  last="$a"
 done
 case "$repo" in
   /*)
     bak="${repo%/repo}"
     if [ -d "$bak" ]; then
-      printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
+      if [ "$cmd" = "forget" ]; then
+        printf 'local:forget:%s\n' "$forget_args" >> "$bak/ops.log"
+      else
+        printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
+      fi
     fi
     ;;
   rclone:r2:bucket/*)
@@ -827,7 +844,7 @@ case "$repo" in
       /*)
         if [ -d "$XDG_CACHE_HOME" ]; then
           if [ "$cmd" = "forget" ]; then
-            printf 'remote:forget:%s\n' "$last" >> "$XDG_CACHE_HOME/remote-ops.log"
+            printf 'remote:forget:%s\n' "$forget_args" >> "$XDG_CACHE_HOME/remote-ops.log"
           else
             printf 'remote:%s\n' "$cmd" >> "$XDG_CACHE_HOME/remote-ops.log"
           fi
@@ -836,28 +853,90 @@ case "$repo" in
     esac
     ;;
 esac
+if [ "$cmd" = "cache" ] && [ -n "$XDG_CACHE_HOME" ] && [ -d "$XDG_CACHE_HOME" ]; then
+  printf 'cache\n' >> "$XDG_CACHE_HOME/cache.log"
+fi
+scen=""
+if [ -n "$XDG_CACHE_HOME" ] && [ -f "$XDG_CACHE_HOME/scenario" ]; then
+  IFS= read -r scen < "$XDG_CACHE_HOME/scenario"
+fi
 case "$cmd" in
   cat) printf '{"version":2,"id":"id-rem"}\n'; exit 0 ;;
-  check|unlock|cache|forget|copy|list) exit 0 ;;
+  check|unlock|cache|forget|list) exit 0 ;;
+  copy)
+    if [ "$scen" = "copy-fail" ]; then printf 'copy failed\n' >&2; exit 1; fi
+    if [ -n "$XDG_CACHE_HOME" ] && [ -d "$XDG_CACHE_HOME" ]; then
+      printf '1\n' > "$XDG_CACHE_HOME/copied"
+    fi
+    exit 0
+    ;;
   prune)
+    if [ "$scen" = "remote-prune-fail" ] && [ "${repo#rclone:}" != "$repo" ]; then
+      printf 'remote prune boom\n' >&2; exit 1
+    fi
+    if [ "$scen" = "local-prune-fail" ] && [ "${repo#rclone:}" = "$repo" ]; then
+      printf 'local prune boom\n' >&2; exit 1
+    fi
     printf 'to repack: 0 blobs / 0 B\ntotal prune: 1 blobs / 4.000 KiB\nremaining: 10 blobs / 1.000 MiB\n'
     exit 0
     ;;
   stats) printf '{"total_size":2048}\n'; exit 0 ;;
   dump)
     t="20261220T030000Z"
+    want_app=0
     is_manifest=0
     for a in "$@"; do
-      if [ "$a" = "rc2" ]; then t="20261219T030000Z"; fi
+      if [ "$a" = "rc2" ] || [ "$a" = "c2" ]; then t="20261219T030000Z"; fi
+      if [ "$a" = "rc_bad" ]; then t="20261221T030000Z"; want_app=1; fi
+      if [ "$a" = "c_bad" ]; then t="20261218T030000Z"; want_app=1; fi
       if [ "$a" = "/manifest.toml" ]; then is_manifest=1; fi
     done
     if [ "$is_manifest" = "0" ]; then exit 1; fi
     printf 'format = 2\nversion = "0.32.0"\ntime = "%s"\nhost = "nuc"\ndata_dir = "/data"\ndefault_stacks_dir = true\nuid = 1000\ngid = 1000\nstacks = []\n\n[[archives]]\nkind = "config"\nname = "holo"\nmode = "live"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = "complete"\n' "$t"
+    if [ "$want_app" = "1" ]; then
+      printf '\n[[archives]]\nkind = "app"\nname = "plex"\nstack = "media"\nmode = "live"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = "complete"\n'
+    fi
     exit 0
     ;;
   snapshots)
-    case "$repo" in
-      rclone:*)
+    case "$scen:$repo" in
+      one-remote:rclone:*|remote-prune-fail:rclone:*)
+        printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+      need-copy:rclone:*)
+        if [ -f "$XDG_CACHE_HOME/copied" ]; then
+          printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        else
+          printf '[]\n'
+        fi
+        exit 0
+        ;;
+      copy-fail:rclone:*)
+        printf '[]\n'
+        exit 0
+        ;;
+      unconfirmed-remote:rclone:*)
+        printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"rc_bad","hostname":"nuc","tags":["holo","run:20261221T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:0","modes:live"]}]\n'
+        exit 0
+        ;;
+      damaged-local:/*)
+        printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"c_bad","hostname":"nuc","tags":["holo","run:20261218T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:0","modes:live"]}]\n'
+        exit 0
+        ;;
+      damaged-local:rclone:*)
+        printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+      local-prune-fail:/*)
+        printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"c2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+      local-prune-fail:rclone:*)
+        printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"rc2","original":"c2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+      *:rclone:*)
         printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"rc2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
         exit 0
         ;;
@@ -974,10 +1053,267 @@ exit 1
         assert!(prune_logs.contains("pruned repository"), "{prune_logs}");
 
         let before_direct = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap_or_default();
+        let before_cache = std::fs::read_to_string(rem.join("cache.log")).unwrap_or_default();
         assert_eq!(upload(direct_cfg).unwrap(), ExitCode::SUCCESS);
         let after_direct = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        let after_cache = std::fs::read_to_string(rem.join("cache.log")).unwrap_or_default();
+        assert!(
+            after_cache.len() > before_cache.len(),
+            "upload must clean restic cache on success"
+        );
         assert_remote_ops_log(cfg, &after_direct[before_direct.len()..]);
-        assert_eq!(upload(cfg).unwrap(), ExitCode::SUCCESS);
+
+        verify_upload_matrix(cfg, rem);
+        verify_remote_only_and_local_expiry(cfg, direct_cfg, rem);
+    }
+
+    fn verify_upload_matrix(cfg: &Config, rem: &std::path::Path) {
+        let absent_cfg = Config::load_from(cfg.path().with_file_name("absent.toml"), |k| match k {
+            "HOLO_BACKUP_DIR" => Some(
+                cfg.path()
+                    .parent()
+                    .unwrap()
+                    .join("no-local-repo")
+                    .display()
+                    .to_string(),
+            ),
+            "HOLO_BACKUP_KEEP_LOCAL" | "HOLO_BACKUP_KEEP_REMOTE" => Some("1".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("nuc".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let before_absent = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap_or_default();
+        let absent_code = upload(&absent_cfg).unwrap();
+        let after_absent = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        let (synced_res, synced_logs) = crate::test_support::capture_logs(|| upload(cfg));
+
+        std::fs::write(rem.join("scenario"), "need-copy").unwrap();
+        let (copy_res, copy_logs) = crate::test_support::capture_logs(|| upload(cfg));
+        let copied = rem.join("copied").exists();
+        let _ = std::fs::remove_file(rem.join("copied"));
+
+        assert_eq!(
+            (
+                absent_code,
+                after_absent[before_absent.len()..]
+                    .lines()
+                    .any(|line| line == "remote:forget:--retry-lock 30s rc2"),
+                synced_res.unwrap(),
+                synced_logs.contains("every run is on the remote"),
+                copy_res.unwrap(),
+                !copy_logs.contains("every run is on the remote"),
+                copied,
+            ),
+            (
+                ExitCode::SUCCESS,
+                true,
+                ExitCode::SUCCESS,
+                true,
+                ExitCode::SUCCESS,
+                true,
+                true,
+            )
+        );
+        verify_upload_failure_scenarios(cfg, rem);
+    }
+
+    fn verify_upload_failure_scenarios(cfg: &Config, rem: &std::path::Path) {
+        std::fs::write(rem.join("scenario"), "copy-fail").unwrap();
+        let cache_before_fail = std::fs::read_to_string(rem.join("cache.log")).unwrap_or_default();
+        let (fail_res, fail_logs) = crate::test_support::capture_logs(|| upload(cfg));
+        let cache_after_fail = std::fs::read_to_string(rem.join("cache.log")).unwrap_or_default();
+
+        std::fs::write(rem.join("scenario"), "unconfirmed-remote").unwrap();
+        let (unc_res, unc_logs) = crate::test_support::capture_logs(|| upload(cfg));
+
+        std::fs::write(rem.join("scenario"), "damaged-local").unwrap();
+        let (dmg_res, dmg_logs) = crate::test_support::capture_logs(|| upload(cfg));
+
+        std::fs::write(rem.join("scenario"), "local-prune-fail").unwrap();
+        let (lpf_res, _) = crate::test_support::capture_logs(|| upload(cfg));
+        let _ = std::fs::remove_file(rem.join("scenario"));
+        state::clear_prune_pending(cfg, false).unwrap();
+
+        assert_eq!(
+            [
+                fail_res.unwrap() == ExitCode::FAILURE,
+                !fail_logs.contains("every run is on the remote"),
+                cache_after_fail == cache_before_fail,
+                unc_res.unwrap() == ExitCode::FAILURE,
+                unc_logs.contains("is incomplete and could not be verified"),
+                !unc_logs.contains("every run is on the remote"),
+                dmg_res.unwrap() == ExitCode::FAILURE,
+                !dmg_logs.contains("every run is on the remote"),
+                lpf_res.unwrap() == ExitCode::FAILURE,
+            ],
+            [true; 9]
+        );
+    }
+
+    fn verify_remote_only_and_local_expiry(
+        cfg: &Config,
+        direct_cfg: &Config,
+        rem: &std::path::Path,
+    ) {
+        let restic = Restic::prepare(cfg, repo::cache_dir(), None, None).unwrap();
+        let interrupt = Interrupt::new(cfg).unwrap();
+        let remote_target = repo::remote_repo(direct_cfg, "nuc").unwrap();
+        let policy = RemotePolicy::from_config(direct_cfg).unwrap();
+        let tz = retention::load_timezone(direct_cfg.get(Key::Timezone)).unwrap();
+
+        std::fs::write(rem.join("scenario"), "one-remote").unwrap();
+        let before = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap_or_default();
+        assert_eq!(
+            apply_remote_only_retention(
+                direct_cfg,
+                &restic,
+                &remote_target,
+                "nuc",
+                policy,
+                &tz,
+                &interrupt,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let after_noop = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        assert!(!after_noop[before.len()..].contains("remote:prune"));
+
+        state::mark_prune_pending(direct_cfg, true).unwrap();
+        assert_eq!(
+            apply_remote_only_retention(
+                direct_cfg,
+                &restic,
+                &remote_target,
+                "nuc",
+                policy,
+                &tz,
+                &interrupt,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let after_pend = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        assert!(after_pend[after_noop.len()..].contains("remote:prune"));
+        assert!(!state::is_prune_pending(direct_cfg, true));
+
+        std::fs::write(rem.join("scenario"), "remote-prune-fail").unwrap();
+        state::mark_prune_pending(direct_cfg, true).unwrap();
+        assert_eq!(
+            apply_remote_only_retention(
+                direct_cfg,
+                &restic,
+                &remote_target,
+                "nuc",
+                policy,
+                &tz,
+                &interrupt,
+            )
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+        assert!(state::is_prune_pending(direct_cfg, true));
+        state::clear_prune_pending(direct_cfg, true).unwrap();
+        let _ = std::fs::remove_file(rem.join("scenario"));
+
+        verify_apply_upload_local_expiry_cases(cfg, &restic, rem, &interrupt);
+    }
+
+    fn verify_apply_upload_local_expiry_cases(
+        cfg: &Config,
+        restic: &Restic,
+        rem: &std::path::Path,
+        interrupt: &Interrupt,
+    ) {
+        let local_target = RepoTarget::Local(repo::local_repo_path(cfg).unwrap());
+        let snaps: Vec<crate::restic::Snapshot> = serde_json::from_str(
+            r#"[
+              {"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},
+              {"id":"c2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}
+            ]"#,
+        )
+        .unwrap();
+        let groups = repo::group_snapshots(snaps);
+        let run1 = retention::RepoRun {
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            health: retention::RunHealth::Healthy,
+        };
+        let run2 = retention::RepoRun {
+            time: "20261219T030000Z".into(),
+            host: "nuc".into(),
+            health: retention::RunHealth::Healthy,
+        };
+        let one_verified = crate::run::maintenance::VerifiedRuns {
+            runs: vec![run1.clone()],
+            ..Default::default()
+        };
+        let two_verified = crate::run::maintenance::VerifiedRuns {
+            runs: vec![run1.clone(), run2],
+            ..Default::default()
+        };
+        let err_verified = crate::run::maintenance::VerifiedRuns {
+            runs: vec![run1],
+            had_verification_error: true,
+            ..Default::default()
+        };
+        let empty = BTreeSet::new();
+        let ops_path = cfg.backup_dir().unwrap().join("ops.log");
+        let run_case = |verified: &crate::run::maintenance::VerifiedRuns, remote_err: bool| {
+            apply_upload_local_expiry(
+                cfg,
+                restic,
+                &local_target,
+                "nuc",
+                1,
+                &empty,
+                &groups,
+                verified,
+                remote_err,
+                interrupt,
+            )
+            .unwrap()
+        };
+
+        let before = std::fs::read_to_string(&ops_path).unwrap_or_default();
+        let local_err_failed = run_case(&err_verified, false);
+        let remote_err_failed = run_case(&one_verified, true);
+        let noop_failed = run_case(&one_verified, false);
+        let after_noop = std::fs::read_to_string(&ops_path).unwrap_or_default();
+
+        let exp_failed = run_case(&two_verified, false);
+        let after_exp = std::fs::read_to_string(&ops_path).unwrap();
+
+        state::mark_prune_pending(cfg, false).unwrap();
+        let pend_failed = run_case(&one_verified, false);
+        let after_pend = std::fs::read_to_string(&ops_path).unwrap();
+        let cleared_after_ok = !state::is_prune_pending(cfg, false);
+
+        std::fs::write(rem.join("scenario"), "local-prune-fail").unwrap();
+        state::mark_prune_pending(cfg, false).unwrap();
+        let prune_err_failed = run_case(&one_verified, false);
+        let kept_after_fail = state::is_prune_pending(cfg, false);
+        state::clear_prune_pending(cfg, false).unwrap();
+        let _ = std::fs::remove_file(rem.join("scenario"));
+
+        let exp_ops: Vec<&str> = after_exp[after_noop.len()..].lines().collect();
+        assert_eq!(
+            [
+                local_err_failed,
+                remote_err_failed,
+                !noop_failed,
+                !after_noop[before.len()..].contains("local:prune"),
+                !exp_failed,
+                exp_ops == ["local:forget:--retry-lock 30s c2", "local:prune"],
+                !pend_failed,
+                after_pend[after_exp.len()..].contains("local:prune"),
+                cleared_after_ok,
+                prune_err_failed,
+                kept_after_fail,
+            ],
+            [true; 11]
+        );
     }
 
     fn assert_remote_ops_log(cfg: &Config, direct_remote_ops: &str) {
@@ -988,7 +1324,7 @@ exit 1
                 "missing {expected} in:\n{local_ops}"
             );
         }
-        for expected in ["remote:forget:rc2", "remote:prune"] {
+        for expected in ["remote:forget:--retry-lock 30s rc2", "remote:prune"] {
             assert!(
                 direct_remote_ops.lines().any(|line| line == expected),
                 "missing {expected} in direct upload log:\n{direct_remote_ops}"

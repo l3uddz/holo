@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn select_active_validates_expected_target_before_probing_leftover_local_repo() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::clean_tempdir();
         let backup_dir = dir.path().join("backups");
         let repo_dir = backup_dir.join("repo");
         fs::create_dir_all(&repo_dir).unwrap();
@@ -1089,6 +1089,36 @@ mod tests {
         .unwrap();
         assert!(probed_match);
         assert_eq!(leftover, Some(repo_dir));
+
+        // Exhaustive remote_flag / host_flag / keep_local combinations for use_remote and leftover.
+        let keep_one_path = dir.path().join("keep1.toml");
+        fs::write(
+            &keep_one_path,
+            format!(
+                "backup_dir = \"{}\"\nbackup_remote = \"r2:bucket\"\nbackup_keep_local = \"1\"\n",
+                backup_dir.display()
+            ),
+        )
+        .unwrap();
+        let keep_one = Config::load_from(keep_one_path, |_| None).unwrap();
+        for (cfg, remote_flag, host_flag, expect_remote, expect_leftover) in [
+            (&keep_one, false, false, false, false),
+            (&keep_one, true, false, true, false),
+            (&keep_one, false, true, true, false),
+            (&keep_one, true, true, true, false),
+            (&config, true, false, true, false),
+            (&config, false, true, true, false),
+            (&config, true, true, true, false),
+            (&config, false, false, true, true),
+        ] {
+            let (selected, found_leftover) =
+                select_active_with(cfg, "nuc", remote_flag, host_flag, None, |_| true).unwrap();
+            assert_eq!(
+                (selected.is_remote(), found_leftover.is_some()),
+                (expect_remote, expect_leftover),
+                "case remote={remote_flag} host={host_flag}"
+            );
+        }
     }
 
     #[test]
@@ -1285,16 +1315,32 @@ mod tests {
             ],
         );
         let pub_runs = group_snapshots(vec![ok_cfg, a2]);
-        assert!(!pub_runs[0].has_unreadable_config());
-        assert_eq!(pub_runs[0].state(), RunState::Failed(1));
-        assert_eq!(pub_runs[0].app_count(), 2);
-        assert_eq!(pub_runs[0].logical_bytes(), 900);
-        assert_eq!(pub_runs[0].modes(), Vec::<String>::new());
         assert_eq!(
-            latest_app_parent(&pub_runs, "nuc", "plex", "media").as_deref(),
-            Some("app2")
+            (
+                pub_runs[0].has_unreadable_config(),
+                pub_runs[0].state(),
+                pub_runs[0].app_count(),
+                pub_runs[0].logical_bytes(),
+                pub_runs[0].modes(),
+            ),
+            (false, RunState::Failed(1), 2, 900, Vec::new())
         );
-        assert_eq!(latest_app_parent(&pub_runs, "other", "plex", "media"), None);
+        assert_eq!(
+            [
+                latest_app_parent(&pub_runs, "nuc", "plex", "media"),
+                latest_app_parent(&pub_runs, "other", "plex", "media"),
+                latest_app_parent(&pub_runs, "nuc", "other", "media"),
+                latest_app_parent(&pub_runs, "nuc", "plex", "other"),
+            ],
+            [Some("app2".to_owned()), None, None, None]
+        );
+        assert_eq!(
+            (
+                parse_state_tag(&snap("s0", None, "nuc", &["state:failed:0"])),
+                parse_state_tag(&snap("s1", None, "nuc", &["state:failed:1"])),
+            ),
+            (None, Some(RunState::Failed(1)))
+        );
     }
 
     #[test]
@@ -1418,11 +1464,103 @@ mod tests {
             classify_upload_apps(&local_run, Some(&only_pending), &[]),
             UploadPlace::RemoteIncomplete
         );
+        assert_classify_upload_app_cases(&local_run, &empty_remote);
+    }
+
+    fn assert_classify_upload_app_cases(local_run: &GroupedRun, empty_remote: &GroupedRun) {
+        let cfg_tags = [
+            "holo",
+            "run:20261220T030000Z",
+            "kind:config",
+            "state:complete",
+            "apps:1",
+            "complete_apps:1",
+            "bytes:100",
+            "modes:live",
+        ];
+        let app_tags = [
+            "holo",
+            "run:20261220T030000Z",
+            "kind:app",
+            "app:plex",
+            "stack:media",
+            "mode:live",
+        ];
+        let remote_cfg = snap("rc1", Some("c1"), "nuc", &cfg_tags);
+        let remote_app = snap("ra1", Some("a1"), "nuc", &app_tags);
+        let wrong_app = snap("ra_other", Some("a9"), "nuc", &app_tags);
+        let only_cfg = group_snapshots(vec![remote_cfg.clone()]).pop().unwrap();
+        let mut only_extra = empty_remote.clone();
+        only_extra.extra_configs.push(remote_cfg.clone());
+        let synced_remote = group_snapshots(vec![remote_cfg.clone(), remote_app.clone()])
+            .pop()
+            .unwrap();
+        let wrong_app_remote = group_snapshots(vec![remote_cfg, wrong_app]).pop().unwrap();
+        let mut bad_cfg_remote = synced_remote.clone();
+        bad_cfg_remote.config = Some(snap("rc_bad", Some("other-id"), "nuc", &cfg_tags));
+        let auth_one: Vec<&AppSnapshot> = local_run.apps.iter().collect();
+
+        let two_cfg = snap(
+            "c_two",
+            None,
+            "nuc",
+            &[
+                "holo",
+                "run:20261220T030000Z",
+                "kind:config",
+                "state:complete",
+                "apps:2",
+                "complete_apps:2",
+                "bytes:100",
+                "modes:live",
+            ],
+        );
+        let two_local = group_snapshots(vec![two_cfg.clone(), local_run.apps[0].snapshot.clone()])
+            .pop()
+            .unwrap();
+        let two_remote = group_snapshots(vec![two_cfg, remote_app]).pop().unwrap();
+        let dup_auth = [&two_local.apps[0], &two_local.apps[0]];
+
+        assert_eq!(
+            [
+                classify_upload(local_run, Some(&only_cfg)),
+                classify_upload(local_run, Some(&only_extra)),
+                classify_upload_apps(local_run, Some(&synced_remote), &auth_one),
+                classify_upload_apps(local_run, Some(&synced_remote), &[]),
+                classify_upload_apps(local_run, Some(&wrong_app_remote), &auth_one),
+                classify_upload_apps(local_run, Some(&bad_cfg_remote), &auth_one),
+                classify_upload_apps(&two_local, Some(&two_remote), &dup_auth),
+            ],
+            [
+                UploadPlace::RemoteIncomplete,
+                UploadPlace::RemoteIncomplete,
+                UploadPlace::Synced,
+                UploadPlace::RemoteIncomplete,
+                UploadPlace::RemoteIncomplete,
+                UploadPlace::RemoteIncomplete,
+                UploadPlace::RemoteIncomplete,
+            ]
+        );
     }
 
     #[test]
     fn env_paths_check_local_dir_and_init_alignment_work_with_fake_restic() {
         const PROBE_ENV: &str = "HOLO_TEST_REPO_PROBE";
+        const TARGET_PROBE_ENV: &str = "HOLO_TEST_REPO_TARGET_PROBE";
+        if crate::test_support::is_probe_child(TARGET_PROBE_ENV) {
+            let expected = ExpectedBackupTarget::Remote(Some("r2:bucket/nuc/repo".into()));
+            assert_eq!(parse_expected_target_env().unwrap(), Some(expected));
+            let ok_target = RepoTarget::Remote {
+                url: "rclone:r2:bucket/nuc/repo".into(),
+                rclone_path: "r2:bucket/nuc/repo".into(),
+            };
+            verify_env_matches(&ok_target, "nuc").unwrap();
+            assert!(
+                verify_env_matches(&RepoTarget::Local(PathBuf::from("/wrong")), "nuc").is_err()
+            );
+            assert_eq!(cache_dir(), PathBuf::from("/custom/restic/cache"));
+            return;
+        }
         if crate::test_support::is_probe_child(PROBE_ENV) {
             let tmp = crate::test_support::clean_tempdir();
             run_repo_probe(&tmp.path().canonicalize().unwrap());
@@ -1444,6 +1582,7 @@ mod tests {
             .env_clear()
             .env("PATH", &bin_root)
             .env("XDG_CACHE_HOME", xdg_cache.path())
+            .env("RESTIC_CACHE_DIR", "")
             .env("RESTIC_PASSWORD", "repo-pw")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
@@ -1453,6 +1592,29 @@ mod tests {
             out.status.success() && stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+
+        let encoded = ExpectedBackupTarget::Remote(Some("r2:bucket/nuc/repo".into()))
+            .encode()
+            .unwrap();
+        let target_out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "repo::tests::env_paths_check_local_dir_and_init_alignment_work_with_fake_restic",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(EXPECTED_TARGET_ENV, &encoded)
+            .env("RESTIC_CACHE_DIR", "/custom/restic/cache")
+            .env(TARGET_PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let target_stdout = String::from_utf8_lossy(&target_out.stdout);
+        assert!(
+            target_out.status.success() && target_stdout.contains("1 passed"),
+            "stdout:\n{target_stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&target_out.stderr)
         );
     }
 
@@ -1487,24 +1649,34 @@ exit 1
 "#;
 
     fn run_repo_probe(root: &Path) {
-        assert!(cache_dir().ends_with("holo/restic"));
-        assert!(temp_dir().ends_with("holo/restic-tmp"));
-        assert!(parse_expected_target_env().unwrap().is_none());
         let sample_local = RepoTarget::Local(root.join("any"));
         verify_env_matches(&sample_local, "nuc").unwrap();
 
-        // check_local_repo_dir: missing, empty dir, dir with file config, dir with dir config, regular file.
-        assert!(!check_local_repo_dir(&root.join("absent")).unwrap());
         let empty = root.join("empty");
         fs::create_dir(&empty).unwrap();
-        assert!(!check_local_repo_dir(&empty).unwrap());
         let dir_cfg = root.join("dir-cfg");
         fs::create_dir_all(dir_cfg.join("config")).unwrap();
-        assert!(check_local_repo_dir(&dir_cfg).is_err());
         let file_repo = root.join("not-a-dir");
         fs::write(&file_repo, b"x").unwrap();
-        assert!(check_local_repo_dir(&file_repo).is_err());
+        let loop_repo = root.join("loop-repo");
+        fs::create_dir(&loop_repo).unwrap();
+        std::os::unix::fs::symlink("config", loop_repo.join("config")).unwrap();
+        let loop_err = check_local_repo_dir(&loop_repo).unwrap_err().to_string();
 
+        assert_eq!(
+            [
+                cache_dir().ends_with("holo/restic"),
+                temp_dir().ends_with("holo/restic-tmp"),
+                parse_expected_target_env().unwrap().is_none(),
+                !check_local_repo_dir(&root.join("absent")).unwrap(),
+                !check_local_repo_dir(&empty).unwrap(),
+                check_local_repo_dir(&dir_cfg).is_err(),
+                check_local_repo_dir(&file_repo).is_err(),
+                check_local_repo_dir(&file_repo.join("repo")).is_err(),
+                loop_err.contains("inspect") && !loop_err.contains("not empty"),
+            ],
+            [true; 9]
+        );
         verify_repo_init_and_version(root);
     }
 

@@ -510,6 +510,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::process::Command;
 
     use clap::Parser as _;
@@ -579,50 +580,64 @@ mod tests {
         );
     }
 
+    const FAKE_LIB_RESTIC: &str = r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+repo=""
+target=""
+prev=""
+cmd=""
+for a in "$@"; do
+  if [ "$prev" = "-r" ]; then repo="$a"; fi
+  if [ "$prev" = "--target" ]; then target="$a"; fi
+  case "$a" in
+    cat|snapshots|dump|ls|restore|stats) cmd="$a" ;;
+  esac
+  prev="$a"
+done
+bak="${repo%/repo}"
+dump_file() {
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line"
+  done < "$1"
+}
+case "$cmd" in
+  cat) printf '{"version":2,"id":"lib-id"}\n'; exit 0 ;;
+  stats) printf '{"total_size":0}\n'; exit 0 ;;
+  snapshots)
+    printf '[{"id":"c1","hostname":"box1","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+    exit 0
+    ;;
+  ls) printf '{"message_type":"node","path":"/config/config.toml","type":"file"}\n'; exit 0 ;;
+  dump)
+    for a in "$@"; do
+      if [ "$a" = "/manifest.toml" ]; then dump_file "$bak/manifest.toml"; exit 0; fi
+    done
+    exit 1
+    ;;
+  restore)
+    /bin/mkdir -p "$target/config"
+    dump_file "$bak/manifest.toml" > "$target/manifest.toml"
+    dump_file "$bak/archived-config.toml" > "$target/config/config.toml"
+    exit 0
+    ;;
+esac
+exit 1
+"#;
+
     #[test]
     fn run_backup_run_restore_and_register_log_secrets_work() {
         const PROBE_ENV: &str = "HOLO_TEST_LIB_PROBE";
         if test_support::is_probe_child(PROBE_ENV) {
             let tmp = test_support::clean_tempdir();
-            let root = tmp.path().canonicalize().unwrap();
-            fs::write(root.join("env.toml"), "API_KEY = \"env-secret\"\n").unwrap();
-            let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
-
-            // Non-empty RESTIC_PASSWORD is registered and masked; empty is not.
-            let guard = register_log_secrets(&cfg);
-            assert_eq!(
-                holo_log::mask_text("env-secret pw-lib"),
-                "******** ********"
-            );
-            drop(guard);
-
-            // write_helper_result emits RESULT_PREFIX + JSON to stderr.
-            write_helper_result(&serde_json::json!({"ok": true})).unwrap();
-
-            // run_backup dispatches `rm` and rejects invalid run name.
-            let cli = TestBackupCli::parse_from(["holo", "rm", "not-a-timestamp"]);
-            assert!(run_backup(&cli.args, &cfg, "0.32.0").is_err());
-
-            // run_restore rejects an invalid run name.
-            let restore_cli = TestRestoreCli::parse_from(["holo", "not-a-timestamp"]);
-            assert!(run_restore(&restore_cli.args, &cfg).is_err());
-
-            // run_nocow_swap writes PRE_EXCHANGE_PREFIX on pre-exchange error.
-            assert!(
-                run_nocow_swap(
-                    &root,
-                    &root.join("missing-live"),
-                    &root.join("missing-stage"),
-                    &root.join("old"),
-                    "20261220T030000Z",
-                    "fp",
-                )
-                .is_err()
-            );
+            run_lib_probe(&tmp.path().canonicalize().unwrap());
             return;
         }
 
         let exe = std::env::current_exe().unwrap();
+        let bin_dir = test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        test_support::write_exec_script(&bin_root.join("restic"), FAKE_LIB_RESTIC);
+        let cache_dir = test_support::clean_tempdir();
         let out = Command::new(&exe)
             .args([
                 "--exact",
@@ -631,6 +646,8 @@ mod tests {
                 "--test-threads=1",
             ])
             .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", cache_dir.path())
             .env("RESTIC_PASSWORD", "pw-lib")
             .env(PROBE_ENV, test_support::probe_token())
             .output()
@@ -646,5 +663,85 @@ mod tests {
             "{stderr}"
         );
         assert!(stderr.contains(helper::PRE_EXCHANGE_PREFIX), "{stderr}");
+    }
+
+    fn run_lib_probe(root: &Path) {
+        let bak = root.join("bak");
+        let data = root.join("data");
+        fs::create_dir_all(bak.join("repo")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(bak.join("repo/config"), "{}").unwrap();
+        fs::write(root.join("env.toml"), "API_KEY = \"env-secret\"\n").unwrap();
+        let cfg_text = format!(
+            "hostname = \"box1\"\ndata_dir = {:?}\nbackup_dir = {:?}\nbackup_keep_local = \"1\"\n",
+            data.display().to_string(),
+            bak.display().to_string(),
+        );
+        fs::write(root.join("config.toml"), &cfg_text).unwrap();
+        fs::write(bak.join("archived-config.toml"), &cfg_text).unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+
+        let manifest = manifest::Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "box1".into(),
+            data_dir: data,
+            stacks_dir: None,
+            default_stacks_dir: true,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: vec![manifest::Archive::new(
+                manifest::Kind::Config,
+                "holo".into(),
+                None,
+                "live",
+            )],
+        };
+        fs::write(
+            bak.join("manifest.toml"),
+            toml::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Non-empty RESTIC_PASSWORD is registered and masked.
+        let guard = register_log_secrets(&cfg);
+        assert_eq!(
+            holo_log::mask_text("env-secret pw-lib"),
+            "******** ********"
+        );
+        drop(guard);
+
+        // write_helper_result emits RESULT_PREFIX + JSON to stderr.
+        write_helper_result(&serde_json::json!({"ok": true})).unwrap();
+
+        let ls_cli = TestBackupCli::parse_from(["holo", "ls"]);
+        assert_eq!(
+            run_backup(&ls_cli.args, &cfg, "0.32.0").unwrap(),
+            ExitCode::SUCCESS
+        );
+        let rm_cli = TestBackupCli::parse_from(["holo", "rm", "not-a-timestamp"]);
+        assert!(run_backup(&rm_cli.args, &cfg, "0.32.0").is_err());
+
+        let restore_dry = TestRestoreCli::parse_from(["holo", "latest", "--config", "--dry-run"]);
+        assert_eq!(
+            run_restore(&restore_dry.args, &cfg).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let restore_bad = TestRestoreCli::parse_from(["holo", "not-a-timestamp"]);
+        assert!(run_restore(&restore_bad.args, &cfg).is_err());
+
+        assert!(
+            run_nocow_swap(
+                root,
+                &root.join("missing-live"),
+                &root.join("missing-stage"),
+                &root.join("old"),
+                "20261220T030000Z",
+                "fp",
+            )
+            .is_err()
+        );
     }
 }

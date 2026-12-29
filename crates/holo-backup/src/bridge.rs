@@ -485,10 +485,10 @@ mod tests {
             PathBuf::from("/run/holo/rclone.sock")
         );
 
-        for keyword in ["CRITICAL", "failed", "FATAL"] {
+        for keyword in ["ERROR", "CRITICAL", "failed", "FATAL"] {
             let slot = Mutex::new(None);
             record_stderr_text(
-                &format!("2026/01/01 INFO : warmup\n2026/01/01 DEBUG : trace\n{keyword}: detail\n"),
+                &format!("2026/01/01 INFO : warmup\nplain prelude line\n{keyword}: detail\n"),
                 str::to_owned,
                 &slot,
             );
@@ -569,7 +569,7 @@ mod tests {
             "#!/bin/sh\nprintf 'ERROR: fake-bridge-boom\\n' >&2\nexit 1\n",
         );
 
-        let probe_out = Command::new(&exe)
+        let mut probe_child = Command::new(&exe)
             .args([
                 "--exact",
                 "bridge::tests::with_bridge_attaches_rclone_error_except_on_cancelled_and_client_splices_stdio",
@@ -580,8 +580,26 @@ mod tests {
             .env("PATH", bin_dir.path())
             .env("TMPDIR", short_tmp.path())
             .env(BRIDGE_PROBE_ENV, crate::test_support::probe_token())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let probe_out = loop {
+            if probe_child.try_wait().unwrap().is_some() {
+                break probe_child.wait_with_output().unwrap();
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = probe_child.kill();
+                let out = probe_child.wait_with_output().unwrap();
+                panic!(
+                    "with_bridge probe child hung\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let stdout = String::from_utf8_lossy(&probe_out.stdout);
         assert!(
             probe_out.status.success() && stdout.contains("1 passed"),
@@ -597,19 +615,26 @@ mod tests {
             holo_config::Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
         let interrupt = Interrupt::new(&config).unwrap();
 
-        let ok = with_bridge("r2:b/h/repo", None, &interrupt, str::to_owned, |bdir| {
-            assert!(bdir.join(SOCKET_NAME).exists());
-            Ok(42usize)
-        })
-        .unwrap();
-        assert_eq!(ok, 42);
-
         let touch_socket = |bdir: &Path| {
             let mut client = UnixStream::connect(bdir.join(SOCKET_NAME)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
             client.shutdown(Shutdown::Write).unwrap();
             let mut out = Vec::new();
             let _ = client.read_to_end(&mut out);
         };
+
+        let ok = with_bridge("r2:b/h/repo", None, &interrupt, str::to_owned, |bdir| {
+            assert!(bdir.join(SOCKET_NAME).exists());
+            touch_socket(bdir);
+            Ok(42usize)
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
         let err = with_bridge(
             "r2:b/h/repo",
             None,
@@ -712,6 +737,43 @@ mod tests {
             connected && splice_out.status.success() && splice_stdout.contains("pong:ping"),
             "splice failed (connected={connected}):\nstdout:\n{splice_stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&splice_out.stderr)
+        );
+    }
+
+    #[test]
+    fn accept_loop_stops_immediately_on_non_wouldblock_accept_error() {
+        use std::os::fd::OwnedFd;
+        use std::sync::mpsc;
+
+        // Calling accept() on a connected (non-listening) stream socket yields EINVAL.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let bad_listener = UnixListener::from(OwnedFd::from(stream));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_guard = StopOnDrop(Arc::clone(&shutdown));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server_shutdown = Arc::clone(&shutdown);
+        let server = std::thread::spawn(move || {
+            let bridge_error = Mutex::new(None);
+            let _ = started_tx.send(());
+            accept_loop(
+                &bad_listener,
+                &server_shutdown,
+                "unused",
+                None,
+                &str::to_owned,
+                &bridge_error,
+                |_cmd| Err(io::Error::other("unexpected spawn")),
+            );
+            let _ = done_tx.send(());
+        });
+        started_rx.recv().unwrap();
+        let exited = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(stop_guard);
+        server.join().unwrap();
+        assert!(
+            exited,
+            "accept_loop must exit on non-WouldBlock error without waiting for shutdown"
         );
     }
 }

@@ -137,11 +137,18 @@ struct ExcludedEntry {
 }
 
 fn read_dir_entries(dir: &Path) -> Result<Vec<DirChild>> {
+    read_dir_entries_with(dir, |path| fs::symlink_metadata(path))
+}
+
+fn read_dir_entries_with(
+    dir: &Path,
+    mut metadata: impl FnMut(&Path) -> std::io::Result<Metadata>,
+) -> Result<Vec<DirChild>> {
     let mut children = Vec::new();
     for item in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let item = item.with_context(|| format!("read entry in {}", dir.display()))?;
         let path = item.path();
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
@@ -378,10 +385,9 @@ pub(crate) fn find_raced_excludes(
 
 fn is_under_excluded_dir(parent: &[u8], excluded_dirs: &[Vec<u8>]) -> bool {
     excluded_dirs.iter().any(|ancestor| {
-        parent == ancestor.as_slice()
-            || (parent.len() > ancestor.len()
-                && parent.starts_with(ancestor)
-                && parent[ancestor.len()] == b'/')
+        parent
+            .strip_prefix(ancestor.as_slice())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
     })
 }
 
@@ -1208,20 +1214,58 @@ mod tests {
     #[test]
     fn raced_parent_helpers_enforce_boundaries_and_kept_dirs_only() {
         let excluded = vec![b"Cache".to_vec()];
-        assert!(is_under_excluded_dir(b"Cache", &excluded));
-        assert!(is_under_excluded_dir(b"Cache/sub", &excluded));
-        assert!(!is_under_excluded_dir(b"Cache2", &excluded));
-        assert!(!is_under_excluded_dir(b"Cac", &excluded));
+        assert_eq!(
+            [
+                is_under_excluded_dir(b"Cache", &excluded),
+                is_under_excluded_dir(b"Cache/sub", &excluded),
+                is_under_excluded_dir(b"Cache2", &excluded),
+                is_under_excluded_dir(b"Cac", &excluded),
+            ],
+            [true, true, false, false]
+        );
+        assert_eq!(
+            (
+                escape_rel_parent_fallback("/apps/p", b"").unwrap(),
+                escape_rel_parent_fallback("/apps/p", b"a/b").unwrap(),
+                escape_rel_parent_fallback("/apps/p", b"bad\xff").is_err(),
+            ),
+            ("/apps/p".to_owned(), "/apps/p/a/b".to_owned(), true)
+        );
 
+        let depth_rules = matcher(["*.tmp"]).unwrap();
+        let depth_nodes = [
+            RawLsNode {
+                raw_rel: b"long_dir".to_vec(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"long_dir/drop.tmp".to_vec(),
+                kind: "file".into(),
+                size: 1,
+            },
+            RawLsNode {
+                raw_rel: b"a".to_vec(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"a/b".to_vec(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            RawLsNode {
+                raw_rel: b"a/b/drop.tmp".to_vec(),
+                kind: "file".into(),
+                size: 1,
+            },
+        ];
         assert_eq!(
-            escape_rel_parent_fallback("/apps/p", b"").unwrap(),
-            "/apps/p"
+            find_raced_excludes("/apps/p", &depth_nodes, &depth_rules)
+                .unwrap()
+                .patterns,
+            ["/apps/p/long_dir/drop.tmp", "/apps/p/a/b/drop.tmp"]
         );
-        assert_eq!(
-            escape_rel_parent_fallback("/apps/p", b"a/b").unwrap(),
-            "/apps/p/a/b"
-        );
-        assert!(escape_rel_parent_fallback("/apps/p", b"bad\xff").is_err());
 
         let rules = matcher(["Cache/"]).unwrap();
         let mut escaped_parents = BTreeMap::new();
@@ -1364,5 +1408,69 @@ mod tests {
         if !can_stat {
             assert!(res.is_err(), "EACCES must not be skipped as NotFound");
         }
+
+        let probe_dir = dir.path().join("vanish-probe");
+        fs::create_dir(&probe_dir).unwrap();
+        let kept = probe_dir.join("kept");
+        let gone = probe_dir.join("gone");
+        fs::write(&kept, b"k").unwrap();
+        fs::write(&gone, b"g").unwrap();
+        let entries = read_dir_entries_with(&probe_dir, |path| {
+            if path == gone {
+                Err(std::io::Error::from(ErrorKind::NotFound))
+            } else {
+                fs::symlink_metadata(path)
+            }
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, kept);
+        assert!(
+            read_dir_entries_with(&probe_dir, |_| {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            })
+            .is_err()
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn entry_inode_respects_test_placeholder_only_for_exact_path() {
+        const PROBE_ENV: &str = "HOLO_TEST_INODE_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let target = PathBuf::from(std::env::var_os("HOLO_TEST_PLACEHOLDER").unwrap());
+            let other = PathBuf::from(std::env::var_os("HOLO_TEST_OTHER_PATH").unwrap());
+            let target_meta = fs::symlink_metadata(&target).unwrap();
+            let other_meta = fs::symlink_metadata(&other).unwrap();
+            assert_eq!(entry_inode(&target, &target_meta), 2);
+            assert_eq!(entry_inode(&other, &other_meta), other_meta.ino());
+            assert_ne!(entry_inode(&other, &other_meta), 2);
+            return;
+        }
+        let dir = crate::test_support::clean_tempdir();
+        let target = dir.path().join("subvol");
+        let other = dir.path().join("plain");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&other).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "exclude_walk::tests::entry_inode_respects_test_placeholder_only_for_exact_path",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_PLACEHOLDER", &target)
+            .env("HOLO_TEST_OTHER_PATH", &other)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
