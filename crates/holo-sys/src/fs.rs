@@ -342,6 +342,13 @@ pub fn shell_path(path: &Path) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TempSpec<'a> {
+    bounded: bool,
+    fallback_prefix: &'a str,
+    label: &'a str,
+}
+
 /// Creates a uniquely named hidden sibling temporary entry next to `path`,
 /// skipping names already occupied by an existing entry. When `bounded` is
 /// true, falls back to `<fallback_prefix>.<pid>.<n>.tmp` if the sibling name
@@ -351,20 +358,38 @@ pub(crate) fn create_unique_temp<T>(
     bounded: bool,
     fallback_prefix: &str,
     label: &str,
+    try_open: impl FnMut(&Path) -> Result<Option<T>>,
+) -> Result<(PathBuf, T)> {
+    create_unique_temp_with(
+        path,
+        TempSpec {
+            bounded,
+            fallback_prefix,
+            label,
+        },
+        &TEMP_COUNTER,
+        try_open,
+    )
+}
+
+fn create_unique_temp_with<T>(
+    path: &Path,
+    spec: TempSpec<'_>,
+    counter: &AtomicU32,
     mut try_open: impl FnMut(&Path) -> Result<Option<T>>,
 ) -> Result<(PathBuf, T)> {
     const ATTEMPTS: u32 = 100;
     const NAME_MAX: usize = 255;
     for _ in 0..ATTEMPTS {
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let n = counter.fetch_add(1, Ordering::Relaxed);
         let suffix = format!(".{}.{n}.tmp", std::process::id());
         let candidate = hidden_sibling(path, &suffix)?;
-        let tmp = if bounded
+        let tmp = if spec.bounded
             && candidate
                 .file_name()
                 .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
         {
-            parent_dir(path).join(format!("{fallback_prefix}{suffix}"))
+            parent_dir(path).join(format!("{}{suffix}", spec.fallback_prefix))
         } else {
             candidate
         };
@@ -372,7 +397,11 @@ pub(crate) fn create_unique_temp<T>(
             return Ok((tmp, handle));
         }
     }
-    bail!("failed to create a {label} next to {}", path.display())
+    bail!(
+        "failed to create a {} next to {}",
+        spec.label,
+        path.display()
+    )
 }
 
 /// Creates a new `.<file name>.<pid>.<n>.tmp` next to `path`, skipping
@@ -380,16 +409,27 @@ pub(crate) fn create_unique_temp<T>(
 /// [`TempName::Bounded`], falls back to a bounded `.holo.<pid>.<n>.tmp` name
 /// if the sibling name would exceed the 255-byte basename limit.
 fn create_temp(path: &Path, write_opts: AtomicWrite) -> Result<(PathBuf, File)> {
+    create_temp_with_counter(path, write_opts, &TEMP_COUNTER)
+}
+
+fn create_temp_with_counter(
+    path: &Path,
+    write_opts: AtomicWrite,
+    counter: &AtomicU32,
+) -> Result<(PathBuf, File)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     if write_opts.mode != Mode::Default {
         options.mode(0o600);
     }
-    create_unique_temp(
+    create_unique_temp_with(
         path,
-        write_opts.temp_name == TempName::Bounded,
-        ".holo",
-        "temporary file",
+        TempSpec {
+            bounded: write_opts.temp_name == TempName::Bounded,
+            fallback_prefix: ".holo",
+            label: "temporary file",
+        },
+        counter,
         |tmp| match options.open(tmp) {
             Ok(file) => Ok(Some(file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
@@ -558,5 +598,185 @@ mod tests {
         if err.is_err() {
             assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
         }
+    }
+
+    #[test]
+    fn next_temp_counter_advances_and_parent_sync_error_formats_source() {
+        use std::error::Error as _;
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("counter.toml");
+        let before = next_temp_counter();
+        replace(&path, b"one\n", AtomicWrite::ephemeral()).unwrap();
+        replace(&path, b"two\n", AtomicWrite::ephemeral()).unwrap();
+        let after = next_temp_counter();
+        assert!(after >= before + 2 && after >= 2, "{before} -> {after}");
+
+        let err = ParentSyncError {
+            dir: PathBuf::from("/tmp/example"),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(err.to_string(), "failed to sync /tmp/example");
+        assert!(
+            err.source()
+                .is_some_and(|src| src.to_string().contains("denied"))
+        );
+    }
+
+    #[test]
+    fn cleanup_temp_ignores_not_found_and_reports_other_removal_errors() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing.tmp");
+        let kept = cleanup_temp(&missing, anyhow::anyhow!("write failed"));
+        assert_eq!(kept.to_string(), "write failed");
+
+        let dir = tmp.path().join("stuck.tmp");
+        fs::create_dir(&dir).unwrap();
+        let wrapped = cleanup_temp(&dir, anyhow::anyhow!("write failed"));
+        assert!(
+            wrapped.to_string().contains("could not be removed"),
+            "{wrapped:#}"
+        );
+    }
+
+    #[test]
+    fn is_regular_distinguishes_regular_missing_symlink_and_notdir() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let regular = root.join("file");
+        fs::write(&regular, "data").unwrap();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+
+        assert!(is_regular(&regular).unwrap());
+        assert!(!is_regular(&root.join("absent")).unwrap());
+        assert!(!is_regular(&dangling).unwrap());
+        assert!(is_regular(&regular.join("child")).is_err());
+    }
+
+    #[test]
+    fn existing_prefix_distinguishes_dangling_loops_and_notdir() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let regular = root.join("file");
+        fs::write(&regular, "data").unwrap();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        let loop_link = root.join("loop");
+        symlink(&loop_link, &loop_link).unwrap();
+
+        assert!(existing_prefix(&regular.join("child")).is_err());
+        let dangling_err = existing_prefix(&dangling).unwrap_err();
+        assert!(
+            dangling_err.to_string().contains("is a dangling link"),
+            "{dangling_err:#}"
+        );
+        assert_eq!(
+            existing_prefix_or_dangling(&dangling).unwrap(),
+            root.join("dangling")
+        );
+        assert!(existing_prefix_or_dangling(&loop_link).is_err());
+        assert!(existing_prefix_or_dangling(&regular.join("child")).is_err());
+    }
+
+    #[test]
+    fn create_unique_temp_keeps_exact_255_byte_sibling_and_falls_back_at_256() {
+        let tmp = TempDir::new().unwrap();
+        let suffix = format!(".{}.0.tmp", std::process::id());
+        let spec = TempSpec {
+            bounded: true,
+            fallback_prefix: ".holo",
+            label: "test",
+        };
+
+        let exact_path = tmp.path().join("x".repeat(255 - 1 - suffix.len()));
+        let (chosen, ()) =
+            create_unique_temp_with(&exact_path, spec, &AtomicU32::new(0), |_| Ok(Some(())))
+                .unwrap();
+        let chosen_name = chosen.file_name().unwrap().to_str().unwrap();
+        assert_eq!(chosen_name.len(), 255);
+        assert!(chosen_name.starts_with(".xxx"), "{chosen_name}");
+
+        let over_path = tmp.path().join("x".repeat(256 - 1 - suffix.len()));
+        let (fallback, ()) = create_unique_temp_with(
+            &over_path,
+            TempSpec {
+                bounded: true,
+                fallback_prefix: ".holo",
+                label: "test",
+            },
+            &AtomicU32::new(0),
+            |_| Ok(Some(())),
+        )
+        .unwrap();
+        let fallback_name = fallback.file_name().unwrap().to_str().unwrap();
+        assert!(fallback_name.starts_with(".holo."), "{fallback_name}");
+    }
+
+    #[test]
+    fn create_temp_skips_existing_sibling_names_deterministically() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("env.toml");
+        let pid = std::process::id();
+        let occupied = hidden_sibling(&path, &format!(".{pid}.0.tmp")).unwrap();
+        fs::write(&occupied, "occupied").unwrap();
+
+        let counter = AtomicU32::new(0);
+        let (created, _file) =
+            create_temp_with_counter(&path, AtomicWrite::durable(), &counter).unwrap();
+        assert_ne!(created, occupied);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    fn clear_default_acl(dir: &Path) {
+        match rustix::fs::removexattr(dir, "system.posix_acl_default") {
+            Ok(()) | Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => {}
+            Err(err) => panic!("unexpected removexattr error: {err}"),
+        }
+    }
+
+    #[test]
+    fn create_temp_applies_private_mode_under_permissive_umask() {
+        const CHILD_ENV: &str = "HOLO_TEST_FS_UMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs::tests::create_temp_applies_private_mode_under_permissive_umask",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child umask probe failed: {status}");
+            return;
+        }
+
+        // Single-threaded isolated child process: safe to set process umask.
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+        let tmp = TempDir::new().unwrap();
+        // Clear any inherited default ACL so the new files strictly obey umask.
+        clear_default_acl(tmp.path());
+        let (private, _f1) = create_temp_with_counter(
+            &tmp.path().join("env.toml"),
+            AtomicWrite::private(),
+            &AtomicU32::new(0),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let (default, _f2) = create_temp_with_counter(
+            &tmp.path().join("config.toml"),
+            AtomicWrite::durable(),
+            &AtomicU32::new(0),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&default).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 }

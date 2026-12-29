@@ -38,6 +38,14 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
 
+/// Flags to stage a new temporary file without following symlinks or clobbering
+/// an existing entry.
+const STAGE_FLAGS: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
 /// The extended attribute that holds a file's access ACL.
 pub const ACL: &str = "system.posix_acl_access";
 
@@ -128,8 +136,7 @@ impl Dir {
     ///
     /// Fails when `dir` cannot be opened as a directory.
     pub fn open_following(dir: &Path) -> Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let fd = sys::openat(CWD, dir, flags, Mode::empty())
+        let fd = sys::openat(CWD, dir, ROOT_FLAGS, Mode::empty())
             .map_err(io::Error::from)
             .with_context(|| cannot_read(dir))?;
         Ok(Self {
@@ -522,14 +529,17 @@ impl<'a> Staged<'a> {
     }
 
     fn create(dir: &'a Dir, name: &str, mode: u32) -> Result<Self> {
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let target = dir.path(name);
         let mut last = Errno::EXIST;
         for attempt in 0..8_u32 {
             let staged = Self::name(name, seq, attempt);
-            match sys::openat(&dir.fd, staged.as_str(), flags, Mode::from_raw_mode(mode)) {
+            match sys::openat(
+                &dir.fd,
+                staged.as_str(),
+                STAGE_FLAGS,
+                Mode::from_raw_mode(mode),
+            ) {
                 Ok(fd) => {
                     return Ok(Self {
                         dir,
@@ -922,5 +932,123 @@ mod tests {
         // `Dir::open("src")` works directly from the crate root without changing cwd.
         assert!(Dir::open(Path::new("src")).unwrap().is_some());
         let _ = path;
+    }
+
+    #[test]
+    fn read_accepts_exact_file_limit_and_rejects_one_byte_over() {
+        let (_tmp, path, dir) = service();
+        let limit = usize::try_from(FILE_LIMIT).unwrap();
+        fs::write(path.join("exact.yml"), vec![b'a'; limit]).unwrap();
+        let exact = dir.read("exact.yml").unwrap().unwrap();
+        assert_eq!(exact.bytes.len(), limit);
+
+        fs::write(path.join("over.yml"), vec![b'a'; limit + 1]).unwrap();
+        let err = dir.read("over.yml").unwrap_err();
+        assert!(err.to_string().contains("is larger than"), "{err:#}");
+    }
+
+    /// Builds a minimal valid POSIX v2 extended access ACL (`u::rw-`, `u:<uid>:r--`, `g::r--`, `m::r--`, `o::---`).
+    fn extended_access_acl(uid: u32) -> Vec<u8> {
+        let mut raw_acl = Vec::with_capacity(44);
+        raw_acl.extend_from_slice(&2_u32.to_le_bytes());
+        for (tag, perm, id) in [
+            (0x01_u16, 6_u16, u32::MAX),
+            (0x02_u16, 4_u16, uid),
+            (0x04_u16, 4_u16, u32::MAX),
+            (0x10_u16, 4_u16, u32::MAX),
+            (0x20_u16, 0_u16, u32::MAX),
+        ] {
+            raw_acl.extend_from_slice(&tag.to_le_bytes());
+            raw_acl.extend_from_slice(&perm.to_le_bytes());
+            raw_acl.extend_from_slice(&id.to_le_bytes());
+        }
+        raw_acl
+    }
+
+    #[test]
+    fn replace_preserves_non_private_mode_and_access_acl() {
+        let (_tmp, path, dir) = service();
+        let file = path.join("a.yml");
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+
+        let plain = File::open(&file).unwrap();
+        // Clear any access ACL inherited from a TMPDIR default ACL before verifying None.
+        match sys::fremovexattr(&plain, ACL) {
+            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+            Err(err) => panic!("unexpected fremovexattr error: {err}"),
+        }
+        assert_eq!(read_acl(&plain).unwrap(), None);
+
+        let raw_acl = extended_access_acl(rustix::process::geteuid().as_raw());
+        let acl_supported = match sys::fsetxattr(&plain, ACL, &raw_acl, XattrFlags::empty()) {
+            Ok(()) => true,
+            Err(Errno::NOTSUP) => false,
+            Err(err) => panic!("unexpected fsetxattr error: {err}"),
+        };
+        if acl_supported {
+            assert_eq!(
+                read_acl(&plain).unwrap().as_deref(),
+                Some(raw_acl.as_slice())
+            );
+        }
+
+        let old = dir.read("a.yml").unwrap().unwrap();
+        dir.replace("a.yml", &old, b"new\n").unwrap();
+        assert_eq!(mode(&file), 0o640);
+        if acl_supported {
+            let replaced = File::open(&file).unwrap();
+            assert_eq!(
+                read_acl(&replaced).unwrap().as_deref(),
+                Some(raw_acl.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn keep_attributes_updates_or_rejects_mismatched_owner() {
+        let (_tmp, path, dir) = service();
+        let file = path.join("a.yml");
+        fs::write(&file, "old\n").unwrap();
+        let mut mismatched = dir.read("a.yml").unwrap().unwrap();
+        let staged = Staged::create(&dir, "owner.yml", 0o600).unwrap();
+
+        if rustix::process::geteuid().is_root() {
+            mismatched.owner = (65_534, 65_534);
+            match keep_attributes(&staged.file, &mismatched, &path.join("owner.yml")) {
+                Ok(()) => assert_eq!(staged.file.metadata().unwrap().uid(), 65_534),
+                Err(err) => assert!(err.to_string().contains("cannot keep the owner"), "{err:#}"),
+            }
+        } else {
+            mismatched.owner = (0, 0);
+            let err =
+                keep_attributes(&staged.file, &mismatched, &path.join("owner.yml")).unwrap_err();
+            assert!(err.to_string().contains("cannot keep the owner"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn staged_creates_distinct_hidden_files_with_expected_error_message() {
+        let (_tmp, path, dir) = service();
+        assert_eq!(
+            Staged::name("a.yml", 7, 2),
+            format!(".a.yml.holo-{}-7-2", std::process::id())
+        );
+        let first = Staged::create(&dir, "a.yml", 0o600).unwrap();
+        let second = Staged::create(&dir, "a.yml", 0o600).unwrap();
+        assert_ne!(first.name, second.name);
+        assert!(first.name.starts_with(".a.yml.holo-"), "{}", first.name);
+        assert!(
+            rustix::io::fcntl_getfd(&first.file)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert_eq!(
+            first.failed(),
+            format!(
+                "failed to write the new version of {}",
+                path.join("a.yml").display()
+            )
+        );
     }
 }

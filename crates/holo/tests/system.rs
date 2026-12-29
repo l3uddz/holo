@@ -259,6 +259,7 @@ case "$1" in
     ;;
   inspect)
     if [ "${HOLO_DOCTOR_INSPECT_HANG:-}" = 1 ]; then PATH=/usr/bin:/bin exec sleep 30; fi
+    if [ "${HOLO_DOCTOR_INSPECT_FAIL_IF_CALLED:-}" = 1 ]; then exit 1; fi
     [ -n "${HOLO_DOCTOR_INSPECT_FILE:-}" ] && [ -f "$HOLO_DOCTOR_INSPECT_FILE" ] && PATH=/usr/bin:/bin cat "$HOLO_DOCTOR_INSPECT_FILE"
     true
     ;;
@@ -1484,6 +1485,7 @@ fn system_btrfs_nocow_sweeps_stale_helpers_before_restarting_stop_journal() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn doctor_btrfs_nocow_reports_ok_warn_skip_and_timeout_fail() {
     use std::io::Write as _;
@@ -1511,6 +1513,26 @@ fn doctor_btrfs_nocow_reports_ok_warn_skip_and_timeout_fail() {
         .code(1)
         .stdout(predicate::str::contains(
             "skip  btrfs_nocow  docker daemon not reachable",
+        ));
+
+    // Non-btrfs mount skips btrfs_nocow cleanly.
+    let ext4_mounts = host.path("ext4-mountinfo");
+    fs::write(&ext4_mounts, "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    doctor_cmd(&host, &healthy)
+        .env("HOLO_TEST_MOUNTINFO", &ext4_mounts)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "skip  btrfs_nocow  no btrfs mount at or beneath data_dir",
+        ));
+
+    // Empty `docker ps` on btrfs must skip without invoking `docker inspect`.
+    doctor_cmd(&host, &healthy)
+        .env("HOLO_DOCTOR_INSPECT_FAIL_IF_CALLED", "1")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "skip  btrfs_nocow  no managed containers declare btrfs nodatacow directories",
         ));
 
     // Setup managed container with a btrfs target and a tmpfs-shadowed target.

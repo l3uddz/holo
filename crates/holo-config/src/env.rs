@@ -502,4 +502,26 @@ mod tests {
         );
         assert_eq!(mask_in_text("/cache/", &[]), "/cache/");
     }
+
+    #[test]
+    fn store_len_tracks_added_and_removed_variables() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::load(tmp.path().join(FILE_NAME)).unwrap();
+        assert_eq!(store.len(), 0);
+        store.set("A", "1").unwrap();
+        assert_eq!(store.len(), 1);
+        store.set("B", "2").unwrap();
+        assert_eq!(store.len(), 2);
+        assert!(store.unset("A"));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn line_of_counts_newlines_strictly_before_offset() {
+        assert_eq!(line_of("a\nb\nc", 0), 1);
+        assert_eq!(line_of("a\nb\nc", 1), 1);
+        assert_eq!(line_of("a\nb\nc", 2), 2);
+        assert_eq!(line_of("a\nb\nc", 3), 2);
+        assert_eq!(line_of("a\nb\nc", 4), 3);
+    }
 }

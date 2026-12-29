@@ -6,7 +6,7 @@
 //! bounded recursive scanning.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -14,7 +14,7 @@ use std::path::Path;
 use holo_config::Config;
 use holo_docker_core::nocow::{self, Target};
 use holo_sys::btrfs::{
-    Ancestor, DEFAULT_SCAN_CAP, deepest_existing_ancestor, is_btrfs_fd, is_btrfs_path,
+    Ancestor, CowScan, DEFAULT_SCAN_CAP, deepest_existing_ancestor, is_btrfs_fd, is_btrfs_path,
     scan_cow_tree,
 };
 use holo_sys::fs::{existing_prefix_or_dangling, parent_dir};
@@ -220,13 +220,34 @@ fn inspect_existing_target(
     }
     summary.btrfs_targets += 1;
     count_sibling_leftovers(&target.host_path, data_dir, summary);
-    if let Ok(scan) = scan_cow_tree(fd, Some(DEFAULT_SCAN_CAP)) {
+    record_scan_result(scan_cow_tree(fd, Some(DEFAULT_SCAN_CAP)), summary);
+}
+
+fn record_scan_result(scan: io::Result<CowScan>, summary: &mut Summary) {
+    if let Ok(scan) = scan {
         summary.cow_files += scan.cow_files;
         summary.dirs_missing_nocow += scan.dirs_missing_nocow;
         summary.unreadable += scan.unreadable;
         summary.capped += usize::from(scan.capped);
     } else {
         summary.unreadable += 1;
+    }
+}
+
+fn take_entry<T>(entry: io::Result<T>, summary: &mut Summary) -> Option<T> {
+    if let Ok(entry) = entry {
+        Some(entry)
+    } else {
+        summary.unreadable += 1;
+        None
+    }
+}
+
+fn record_old_leftover(is_dir: &io::Result<bool>, summary: &mut Summary) {
+    match is_dir {
+        Ok(true) => summary.leftover_olds += 1,
+        Ok(false) => {}
+        Err(_) => summary.unreadable += 1,
     }
 }
 
@@ -240,8 +261,7 @@ fn scan_old_leftovers(data_dir: &Path, summary: &mut Summary) {
         }
     };
     for entry in entries {
-        let Ok(entry) = entry else {
-            summary.unreadable += 1;
+        let Some(entry) = take_entry(entry, summary) else {
             continue;
         };
         let name = entry.file_name();
@@ -253,11 +273,7 @@ fn scan_old_leftovers(data_dir: &Path, summary: &mut Summary) {
         {
             continue;
         }
-        match entry.file_type() {
-            Ok(ft) if ft.is_dir() => summary.leftover_olds += 1,
-            Ok(_) => {}
-            Err(_) => summary.unreadable += 1,
-        }
+        record_old_leftover(&entry.file_type().map(|ft| ft.is_dir()), summary);
     }
 }
 
@@ -274,8 +290,7 @@ fn count_sibling_leftovers(target: &Path, data_dir: &Path, summary: &mut Summary
     let old_prefix = prefixed_bytes(base.as_bytes(), b".nocow-old-");
     let count_sibling_olds = parent != data_dir;
     for entry in entries {
-        let Ok(entry) = entry else {
-            summary.unreadable += 1;
+        let Some(entry) = take_entry(entry, summary) else {
             continue;
         };
         let name = entry.file_name();
@@ -283,11 +298,7 @@ fn count_sibling_leftovers(target: &Path, data_dir: &Path, summary: &mut Summary
         if bytes.starts_with(&stage_prefix) {
             summary.leftover_stages += 1;
         } else if count_sibling_olds && bytes.starts_with(&old_prefix) {
-            match entry.file_type() {
-                Ok(ft) if ft.is_dir() => summary.leftover_olds += 1,
-                Ok(_) => {}
-                Err(_) => summary.unreadable += 1,
-            }
+            record_old_leftover(&entry.file_type().map(|ft| ft.is_dir()), summary);
         }
     }
 }
@@ -444,5 +455,282 @@ mod tests {
             "{}",
             leftover.detail
         );
+    }
+
+    #[test]
+    fn render_summary_reports_each_warning_field_and_remediation_hint() {
+        let capped_msg = format!(
+            "1 target(s) hit {DEFAULT_SCAN_CAP}-entry cap (not fully checked) \
+             (run `holo system btrfs nocow <service> --dry-run`)"
+        );
+        let cases: [(Summary, &str); 8] = [
+            (
+                Summary {
+                    cow_files: 1,
+                    ..Summary::default()
+                },
+                "1 non-+C file(s) (run `holo system btrfs nocow <service>`)",
+            ),
+            (
+                Summary {
+                    dirs_missing_nocow: 1,
+                    ..Summary::default()
+                },
+                "1 dir(s) missing +C (run `holo system btrfs nocow <service>`)",
+            ),
+            (
+                Summary {
+                    unreadable: 1,
+                    ..Summary::default()
+                },
+                "1 unreadable path(s) not checked (run `holo system btrfs nocow <service> --dry-run`)",
+            ),
+            (
+                Summary {
+                    capped: 1,
+                    ..Summary::default()
+                },
+                &capped_msg,
+            ),
+            (
+                Summary {
+                    missing_or_invalid: 1,
+                    ..Summary::default()
+                },
+                "1 missing or non-directory target(s)",
+            ),
+            (
+                Summary {
+                    invalid_labels: 1,
+                    ..Summary::default()
+                },
+                "1 invalid holo.btrfs.nocow label(s)",
+            ),
+            (
+                Summary {
+                    leftover_stages: 1,
+                    ..Summary::default()
+                },
+                "1 leftover .nocow-stage-* folder(s)",
+            ),
+            (
+                Summary {
+                    leftover_olds: 1,
+                    ..Summary::default()
+                },
+                "1 leftover .nocow-old-* folder(s)",
+            ),
+        ];
+        for (summary, expected) in cases {
+            assert!(summary.has_warnings());
+            let check = render_summary(&summary);
+            assert_eq!(check.status, Status::Warn);
+            assert_eq!(check.detail, expected);
+        }
+    }
+
+    #[test]
+    fn collect_inspected_lines_counts_malformed_lines_and_invalid_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let bind = data_dir.join("plex");
+        let output = format!(
+            "not json at all\n\
+             still bad\n\
+             \"/plex\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"Destination\":\"/config\",\"RW\":true}}] null \"relative/path\"\n\
+             \"/plex2\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"Destination\":\"/config\",\"RW\":true}}] null \"also/relative\"\n",
+            bind.display(),
+            bind.display()
+        );
+        let mut targets = Vec::new();
+        let mut summary = Summary::default();
+        collect_inspected_lines(&output, data_dir, &mut targets, &mut summary);
+        assert_eq!(targets, []);
+        assert_eq!(summary.invalid_labels, 4);
+    }
+
+    #[test]
+    fn scan_old_leftovers_counts_matching_dirs_and_records_read_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("opt");
+        let mut summary = Summary::default();
+        scan_old_leftovers(&data_dir, &mut summary);
+        assert_eq!((summary.unreadable, summary.leftover_olds), (0, 0));
+
+        let file_as_dir = tmp.path().join("file");
+        fs::write(&file_as_dir, "").unwrap();
+        scan_old_leftovers(&file_as_dir, &mut summary);
+        assert_eq!(summary.unreadable, 1);
+
+        for name in [
+            ".a.nocow-old-1",
+            ".b.nocow-old-2",
+            "nodot.nocow-old-3",
+            ".other",
+            ".unrelated-dir",
+        ] {
+            fs::create_dir_all(data_dir.join(name)).unwrap();
+        }
+        fs::write(data_dir.join(".file.nocow-old-4"), "").unwrap();
+        let mut scan_summary = Summary::default();
+        scan_old_leftovers(&data_dir, &mut scan_summary);
+        assert_eq!(
+            (scan_summary.leftover_olds, scan_summary.unreadable),
+            (2, 0)
+        );
+    }
+
+    #[test]
+    fn count_sibling_leftovers_scopes_old_dirs_below_data_dir() {
+        assert_eq!(prefixed_bytes(b"db", b".nocow-stage-"), b".db.nocow-stage-");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("opt");
+        fs::create_dir_all(data_dir.join(".top.nocow-stage-1")).unwrap();
+        fs::create_dir_all(data_dir.join(".top.nocow-old-1")).unwrap();
+        let mut top_summary = Summary::default();
+        count_sibling_leftovers(&data_dir.join("top"), &data_dir, &mut top_summary);
+        assert_eq!(
+            (top_summary.leftover_stages, top_summary.leftover_olds),
+            (1, 0)
+        );
+
+        let nested = data_dir.join("app");
+        for name in [
+            ".db.nocow-stage-1",
+            ".db.nocow-stage-2",
+            ".db.nocow-old-1",
+            ".db.nocow-old-2",
+        ] {
+            fs::create_dir_all(nested.join(name)).unwrap();
+        }
+        fs::write(nested.join(".db.nocow-old-file"), "").unwrap();
+        let mut nested_summary = Summary::default();
+        count_sibling_leftovers(&nested.join("db"), &data_dir, &mut nested_summary);
+        assert_eq!(
+            (nested_summary.leftover_stages, nested_summary.leftover_olds),
+            (2, 2)
+        );
+
+        let mut missing_parent = Summary::default();
+        count_sibling_leftovers(&tmp.path().join("nope/db"), &data_dir, &mut missing_parent);
+        assert_eq!(missing_parent.unreadable, 1);
+    }
+
+    #[test]
+    fn error_and_scan_recorders_accumulate_summary_counts() {
+        let mut err_summary = Summary::default();
+        assert_eq!(take_entry(Ok(7_u8), &mut err_summary), Some(7));
+        assert_eq!(
+            take_entry::<u8>(Err(io::Error::other("io")), &mut err_summary),
+            None
+        );
+        record_old_leftover(&Ok(true), &mut err_summary);
+        record_old_leftover(&Ok(false), &mut err_summary);
+        record_old_leftover(&Err(io::Error::other("stat")), &mut err_summary);
+        assert_eq!((err_summary.leftover_olds, err_summary.unreadable), (1, 2));
+
+        let mut scan_rec = Summary::default();
+        record_scan_result(
+            Ok(CowScan {
+                cow_files: 2,
+                dirs_missing_nocow: 3,
+                unreadable: 4,
+                capped: true,
+                ..CowScan::default()
+            }),
+            &mut scan_rec,
+        );
+        assert_eq!(
+            (
+                scan_rec.cow_files,
+                scan_rec.dirs_missing_nocow,
+                scan_rec.unreadable,
+                scan_rec.capped,
+            ),
+            (2, 3, 4, 1)
+        );
+        record_scan_result(Err(io::Error::other("scan failed")), &mut scan_rec);
+        assert_eq!(scan_rec.unreadable, 5);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn inspect_target_records_missing_symlink_unreadable_and_statfs_error_counts() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("opt");
+        let bind = data_dir.join("plex");
+        fs::create_dir_all(&bind).unwrap();
+        let state = tmp.path().join("btrfs-state");
+        fs::write(&state, format!("root {}\n", data_dir.display())).unwrap();
+
+        let make_target = |host_path: std::path::PathBuf| Target {
+            service: "plex".to_owned(),
+            container_path: std::path::PathBuf::from("/config/db"),
+            bind_source: bind.clone(),
+            host_path,
+        };
+
+        holo_sys::btrfs::with_test_state(&state, || {
+            // Outside bind_source -> deepest_existing_ancestor Err -> unreadable += 1.
+            let mut outside = Summary::default();
+            inspect_target(
+                &make_target(tmp.path().join("other")),
+                &data_dir,
+                &mut outside,
+            );
+            assert_eq!(outside.unreadable, 1);
+
+            // Missing target on btrfs -> btrfs_targets += 1, missing_or_invalid += 1.
+            let mut missing = Summary::default();
+            inspect_target(&make_target(bind.join("missing")), &data_dir, &mut missing);
+            assert_eq!((missing.btrfs_targets, missing.missing_or_invalid), (1, 1));
+
+            // Symlink and NotDir on btrfs -> btrfs_targets += 1, missing_or_invalid += 1.
+            let sym = bind.join("sym");
+            std::os::unix::fs::symlink("elsewhere", &sym).unwrap();
+            let file = bind.join("regular");
+            fs::write(&file, "x").unwrap();
+            let mut bad_kind = Summary::default();
+            inspect_target(&make_target(sym), &data_dir, &mut bad_kind);
+            inspect_target(&make_target(file), &data_dir, &mut bad_kind);
+            assert_eq!(
+                (bad_kind.btrfs_targets, bad_kind.missing_or_invalid),
+                (2, 2)
+            );
+
+            // Unreadable target on btrfs (when not root) -> btrfs_targets += 1, unreadable += 1.
+            let locked = bind.join("locked");
+            fs::create_dir(&locked).unwrap();
+            let _restore = RestoreMode(locked.clone());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let can_open = fs::read_dir(&locked).is_ok();
+            let mut unreach = Summary::default();
+            inspect_target(&make_target(locked), &data_dir, &mut unreach);
+            if !can_open {
+                assert_eq!((unreach.btrfs_targets, unreach.unreadable), (1, 1));
+            }
+        });
+
+        // Passing a directory as the btrfs test state causes is_btrfs_fd to fail ->
+        // inspect_existing_target records btrfs_targets += 1 and unreadable += 1.
+        let existing = bind.join("real");
+        fs::create_dir(&existing).unwrap();
+        let bad_state_dir = tmp.path().join("dir-state");
+        fs::create_dir(&bad_state_dir).unwrap();
+        holo_sys::btrfs::with_test_state(&bad_state_dir, || {
+            let mut failed = Summary::default();
+            inspect_target(&make_target(existing), &data_dir, &mut failed);
+            assert_eq!((failed.btrfs_targets, failed.unreadable), (1, 1));
+        });
     }
 }

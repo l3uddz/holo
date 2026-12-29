@@ -99,4 +99,17 @@ mod tests {
         assert_eq!(data_home(vars(&[("HOME", "rel")])), None);
         assert_eq!(state_home(vars(&[("HOME", "rel")])), None);
     }
+
+    #[test]
+    fn resolves_cache_home() {
+        assert_eq!(
+            cache_home(vars(&[("XDG_CACHE_HOME", "/cache"), ("HOME", "/h")])),
+            Some(PathBuf::from("/cache"))
+        );
+        assert_eq!(
+            cache_home(vars(&[("XDG_CACHE_HOME", "rel"), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.cache"))
+        );
+        assert_eq!(cache_home(vars(&[("HOME", "rel")])), None);
+    }
 }

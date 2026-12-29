@@ -91,6 +91,17 @@ impl FileLock {
     }
 }
 
+const OPEN_EXISTING_FLAGS: OFlags = OFlags::RDWR
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+const CREATE_TEMP_FLAGS: OFlags = OFlags::RDWR
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
 /// Opens or creates a private (`0600`) regular lock file at `path` without
 /// following a symbolic link, creating missing parent directories first.
 ///
@@ -108,9 +119,8 @@ fn open_lock(path: &Path) -> Result<File> {
     if let Some(dir) = parent(path) {
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     }
-    let open_existing = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     for _ in 0..ATTEMPTS {
-        match rustix::fs::open(path, open_existing, Mode::empty()) {
+        match rustix::fs::open(path, OPEN_EXISTING_FLAGS, Mode::empty()) {
             Ok(fd) => return regular_lock_file(File::from(fd), path),
             Err(Errno::NOENT) => {}
             Err(err) => return Err(open_lock_error(path, err)),
@@ -156,13 +166,12 @@ fn create_private_lock(path: &Path) -> Result<Option<File>> {
 }
 
 fn create_temp_lock(path: &Path, mode: Mode) -> Result<(PathBuf, rustix::fd::OwnedFd)> {
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     create_unique_temp(
         path,
         true,
         ".holo-lock",
         "temporary lock file",
-        |tmp| match rustix::fs::open(tmp, flags, mode) {
+        |tmp| match rustix::fs::open(tmp, CREATE_TEMP_FLAGS, mode) {
             Ok(fd) => Ok(Some(fd)),
             Err(Errno::EXIST) => Ok(None),
             Err(err) => Err(std::io::Error::from(err))
@@ -269,14 +278,37 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("locks/test.lock");
         let first = FileLock::try_exclusive(&path).unwrap().unwrap();
+        assert!(
+            rustix::io::fcntl_getfd(&first.file)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
         assert!(FileLock::try_exclusive(&path).unwrap().is_none());
 
         drop(first);
-        let _second = FileLock::try_exclusive(&path).unwrap().unwrap();
+        let second = FileLock::try_exclusive(&path).unwrap().unwrap();
+        assert!(
+            rustix::io::fcntl_getfd(&second.file)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
 
         let meta = fs::symlink_metadata(&path).unwrap();
         assert!(meta.file_type().is_file());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn drop_unlocks_even_while_a_cloned_descriptor_remains_open() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("cloned.lock");
+        let first = FileLock::try_exclusive(&path).unwrap().unwrap();
+        let cloned = first.file.try_clone().unwrap();
+        drop(first);
+
+        let second = FileLock::try_exclusive(&path).unwrap();
+        assert!(second.is_some());
+        drop(cloned);
     }
 
     #[test]

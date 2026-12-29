@@ -32,6 +32,7 @@ struct State {
     immut: BTreeSet<(u64, u64)>,
     append: BTreeSet<(u64, u64)>,
     subvol: BTreeSet<(u64, u64)>,
+    fail_get: BTreeMap<(u64, u64), i32>,
     fail_set: BTreeMap<(u64, u64), i32>,
     fail_nocow: BTreeMap<(u64, u64), i32>,
     fail_reflink: BTreeMap<(u64, u64), i32>,
@@ -99,6 +100,7 @@ fn parse_line(line: &str, state: &mut State) {
         "immut" => insert_inode(&mut state.immut, rest),
         "append" => insert_inode(&mut state.append, rest),
         "subvol" => insert_inode(&mut state.subvol, rest),
+        "fail_get" => parse_fail_set(&mut state.fail_get, rest),
         "fail_set" => parse_fail_set(&mut state.fail_set, rest),
         "fail_nocow" => parse_fail_set(&mut state.fail_nocow, rest),
         "fail_reflink" => parse_fail_set(&mut state.fail_reflink, rest),
@@ -158,6 +160,9 @@ fn write_state(path: &Path, state: &State) -> io::Result<()> {
     write_inodes(&mut out, "immut", &state.immut);
     write_inodes(&mut out, "append", &state.append);
     write_inodes(&mut out, "subvol", &state.subvol);
+    for ((dev, ino), errno) in &state.fail_get {
+        let _ = writeln!(out, "fail_get {dev}:{ino} {errno}");
+    }
     for ((dev, ino), errno) in &state.fail_set {
         let _ = writeln!(out, "fail_set {dev}:{ino} {errno}");
     }
@@ -295,6 +300,9 @@ pub(super) fn get_flags(fd: BorrowedFd<'_>) -> Option<io::Result<IFlags>> {
         Ok(state) => state,
         Err(err) => return Some(Err(err)),
     };
+    if let Some(&errno) = state.fail_get.get(&inode) {
+        return Some(Err(io::Error::from_raw_os_error(errno)));
+    }
     let mut flags = IFlags::empty();
     if state.nocow.contains(&inode) {
         flags |= IFlags::NOCOW;
@@ -418,8 +426,17 @@ pub(super) fn mark_test_flag(state_file: &Path, kind: &str, path: &Path) {
         "subvol" => {
             state.subvol.insert(inode);
         }
+        "fail_get_eperm" => {
+            state.fail_get.insert(inode, Errno::PERM.raw_os_error());
+        }
+        "fail_get_eio" => {
+            state.fail_get.insert(inode, Errno::IO.raw_os_error());
+        }
         "fail_eperm" => {
             state.fail_set.insert(inode, Errno::PERM.raw_os_error());
+        }
+        "fail_eio" => {
+            state.fail_set.insert(inode, Errno::IO.raw_os_error());
         }
         "fail_nocow_eperm" => {
             state.fail_nocow.insert(inode, Errno::PERM.raw_os_error());
