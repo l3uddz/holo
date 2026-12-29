@@ -569,7 +569,9 @@ mod tests {
         ];
         for (flag, scan, expected) in cases {
             let mut stats = PrepareStats::default();
-            stats.record_scan(&ctx, &tgt, flag, Ok(scan)).unwrap();
+            capture_logs(|| {
+                stats.record_scan(&ctx, &tgt, flag, Ok(scan)).unwrap();
+            });
             assert_eq!(stats.incomplete, expected);
         }
 
@@ -655,11 +657,25 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
+    fn whitespace_free_tempdir() -> tempfile::TempDir {
+        let default_dir = std::env::temp_dir();
+        if default_dir
+            .to_string_lossy()
+            .chars()
+            .any(char::is_whitespace)
+        {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
     fn prepare_tracks_btrfs_counts_and_incomplete_targets() {
         use holo_sys::btrfs::with_test_state;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = whitespace_free_tempdir();
         let data = tmp.path().join("data");
         let stack_dir = tmp.path().join("media");
         fs::create_dir_all(data.join("plex/already")).unwrap();

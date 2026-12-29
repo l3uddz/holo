@@ -576,17 +576,57 @@ mod tests {
     }
 
     #[test]
-    fn overview_returns_stacks_and_read_services_flags_non_not_found_errors() {
+    fn overview_returns_stacks_from_isolated_docker_and_read_services_flags_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const BIN_ENV: &str = "HOLO_TEST_OVERVIEW_BIN";
+        const TEST: &str = "overview::tests::overview_returns_stacks_from_isolated_docker_and_read_services_flags_errors";
+        let Some(bin_dir) = std::env::var_os(BIN_ENV) else {
+            let tmp = TempDir::new().unwrap();
+            let bin = tmp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(BIN_ENV, &bin)
+                .env(
+                    "PATH",
+                    std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                        .unwrap(),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "overview probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
         let tmp = TempDir::new().unwrap();
         let stack_dir = tmp.path().join("media");
         fs::create_dir(&stack_dir).unwrap();
         fs::write(stack_dir.join(".holo-stack"), "").unwrap();
+        let docker = PathBuf::from(bin_dir).join("docker");
+        fs::write(
+            &docker,
+            "#!/bin/sh\nprintf 'media\\tweb\\trunning\\tUp 1 minute\\t\\t\\t\\t\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
         let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
         config.add_stack("media", &stack_dir).unwrap();
 
         let view = overview(&config);
+        assert!(view.docker_available);
         assert_eq!(view.stacks.len(), 1);
         assert_eq!(view.stacks[0].name, "media");
+        assert_eq!(
+            view.stacks[0].rows[0].containers.as_ref().unwrap().running,
+            1
+        );
 
         let blocker = tmp.path().join("blocker");
         let broken = blocker.join("stack");

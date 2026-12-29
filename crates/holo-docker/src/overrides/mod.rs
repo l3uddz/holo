@@ -645,4 +645,69 @@ mod tests {
             "{err}"
         );
     }
+
+    struct ReapedChild(Option<std::process::Child>);
+
+    impl Drop for ReapedChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn wait_bounded(
+        child: std::process::Child,
+        timeout: std::time::Duration,
+    ) -> std::process::Output {
+        let mut guard = ReapedChild(Some(child));
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let done = guard.0.as_mut().unwrap().try_wait().unwrap().is_some();
+            if done {
+                return guard.0.take().unwrap().wait_with_output().unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child probe timed out (blocked on FIFO)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn read_followed_rejects_fifo_without_blocking() {
+        const FIFO_ENV: &str = "HOLO_TEST_OVERRIDE_FIFO";
+        const TEST: &str = "overrides::tests::read_followed_rejects_fifo_without_blocking";
+        if let Some(path) = std::env::var_os(FIFO_ENV) {
+            let err = read_followed(Path::new(&path)).unwrap_err().to_string();
+            assert!(err.contains("is not a regular file"), "{err}");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("compose.local.yml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads=1"])
+            .env(FIFO_ENV, &fifo)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = wait_bounded(child, std::time::Duration::from_secs(5));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "FIFO probe failed ({:?}):\nstdout: {stdout}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
