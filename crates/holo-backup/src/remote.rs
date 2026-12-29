@@ -816,21 +816,24 @@ if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
 cmd=""
 repo=""
 prev=""
-last=""
+forget_args=""
 for a in "$@"; do
   if [ "$prev" = "-r" ]; then repo="$a"; fi
-  case "$a" in
-    cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
-  esac
+  if [ "$cmd" = "forget" ]; then
+    forget_args="${forget_args:+$forget_args }$a"
+  else
+    case "$a" in
+      cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
+    esac
+  fi
   prev="$a"
-  last="$a"
 done
 case "$repo" in
   /*)
     bak="${repo%/repo}"
     if [ -d "$bak" ]; then
       if [ "$cmd" = "forget" ]; then
-        printf 'local:forget:%s\n' "$last" >> "$bak/ops.log"
+        printf 'local:forget:%s\n' "$forget_args" >> "$bak/ops.log"
       else
         printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
       fi
@@ -841,7 +844,7 @@ case "$repo" in
       /*)
         if [ -d "$XDG_CACHE_HOME" ]; then
           if [ "$cmd" = "forget" ]; then
-            printf 'remote:forget:%s\n' "$last" >> "$XDG_CACHE_HOME/remote-ops.log"
+            printf 'remote:forget:%s\n' "$forget_args" >> "$XDG_CACHE_HOME/remote-ops.log"
           else
             printf 'remote:%s\n' "$cmd" >> "$XDG_CACHE_HOME/remote-ops.log"
           fi
@@ -1093,7 +1096,9 @@ exit 1
         assert_eq!(
             (
                 absent_code,
-                after_absent[before_absent.len()..].contains("remote:forget:rc2"),
+                after_absent[before_absent.len()..]
+                    .lines()
+                    .any(|line| line == "remote:forget:--retry-lock 30s rc2"),
                 synced_res.unwrap(),
                 synced_logs.contains("every run is on the remote"),
                 copy_res.unwrap(),
@@ -1300,7 +1305,7 @@ exit 1
                 !noop_failed,
                 !after_noop[before.len()..].contains("local:prune"),
                 !exp_failed,
-                exp_ops == ["local:forget:c2", "local:prune"],
+                exp_ops == ["local:forget:--retry-lock 30s c2", "local:prune"],
                 !pend_failed,
                 after_pend[after_exp.len()..].contains("local:prune"),
                 cleared_after_ok,
@@ -1319,7 +1324,7 @@ exit 1
                 "missing {expected} in:\n{local_ops}"
             );
         }
-        for expected in ["remote:forget:rc2", "remote:prune"] {
+        for expected in ["remote:forget:--retry-lock 30s rc2", "remote:prune"] {
             assert!(
                 direct_remote_ops.lines().any(|line| line == expected),
                 "missing {expected} in direct upload log:\n{direct_remote_ops}"
