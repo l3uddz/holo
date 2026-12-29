@@ -559,9 +559,9 @@ mod tests {
         let started = Instant::now();
         stop_and_reap(&mut child, Err(Errno::PERM));
         assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
         let status = child.try_wait().unwrap().unwrap();
         assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {

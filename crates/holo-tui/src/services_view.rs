@@ -607,8 +607,7 @@ mod tests {
             .unwrap();
         assert!(buf_text(list_term.backend().buffer()).starts_with("abcd 1/1"));
 
-        // Stacks filter: matched shows no notice, unmatched shows "No matching stacks",
-        // empty query shows no notice.
+        // Stacks filter: matched shows no notice, unmatched shows "No matching stacks".
         app.filter = Some(PaneFilter {
             pane: Pane::Stacks,
             query: "abc".into(),
