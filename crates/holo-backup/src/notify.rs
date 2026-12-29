@@ -1175,6 +1175,13 @@ mod tests {
         s.record_remote_sync(&uploaded, &planned);
         assert!(s.upload == Upload::Uploaded);
         assert_eq!(s.older_pending, 1);
+
+        // Current run itself must not be counted as an older pending run when not uploaded.
+        s.upload = Upload::Pending;
+        let only_oldest = BTreeSet::from(["20261201T060045Z".to_owned()]);
+        s.record_remote_sync(&only_oldest, &planned);
+        assert!(s.upload == Upload::Pending);
+        assert_eq!(s.older_pending, 1);
     }
 
     #[test]
@@ -1192,6 +1199,8 @@ mod tests {
         let items = vec!["aa".to_owned(), "bb".to_owned(), "cc".to_owned()];
         assert_eq!(fit(&items, ", ", 10, |n| format!("+{n}")), "aa, bb, cc");
         assert_eq!(fit(&items, ", ", 8, |n| format!("+{n}")), "aa, +2");
+        let three = vec!["aaa".to_owned(), "bbb".to_owned(), "ccc".to_owned()];
+        assert_eq!(fit(&three, "\n", 7, |n| format!("+{n}")), "aaa\n+2");
     }
 
     #[test]
@@ -1201,19 +1210,61 @@ mod tests {
         let intr = s.interrupted();
         assert!(chars(&intr) <= BODY_LIMIT, "{} chars", chars(&intr));
 
-        // Construct a summary where `room` is tightly bounded so `+ 1` newline counts matter.
-        let mut tight = summary();
-        tight.apps = (1..=35)
-            .map(|i| (format!("app-{i:02}-xxxxxxxxx"), 1024, 2048))
-            .collect();
-        tight.failures = (1..=10).map(|i| format!("bad-{i:02} (backup)")).collect();
-        let body = tight.body(Some("uploaded"), 420);
-        assert!(chars(&body) <= 420, "{} chars:\n{body}", chars(&body));
-        let intr_tight = tight.interrupted();
+        // Exact-limit body check for fixed-line and failed-line newline accounting.
+        let mut exact = summary();
+        exact.apps = vec![
+            ("alpha-app".into(), 1024, 4096),
+            ("beta-app".into(), 1024, 2048),
+        ];
+        exact.failures = vec!["fail-one".into()];
+        let full = exact.body(Some("uploaded"), BODY_LIMIT);
+        let limit = chars(&full);
+        let trimmed = exact.body(Some("uploaded"), limit);
         assert!(
-            chars(&intr_tight) <= BODY_LIMIT,
-            "{} chars",
-            chars(&intr_tight)
+            chars(&trimmed) <= limit && trimmed.contains("• … 1 more app"),
+            "expected truncation at exact limit {limit} ({} chars):\n{trimmed}",
+            chars(&trimmed)
+        );
+
+        // Exact-limit reserve check for `more_apps` newline accounting before failed_line.
+        let mut res_sum = summary();
+        res_sum.apps = (1..=3)
+            .map(|i| (format!("very-long-app-name-{i}-{}", "x".repeat(60)), 10, 20))
+            .collect();
+        res_sum.failures = vec!["f-one".into(), "f-two".into()];
+        let full_fail_line = format!(
+            "<b>Failed</b> {}, {}",
+            res_sum.failures[0], res_sum.failures[1]
+        );
+        let min_with_both_fails = {
+            let mut probe = summary();
+            probe.apps.clear();
+            probe.failures.clone_from(&res_sum.failures);
+            let base = chars(&probe.body(Some("uploaded"), BODY_LIMIT));
+            let reserve_line = chars(&more_apps(res_sum.apps.len())) + 1;
+            base + reserve_line
+        };
+        let fail_limit = min_with_both_fails - 1;
+        let fail_trimmed = res_sum.body(Some("uploaded"), fail_limit);
+        assert!(
+            chars(&fail_trimmed) <= fail_limit && !fail_trimmed.contains(&full_fail_line),
+            "reserve undercounted ({} > {fail_limit}):\n{fail_trimmed}",
+            chars(&fail_trimmed)
+        );
+
+        // Exact BODY_LIMIT boundary for interrupted() status + '\n' accounting.
+        let mut intr_exact = summary();
+        intr_exact.published = false;
+        intr_exact.failures.clear();
+        intr_exact.apps = vec![("a".into(), 1024, 4096), ("beta".into(), 1024, 2048)];
+        let base_len = chars(&intr_exact.interrupted());
+        let pad_len = BODY_LIMIT - base_len;
+        intr_exact.apps[0].0 = "a".repeat(1 + pad_len);
+        let intr_bounded = intr_exact.interrupted();
+        assert!(
+            chars(&intr_bounded) <= BODY_LIMIT && intr_bounded.contains("• … 1 more app"),
+            "interrupted did not reserve status newline ({} chars):\n{intr_bounded}",
+            chars(&intr_bounded)
         );
     }
 

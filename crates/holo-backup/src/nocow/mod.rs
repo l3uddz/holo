@@ -1060,14 +1060,17 @@ mod tests {
 
     const FAKE_NOCOW_DOCKER: &str = r#"#!/bin/sh
 if [ "$1" = "compose" ]; then
-  printf '{"services":{"plex":{"image":"alpine","labels":{"holo.btrfs.nocow":"/db"},"volumes":[{"type":"bind","source":"%s/plex/db","target":"/db"}]}}}\n' "$HOLO_DATA_DIR"
+  printf '{"services":{"plex":{"image":"alpine","labels":{"holo.btrfs.nocow":"/db"},"volumes":[{"type":"bind","source":"%s/plex/db","target":"/db"}]},"sidecar":{"image":"alpine","labels":{"holo.btrfs.nocow":"/db\\n/other"},"volumes":[{"type":"bind","source":"%s/plex/sidecar-db","target":"/db"},{"type":"bind","source":"%s/other/db","target":"/other"}]}}}\n' "$HOLO_DATA_DIR" "$HOLO_DATA_DIR" "$HOLO_DATA_DIR"
   exit 0
 fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
 if [ "$1" = "ps" ]; then
   for a in "$@"; do
     case "$a" in
-      *holo.helper*) exit 0 ;;
+      *holo.helper*)
+        printf 'sweep\n' >> "$HOLO_BACKUP_DIR/helper.log"
+        exit 0
+        ;;
     esac
   done
   if [ -f "$HOLO_BACKUP_DIR/recheck-writer" ]; then
@@ -1114,13 +1117,21 @@ exit 1
         let bak = root.join("bak");
         let media = root.join("stacks/media");
         fs::create_dir_all(data.join("plex/db")).unwrap();
+        fs::create_dir_all(data.join("plex/sidecar-db")).unwrap();
+        fs::create_dir_all(data.join("other/db")).unwrap();
         fs::create_dir_all(&bak).unwrap();
         fs::create_dir_all(media.join("plex")).unwrap();
+        fs::create_dir_all(media.join("other")).unwrap();
         fs::create_dir_all(media.join("off")).unwrap();
         fs::write(media.join(".holo-stack"), "").unwrap();
         fs::write(
             media.join("plex/compose.yml"),
             "services:\n  plex:\n    image: alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            media.join("other/compose.yml"),
+            "services:\n  other:\n    image: alpine\n",
         )
         .unwrap();
         fs::write(
@@ -1157,11 +1168,23 @@ exit 1
             .is_err()
         );
 
-        verify_nocow_dry_live_and_failure(&cfg, &data, &bak);
+        // Unclaimed sidecar targets are filtered strictly to the target service folder.
+        let found_plex = address::find(&cfg, &Address::parse("plex").unwrap()).unwrap();
+        let resolved_targets: Vec<PathBuf> = resolve_service_targets(&cfg, &found_plex, &data)
+            .unwrap()
+            .into_iter()
+            .map(|target| target.host_path)
+            .collect();
+        assert_eq!(
+            resolved_targets,
+            [data.join("plex/db"), data.join("plex/sidecar-db")]
+        );
+
+        verify_nocow_dry_live_and_failure(&cfg, &found_plex, &data, &bak);
     }
 
-    fn verify_nocow_dry_live_and_failure(cfg: &Config, data: &Path, bak: &Path) {
-        // Dry-run logs plan and never runs copy/swap.
+    fn verify_nocow_dry_live_and_failure(cfg: &Config, found: &Found, data: &Path, bak: &Path) {
+        // Dry-run logs plan and never runs prepare_live (sweep) or copy/swap.
         let (dry_res, dry_logs) = crate::test_support::capture_logs(|| {
             run_nocow(
                 cfg,
@@ -1177,10 +1200,11 @@ exit 1
         assert!(dry_logs.contains("would retain old copies"), "{dry_logs}");
         assert_eq!(
             fs::read_to_string(bak.join("helper.log")).unwrap(),
-            "nocow-scan\n"
+            "nocow-scan\nnocow-scan\n"
         );
 
-        // Live migration with keep_old = false runs scan, copy, swap.
+        // Live migration runs prepare_live (sweep) plus scan, copy, swap.
+        let before_live = fs::read_to_string(bak.join("helper.log")).unwrap();
         let (live_res, live_logs) = crate::test_support::capture_logs(|| {
             run_nocow(
                 cfg,
@@ -1193,12 +1217,59 @@ exit 1
         });
         assert_eq!(live_res.unwrap(), ExitCode::SUCCESS);
         assert!(live_logs.contains("migrated media/plex"), "{live_logs}");
-        let log = fs::read_to_string(bak.join("helper.log")).unwrap();
+        let after_live = fs::read_to_string(bak.join("helper.log")).unwrap();
+        let live_ops = &after_live[before_live.len()..];
         assert!(
-            log.contains("nocow-copy") && log.contains("nocow-swap"),
-            "{log}"
+            live_ops.lines().any(|line| line == "sweep")
+                && live_ops.contains("nocow-copy")
+                && live_ops.contains("nocow-swap"),
+            "{live_ops}"
         );
         assert_recheck_writer_abort(cfg, bak);
+        assert_nocow_finish_and_reporting(cfg, found, data);
+    }
+
+    fn assert_nocow_finish_and_reporting(cfg: &Config, found: &Found, data: &Path) {
+        let interrupt = Interrupt::new(cfg).unwrap();
+        let helper = Helper::prepare(cfg, &interrupt).unwrap();
+        let migration = LiveMigration {
+            config: cfg,
+            found,
+            helper: &helper,
+            canon_data: data,
+            keep_old: true,
+            interrupt: &interrupt,
+        };
+        let (res_err, logs_err) = crate::test_support::capture_logs(|| {
+            migration.finish(
+                &data.join("old-root"),
+                &[],
+                Some(FailedStep {
+                    target: Some(data.join("plex/db")),
+                    error: anyhow::anyhow!("copy boom"),
+                }),
+                Err(anyhow::anyhow!("restart boom")),
+            )
+        });
+        assert!(res_err.unwrap_err().to_string().contains("restart boom"));
+        assert!(logs_err.contains("failed: copy boom"), "{logs_err}");
+
+        let (res_cancel, logs_cancel) = crate::test_support::capture_logs(|| {
+            migration.finish(
+                &data.join("old-root"),
+                &[],
+                Some(FailedStep {
+                    target: None,
+                    error: Cancelled.into(),
+                }),
+                Err(anyhow::anyhow!("restart boom")),
+            )
+        });
+        assert!(res_cancel.unwrap_err().to_string().contains("restart boom"));
+        assert!(
+            !logs_cancel.contains("migration failed:"),
+            "cancelled step must not log secondary failure: {logs_cancel}"
+        );
         assert_nocow_reporting_messages(cfg, data);
     }
 

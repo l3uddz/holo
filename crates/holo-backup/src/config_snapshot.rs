@@ -1207,17 +1207,27 @@ fn fingerprint(
             Ok(member) => {
                 result.insert(relative.to_path_buf(), member);
             }
-            Err(err)
-                if err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|err| err.kind() == ErrorKind::PermissionDenied) =>
-            {
-                skip_comparison(path, relative, skipped);
-            }
-            Err(err) => return Err(err),
+            Err(err) => skip_permission_denied(err, path, relative, skipped)?,
         }
     }
     Ok(result)
+}
+
+fn skip_permission_denied(
+    err: anyhow::Error,
+    path: &Path,
+    relative: &Path,
+    skipped: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if err
+        .downcast_ref::<io::Error>()
+        .is_some_and(|io_err| io_err.kind() == ErrorKind::PermissionDenied)
+    {
+        skip_comparison(path, relative, skipped);
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 fn fingerprint_member(entry: &ignore::DirEntry) -> Result<Member> {
@@ -1937,43 +1947,141 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let empty = BTreeSet::new();
-        assert!(!same_content(f1, d1, &fs::symlink_metadata(d1).unwrap(), &empty).unwrap());
-        assert!(!same_content(d1, f1, &fs::symlink_metadata(f1).unwrap(), &empty).unwrap());
-        assert!(same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &empty).unwrap());
-
+        let dangling = root.join("dangling-link");
+        symlink(root.join("does-not-exist"), &dangling).unwrap();
         let d2_link = root.join("d2-link");
         symlink(d2, &d2_link).unwrap();
-        assert!(
-            same_content(
-                d1,
-                &d2_link,
-                &fs::symlink_metadata(&d2_link).unwrap(),
-                &empty
-            )
-            .unwrap()
+        assert_eq!(
+            [
+                same_content(f1, d1, &fs::symlink_metadata(d1).unwrap(), &empty).unwrap(),
+                same_content(d1, f1, &fs::symlink_metadata(f1).unwrap(), &empty).unwrap(),
+                same_content(
+                    &root.join("missing-src"),
+                    d1,
+                    &fs::symlink_metadata(d1).unwrap(),
+                    &empty,
+                )
+                .unwrap(),
+                same_content(
+                    d1,
+                    &dangling,
+                    &fs::symlink_metadata(&dangling).unwrap(),
+                    &empty
+                )
+                .unwrap(),
+                same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &empty).unwrap(),
+                same_content(
+                    d1,
+                    &d2_link,
+                    &fs::symlink_metadata(&d2_link).unwrap(),
+                    &empty
+                )
+                .unwrap(),
+            ],
+            [false, false, false, false, true, true]
+        );
+
+        let mut fp_skipped = BTreeSet::new();
+        let fp = fingerprint(d1, &mut fp_skipped, None).unwrap();
+        assert_eq!(
+            [
+                matches!(fp.get(Path::new("sub")), Some(Member::Directory)),
+                matches!(fp.get(Path::new("lnk")), Some(Member::Link(p)) if p == Path::new("sub/a")),
+                matches!(fp.get(Path::new("sub/a")), Some(Member::File(_, 4))),
+                matches!(fp.get(Path::new("pipe")), Some(Member::Special)),
+            ],
+            [true; 4]
         );
 
         fs::write(d2.join("sub/a"), b"changed").unwrap();
-        assert!(!same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &empty).unwrap());
         let skipped: BTreeSet<PathBuf> = [PathBuf::from("sub/a")].into_iter().collect();
-        assert!(same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &skipped).unwrap());
+        assert_eq!(
+            [
+                same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &empty).unwrap(),
+                same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &skipped).unwrap(),
+            ],
+            [false, true]
+        );
     }
 
     fn assert_is_skipped_and_unreadable(root: &Path) {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
         let mut skipped: BTreeSet<PathBuf> = [PathBuf::from("secret")].into_iter().collect();
-        assert!(is_skipped(Path::new("secret/key"), &skipped, None));
-        assert!(!is_skipped(Path::new("other"), &skipped, None));
-        let mut archived = BTreeMap::new();
-        archived.insert(PathBuf::from("present"), Member::Directory);
+        let raw_dir = PathBuf::from(OsStr::from_bytes(b"bad\xff"));
+        let raw_child = PathBuf::from(OsStr::from_bytes(b"bad\xff/child"));
+        let other_raw = PathBuf::from(OsStr::from_bytes(b"other\xff/child"));
         let mut lossy_skipped: BTreeSet<PathBuf> =
-            [PathBuf::from("missing"), PathBuf::from("present")]
-                .into_iter()
-                .collect();
-        assert!(is_skipped(
-            Path::new("missing/child"),
-            &lossy_skipped,
-            Some(&archived)
-        ));
+            [PathBuf::from("bad\u{FFFD}")].into_iter().collect();
+        let mut archived = BTreeMap::new();
+        let before = [
+            is_skipped(Path::new("secret/key"), &skipped, None),
+            is_skipped(Path::new("other"), &skipped, None),
+            is_skipped(&raw_child, &lossy_skipped, Some(&archived)),
+            is_skipped(&other_raw, &lossy_skipped, Some(&archived)),
+        ];
+        archived.insert(raw_dir, Member::Directory);
+        assert_eq!(
+            (
+                before,
+                is_skipped(&raw_child, &lossy_skipped, Some(&archived)),
+            ),
+            ([true, false, true, false], false)
+        );
+        assert_fingerprint_permission_handling(root, &mut lossy_skipped, &mut skipped);
+    }
+
+    fn assert_fingerprint_permission_handling(
+        root: &Path,
+        lossy_skipped: &mut BTreeSet<PathBuf>,
+        skipped: &mut BTreeSet<PathBuf>,
+    ) {
+        skip_permission_denied(
+            anyhow::Error::new(io::Error::from(ErrorKind::PermissionDenied)),
+            &root.join("denied"),
+            Path::new("denied"),
+            lossy_skipped,
+        )
+        .unwrap();
+        let non_denied = skip_permission_denied(
+            anyhow::Error::new(io::Error::from(ErrorKind::NotFound)),
+            &root.join("gone"),
+            Path::new("gone"),
+            lossy_skipped,
+        )
+        .is_err();
+        let non_io = skip_permission_denied(
+            anyhow::anyhow!("non-io"),
+            &root.join("other"),
+            Path::new("other"),
+            lossy_skipped,
+        )
+        .is_err();
+        assert_eq!(
+            [
+                lossy_skipped.contains(Path::new("denied")),
+                non_denied,
+                !lossy_skipped.contains(Path::new("gone")),
+                non_io,
+            ],
+            [true; 4]
+        );
+
+        let perm_dir = root.join("perm-fp");
+        fs::create_dir(&perm_dir).unwrap();
+        let locked = perm_dir.join("locked");
+        fs::write(&locked, b"secret").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let can_open = File::open(&locked).is_ok();
+        let mut fp_skipped = BTreeSet::new();
+        let fp_res = fingerprint(&perm_dir, &mut fp_skipped, None);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        if !can_open {
+            fp_res.unwrap();
+            assert!(fp_skipped.contains(Path::new("locked")));
+        }
+
         let perm_err = ignore::Error::WithDepth {
             depth: 1,
             err: Box::new(ignore::Error::WithPath {
@@ -1983,13 +2091,18 @@ mod tests {
                 ))),
             }),
         };
-        skip_unreadable_directory(root, &perm_err, &mut lossy_skipped).unwrap();
-        assert!(lossy_skipped.contains(Path::new("unreadable")));
+        skip_unreadable_directory(root, &perm_err, lossy_skipped).unwrap();
         let other_err = ignore::Error::WithPath {
             path: root.join("broken"),
             err: Box::new(ignore::Error::Io(io::Error::other("boom"))),
         };
-        assert!(skip_unreadable_directory(root, &other_err, &mut skipped).is_err());
+        assert_eq!(
+            [
+                lossy_skipped.contains(Path::new("unreadable")),
+                skip_unreadable_directory(root, &other_err, skipped).is_err(),
+            ],
+            [true, true]
+        );
     }
 
     fn assert_planner_branches(root: &Path, f1: &Path, f3: &Path) {
@@ -2039,9 +2152,11 @@ target=""
 prev=""
 tags=""
 snap=""
+nolock="lock"
 for a in "$@"; do
   if [ "$prev" = "--target" ]; then target="$a"; fi
   if [ "$prev" = "--add" ]; then tags="$tags $a"; fi
+  if [ "$a" = "--no-lock" ]; then nolock="no-lock"; fi
   case "$a" in
     backup|tag|forget|ls|dump|restore|cat) cmd="$a" ;;
     *)
@@ -2063,7 +2178,11 @@ done
 case "$XDG_CACHE_HOME" in
   /*)
     if [ -d "$XDG_CACHE_HOME" ]; then
-      printf '%s|%s|%s\n' "$cmd" "$snap" "$tags" >> "$XDG_CACHE_HOME/restic.log"
+      if [ "$cmd" = "restore" ]; then
+        printf 'restore|%s\n' "$nolock" >> "$XDG_CACHE_HOME/restic.log"
+      else
+        printf '%s|%s|%s\n' "$cmd" "$snap" "$tags" >> "$XDG_CACHE_HOME/restic.log"
+      fi
     fi
     ;;
 esac
@@ -2125,8 +2244,8 @@ exit 1
         let exe = std::env::current_exe().unwrap();
         let bin_dir = crate::test_support::exec_tempdir();
         let bin_root = bin_dir.path().canonicalize().unwrap();
-        let cache = bin_root.join("cache");
-        fs::create_dir_all(&cache).unwrap();
+        let cache_dir = crate::test_support::clean_tempdir();
+        let cache = cache_dir.path().canonicalize().unwrap();
         crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_CFG_RESTIC);
 
         let out = std::process::Command::new(&exe)
@@ -2322,6 +2441,8 @@ exit 1
             archives: vec![Archive::new(Kind::Config, "holo".into(), None, "live")],
         };
         let target = RepoTarget::Local(repo_dir.to_path_buf());
+        let log_path = restic.cache_dir().join("restic.log");
+        let before_local = fs::read_to_string(&log_path).unwrap_or_default();
         let plan = ConfigPlan::build_from_restic(
             restic,
             current,
@@ -2336,6 +2457,28 @@ exit 1
             Some(interrupt),
         )
         .unwrap();
+        let after_local = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(after_local[before_local.len()..].trim(), "restore|no-lock");
+        let remote_target = RepoTarget::Remote {
+            url: "rclone:r2:bucket/nuc/repo".into(),
+            rclone_path: "r2:bucket/nuc/repo".into(),
+        };
+        let _remote_plan = ConfigPlan::build_from_restic(
+            restic,
+            current,
+            &remote_target,
+            "prom-1",
+            &manifest,
+            Owner {
+                uid: 2000,
+                gid: 2001,
+            },
+            false,
+            Some(interrupt),
+        )
+        .unwrap();
+        let after_remote = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(after_remote[after_local.len()..].trim(), "restore|lock");
         assert!(plan.services.contains("app"));
         let ((), report_logs) = crate::test_support::capture_logs(|| plan.report());
         assert!(report_logs.contains("write "), "{report_logs}");
@@ -2404,6 +2547,29 @@ exit 1
         assert!(rep2.contains("skip identical"), "{rep2}");
         assert!(!plan2.apply(interrupt).unwrap());
 
+        fs::remove_file(current.env_path()).unwrap();
+        let plan_env_only = ConfigPlan::build_from_restic(
+            restic,
+            &same_owner_cfg,
+            target,
+            "prom-1",
+            manifest,
+            Owner {
+                uid: 2000,
+                gid: 2001,
+            },
+            false,
+            Some(interrupt),
+        )
+        .unwrap();
+        let (env_applied, env_logs) =
+            crate::test_support::capture_logs(|| plan_env_only.apply(interrupt).unwrap());
+        assert!(env_applied);
+        assert!(
+            !env_logs.contains("wrote target uid"),
+            "env-only apply must not report rewritten config: {env_logs}"
+        );
+
         fs::write(current.path(), archived_cfg).unwrap();
         let plan3 = ConfigPlan::build_from_restic(
             restic,
@@ -2421,12 +2587,205 @@ exit 1
         .unwrap();
         let ((), rep3) = crate::test_support::capture_logs(|| plan3.report());
         assert!(rep3.contains("move "), "{rep3}");
-        assert!(plan3.apply(interrupt).unwrap());
+        let (cfg_applied, cfg_logs) =
+            crate::test_support::capture_logs(|| plan3.apply(interrupt).unwrap());
+        assert!(cfg_applied);
+        assert!(
+            cfg_logs.contains("wrote target uid 2000 and gid 2001"),
+            "{cfg_logs}"
+        );
 
         let ((), pref_logs) = crate::test_support::capture_logs(|| report_preferences(current));
         assert!(
             pref_logs.contains("hostname =") && pref_logs.contains("data_dir ="),
             "{pref_logs}"
         );
+    }
+
+    #[test]
+    fn stage_stack_dir_increments_depth_so_nested_generated_name_is_kept() {
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("sub/.compose.auto.yml"), "nested: true\n").unwrap();
+        let mut info = Archive::new(Kind::Config, "holo".into(), None, "live");
+        let mut dir_meta = Vec::new();
+        stage_stack_dir(&cfg, "", &src, &dst, 2, &mut info, &mut dir_meta).unwrap();
+        assert!(
+            dst.join("sub/.compose.auto.yml").is_file(),
+            "depth must increase from 2 to 3 rather than dropping back to 1"
+        );
+    }
+
+    struct PrefCase<'a> {
+        name: &'a str,
+        archived: &'a str,
+        live_text: &'a str,
+        parsed: &'a Config,
+        stacks: &'a BTreeMap<String, PathBuf>,
+        owner: Owner,
+    }
+
+    fn is_skip_plan(plan: &Result<WritePlan>) -> bool {
+        matches!(
+            plan,
+            Ok(WritePlan {
+                action: Action::Skip,
+                ..
+            })
+        )
+    }
+
+    fn is_replace_plan(plan: &Result<WritePlan>) -> bool {
+        matches!(
+            plan,
+            Ok(WritePlan {
+                action: Action::Replace(_),
+                ..
+            })
+        )
+    }
+
+    #[test]
+    fn plan_preferences_enforces_owner_env_and_layout_rules() {
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let stack_a = root.join("stacks/apps");
+        let stacks_same = BTreeMap::from([("apps".to_owned(), stack_a.clone())]);
+        let stacks_diff = BTreeMap::from([("apps".to_owned(), root.join("stacks/other"))]);
+        let with_uid = format!(
+            "hostname = \"nuc\"\nuid = \"1000\"\ngid = \"1000\"\n[stacks]\napps = {:?}\n",
+            stack_a.display().to_string()
+        );
+        let no_uid = format!(
+            "hostname = \"nuc\"\n[stacks]\napps = {:?}\n",
+            stack_a.display().to_string()
+        );
+        let parsed_uid = parse_test_config(&root, "p-uid.toml", &with_uid);
+        let parsed_no_uid = parse_test_config(&root, "p-nouid.toml", &no_uid);
+        let default_owner = Owner::current(&parsed_no_uid);
+        let uid_str = default_owner.uid.to_string();
+        let same = Owner {
+            uid: 1000,
+            gid: 1000,
+        };
+        let next = Owner {
+            uid: 2000,
+            gid: 2001,
+        };
+        let base = PrefCase {
+            name: "c1",
+            archived: &with_uid,
+            live_text: &with_uid,
+            parsed: &parsed_uid,
+            stacks: &stacks_same,
+            owner: same,
+        };
+        let c1 = run_plan_pref(&root, &base, |_| None);
+        let c2 = run_plan_pref(
+            &root,
+            &PrefCase {
+                name: "c2",
+                owner: next,
+                ..base
+            },
+            |_| None,
+        );
+        let c3 = run_plan_pref(&root, &PrefCase { name: "c3", ..base }, |k| {
+            matches!(k, "HOLO_UID" | "HOLO_GID").then(|| "1000".into())
+        });
+        let c4 = run_plan_pref(
+            &root,
+            &PrefCase {
+                name: "c4",
+                archived: &no_uid,
+                live_text: &no_uid,
+                parsed: &parsed_no_uid,
+                owner: default_owner,
+                ..base
+            },
+            |k| (k == "HOLO_UID").then(|| uid_str.clone()),
+        );
+        let c5 = run_plan_pref(
+            &root,
+            &PrefCase {
+                name: "c5",
+                live_text: "hostname = \"changed\"\n",
+                owner: next,
+                ..base
+            },
+            |_| None,
+        );
+        let c6 = run_plan_pref(
+            &root,
+            &PrefCase {
+                name: "c6",
+                stacks: &stacks_diff,
+                owner: next,
+                ..base
+            },
+            |_| None,
+        );
+        assert_eq!(
+            [
+                is_skip_plan(&c1),
+                is_replace_plan(&c2),
+                is_skip_plan(&c3),
+                is_replace_plan(&c4),
+                c5.is_err(),
+                c6.is_err(),
+            ],
+            [true; 6]
+        );
+    }
+
+    fn parse_test_config(root: &Path, name: &str, text: &str) -> Config {
+        let path = root.join(name);
+        fs::write(&path, text).unwrap();
+        Config::load_from(path, |_| None).unwrap()
+    }
+
+    fn run_plan_pref(
+        root: &Path,
+        case: &PrefCase<'_>,
+        env_fn: impl Fn(&str) -> Option<String>,
+    ) -> Result<WritePlan> {
+        let case_dir = root.join(case.name);
+        let temp = case_dir.join("tmp");
+        fs::create_dir_all(&temp).unwrap();
+        let cfg_path = case_dir.join("config.toml");
+        fs::write(&cfg_path, case.live_text).unwrap();
+        let current = Config::load_from(cfg_path, env_fn).unwrap();
+        let manifest = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: root.join("data"),
+            stacks_dir: None,
+            default_stacks_dir: false,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: Vec::new(),
+        };
+        let input = ConfigInput {
+            current: &current,
+            manifest: &manifest,
+            temp: &temp,
+            modes: &BTreeMap::new(),
+            times: &BTreeMap::new(),
+            skipped: &[],
+            owner: case.owner,
+            overwrite: false,
+            time: "20261220T030000Z",
+        };
+        let mut writes =
+            plan_preferences(&input, case.archived.as_bytes(), case.parsed, case.stacks)?;
+        Ok(writes.remove(0))
     }
 }

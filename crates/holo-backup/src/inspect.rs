@@ -723,10 +723,9 @@ mod tests {
         let mut out = Vec::new();
         write_details(&mut out, &[clean, warn_only, skip_only], &str::to_owned).unwrap();
         let detail_text = String::from_utf8(out).unwrap();
-        assert!(
-            detail_text.contains("apps/clean warnings: 1\n")
-                && detail_text.contains("apps/clean skipped: a/b\n"),
-            "{detail_text}"
+        assert_eq!(
+            detail_text,
+            "\napps/clean warnings: 1\napps/clean skipped: a/b\n"
         );
     }
 
@@ -838,7 +837,13 @@ for arg in "$@"; do
       printf 'prune\n' >> "$bak/ops.log"
       exit 0
       ;;
-    cache|ls)
+    cache)
+      if [ -n "$RESTIC_CACHE_DIR" ] && [ -d "$RESTIC_CACHE_DIR" ]; then
+        printf 'cache:%s\n' "$*" >> "$RESTIC_CACHE_DIR/cache.log"
+      fi
+      exit 0
+      ;;
+    ls)
       exit 0
       ;;
   esac
@@ -847,6 +852,7 @@ exit 1
 "#,
         );
 
+        let cache_dir = crate::test_support::clean_tempdir();
         let out = std::process::Command::new(&exe)
             .args([
                 "--exact",
@@ -856,7 +862,7 @@ exit 1
             ])
             .env_clear()
             .env("PATH", &bin_root)
-            .env("XDG_CACHE_HOME", bin_root.join("cache"))
+            .env("XDG_CACHE_HOME", cache_dir.path())
             .env("RESTIC_PASSWORD", "test-pass")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
@@ -873,9 +879,19 @@ exit 1
 
     fn run_inspect_probe(root: &std::path::Path) {
         let (cfg, repo_arg, groups) = prepare_inspect_probe_fixture(root);
+        let cache_root = repo::cache_dir();
+        std::fs::create_dir_all(&cache_root).unwrap();
+        assert_eq!(
+            mask_with_secrets(&cfg, "", &[], "env test-pass value"),
+            "env ******** value"
+        );
         let restic = Restic::prepare(&cfg, root.join("cache"), None, None).unwrap();
 
-        let mut dup = groups[1].clone();
+        let box_group = groups
+            .iter()
+            .find(|g| g.host == "box1" && g.time == "20261202T030000Z")
+            .unwrap();
+        let mut dup = box_group.clone();
         dup.extra_configs.push(dup.config.clone().unwrap());
         assert!(
             verify_group_manifest(&restic, &cfg, &repo_arg, &dup, None)
@@ -883,7 +899,7 @@ exit 1
                 .is_none()
         );
         assert!(
-            verify_group_manifest(&restic, &cfg, &repo_arg, &groups[1], None)
+            verify_group_manifest(&restic, &cfg, &repo_arg, box_group, None)
                 .unwrap()
                 .is_some()
         );
@@ -907,6 +923,11 @@ exit 1
             ["forget:--retry-lock 30s c1", "prune"],
             "expected exact forget+prune sequence in ops.log"
         );
+        let cache_log = std::fs::read_to_string(cache_root.join("cache.log")).unwrap();
+        assert_eq!(
+            cache_log.lines().collect::<Vec<_>>(),
+            ["cache:cache --cleanup --no-size"]
+        );
     }
 
     fn assert_load_published_run(
@@ -916,17 +937,32 @@ exit 1
         groups: &[GroupedRun],
     ) {
         for query in ["latest", "20261202T030000Z"] {
-            assert_eq!(
-                load_published_run(restic, cfg, repo_arg, groups, "box1", query, None)
-                    .unwrap()
-                    .group
-                    .time,
-                "20261202T030000Z"
+            let loaded =
+                load_published_run(restic, cfg, repo_arg, groups, "box1", query, None).unwrap();
+            assert_eq!(loaded.group.time, "20261202T030000Z");
+            assert!(
+                loaded.rejected_runs.is_empty(),
+                "unexpected rejected runs for {query}: {:?}",
+                loaded.rejected_runs
             );
         }
-        for bad in ["bad", "20261203T030000Z"] {
-            assert!(load_published_run(restic, cfg, repo_arg, groups, "box1", bad, None).is_err());
-        }
+        assert!(load_published_run(restic, cfg, repo_arg, groups, "box1", "bad", None).is_err());
+        let wrong_host_err = load_published_run(
+            restic,
+            cfg,
+            repo_arg,
+            groups,
+            "box1",
+            "20261203T030000Z",
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            wrong_host_err.contains("not found for host box1"),
+            "{wrong_host_err}"
+        );
     }
 
     fn prepare_inspect_probe_fixture(root: &std::path::Path) -> (Config, String, Vec<GroupedRun>) {
@@ -960,6 +996,7 @@ exit 1
         )
         .unwrap();
         let snaps_json = r#"[
+          {"id":"p0","hostname":"box1","tags":["holo","run:20261204T030000Z","kind:config","state:pending"]},
           {"id":"c1","hostname":"box1","tags":["holo","run:20261202T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},
           {"id":"c2","hostname":"other","tags":["holo","run:20261203T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}
         ]"#;

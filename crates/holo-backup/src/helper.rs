@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -277,7 +277,7 @@ impl<'a> Helper<'a> {
         let label = self.mask(&raw_label);
         let progress = Progress::start(&label, Total::Exact(total_bytes));
         let output = std::thread::scope(|scope| {
-            let reader = scope.spawn(|| read_progress(stdout, &progress));
+            let reader = scope.spawn(|| read_progress(stdout, |bytes| progress.set(bytes)));
             let output = ticket.wait_with_output(child);
             let _ = reader.join();
             output
@@ -786,7 +786,7 @@ fn mount_mapped(source: &Path, target: &Path, readonly: bool) -> Result<OsString
     Ok(mount)
 }
 
-fn send_json_stdin<T: serde::Serialize>(mut stdin: ChildStdin, payload: &T) -> Result<()> {
+fn send_json_stdin<T: serde::Serialize>(mut stdin: impl io::Write, payload: &T) -> Result<()> {
     let encoded = serde_json::to_vec(payload).context("encode helper payload")?;
     match stdin.write_all(&encoded) {
         Ok(()) => Ok(()),
@@ -943,11 +943,11 @@ fn parse_helper_json<T: DeserializeOwned>(output: &Output, operation: &str) -> R
     serde_json::from_str(result).context("invalid backup helper result")
 }
 
-fn read_progress(stdout: impl io::Read, progress: &Progress) {
+fn read_progress(stdout: impl io::Read, mut on_bytes: impl FnMut(u64)) {
     let reader = BufReader::new(stdout);
     for line in reader.lines().map_while(std::result::Result::ok) {
         if let Ok(bytes) = line.trim().parse::<u64>() {
-            progress.set(bytes);
+            on_bytes(bytes);
         }
     }
 }
@@ -1076,9 +1076,11 @@ mod tests {
         ));
         assert!(!helper_confirmed_pre_exchange(b"plain error\n"));
 
-        let prog = Progress::start("test", Total::Exact(100));
-        read_progress(b"not-a-num\n42\n100\n".as_slice(), &prog);
-        drop(prog);
+        let mut seen = Vec::new();
+        read_progress(b"not-a-num\n 42 \n100\n".as_slice(), |bytes| {
+            seen.push(bytes);
+        });
+        assert_eq!(seen, [42, 100]);
     }
 
     #[test]
@@ -1147,17 +1149,21 @@ mod tests {
             "/apps/plex",
             Path::new("/data/plex"),
         );
-        assert_eq!(parsed.walk_warnings, 3);
-        assert_eq!(parsed.json_errors.len(), 1);
-        assert!(parsed.diagnostics.iter().any(|d| d == "fatal exit"));
-        assert!(!parsed.diagnostics.iter().any(|d| d.trim().is_empty()));
-
-        let text = restic_helper_error_text(stderr.as_bytes());
-        assert!(
-            text.contains("read fail")
-                && text.contains("fatal exit")
-                && !text.contains("walk-warnings"),
-            "{text}"
+        assert_eq!(
+            (
+                parsed.walk_warnings,
+                parsed.json_errors.len(),
+                parsed.diagnostics.iter().any(|d| d == "fatal exit"),
+                !parsed.diagnostics.iter().any(|d| d.trim().is_empty()),
+                restic_helper_error_text(stderr.as_bytes()).as_str(),
+            ),
+            (
+                3,
+                1,
+                true,
+                true,
+                "read fail\nfatal exit\n/apps/plex/pw-hide"
+            )
         );
 
         let err_255 = check_restic_helper_failure(
@@ -1168,11 +1174,29 @@ mod tests {
             "pw-hide",
             "/apps/plex",
             Path::new("/data/plex"),
-        );
-        assert!(
-            err_255.to_string().contains("static release binaries"),
-            "{err_255}"
-        );
+        )
+        .to_string();
+        assert!(err_255.contains("static release binaries"), "{err_255}");
+        for (code, msg) in [
+            (1, "exec /usr/local/bin/restic: no such file or directory"),
+            (255, "exec /usr/local/bin/restic: permission denied"),
+            (255, "no such file or directory"),
+        ] {
+            let err = check_restic_helper_failure(
+                &make_out(code, msg),
+                &[],
+                &cfg,
+                None,
+                "pw-hide",
+                "/apps/plex",
+                Path::new("/data/plex"),
+            )
+            .to_string();
+            assert!(
+                !err.contains("static release binaries"),
+                "unexpected static binary hint for ({code}, {msg}): {err}"
+            );
+        }
 
         let err_diag = check_restic_helper_failure(
             &make_out(1, ""),
@@ -1185,6 +1209,18 @@ mod tests {
         )
         .to_string();
         assert!(err_diag.contains("/data/plex/******** boom"), "{err_diag}");
+    }
+
+    struct FailWriter;
+
+    impl io::Write for FailWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -1209,6 +1245,7 @@ mod tests {
         assert!(closed.wait().unwrap().success());
         let big = "x".repeat(256 * 1024);
         send_json_stdin(stdin, &big).unwrap();
+        assert!(send_json_stdin(FailWriter, &serde_json::json!({"ok": 1})).is_err());
     }
 
     #[test]
@@ -1421,11 +1458,31 @@ exit 1
             temp_dir: bak,
             restic: &restic,
         };
+        let cmd_cached = helper
+            .restic_backup_command("h-cache", "/apps/plex", &req, false)
+            .unwrap();
+        let cmd_nocache = helper
+            .restic_backup_command("h-nocache", "/apps/plex", &req, true)
+            .unwrap();
+        let has_cache_mount = |cmd: &Command| {
+            cmd.get_args().any(|arg| {
+                arg.to_string_lossy()
+                    .contains(&format!("target={CONTAINER_CACHE}"))
+            })
+        };
         let out = helper.restic_backup(&req).unwrap();
-        assert_eq!((out.result.exit_code, out.walk_warnings), (0, 2));
         std::fs::write(bak.join("backup-incomplete"), "").unwrap();
         let inc = helper.restic_backup(&req).unwrap();
-        assert_eq!(inc.result.exit_code, EXIT_INCOMPLETE_BACKUP);
+        assert_eq!(
+            (
+                has_cache_mount(&cmd_cached),
+                has_cache_mount(&cmd_nocache),
+                out.result.exit_code,
+                out.walk_warnings,
+                inc.result.exit_code,
+            ),
+            (true, false, 0, 2, EXIT_INCOMPLETE_BACKUP)
+        );
 
         let restore_req = ResticRestoreRequest {
             data_dir: data,
