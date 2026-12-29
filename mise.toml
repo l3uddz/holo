@@ -11,20 +11,29 @@ restic = "0.20.0"
 taplo = "0.10.0"
 typos = "1.52.2"
 
+# Install the pinned toolchain once. On a fresh runner, parallel rustup
+# installs otherwise race to rename the same component downloads.
+[tasks."rust:setup"]
+hide = true
+run = "rustc --version"
+
 [tasks.fmt]
 description = "Format Rust (rustfmt) and TOML (taplo) files"
 run = ["cargo fmt --all", "taplo fmt"]
 
 [tasks."fmt:check"]
 description = "Check Rust and TOML formatting"
+depends = ["rust:setup"]
 run = ["cargo fmt --all --check", "taplo fmt --check"]
 
 [tasks.lint]
 description = "Run clippy with warnings as errors"
+depends = ["rust:setup"]
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
 [tasks.test]
 description = "Run all tests including property tests"
+depends = ["rust:setup"]
 run = "cargo test --workspace --locked"
 
 [tasks.proptest]
@@ -52,6 +61,7 @@ run = "cargo test -p holo --test docker_real --locked -- --ignored --test-thread
 
 [tasks.doc]
 description = "Build docs with warnings as errors"
+depends = ["rust:setup"]
 env = { RUSTDOCFLAGS = "-D warnings" }
 run = "cargo doc --workspace --no-deps --locked"
 
@@ -72,6 +82,7 @@ done
 
 [tasks.deny]
 description = "Check advisories, licenses, bans and sources"
+depends = ["rust:setup"]
 run = "cargo deny check"
 
 [tasks.typos]
@@ -106,6 +117,7 @@ depends = ["check", "test", "deny", "msrv", "build-musl"]
 
 [tasks.build-musl]
 description = "Check the static musl build of the release target"
+depends = ["rust:setup"]
 # ring compiles C code, which needs x86_64-linux-musl-gcc from musl-tools.
 run = '''
 set -eu
