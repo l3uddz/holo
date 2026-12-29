@@ -1,4 +1,5 @@
 [toolchain]
-channel = "stable"
+# Keep local and CI checks on the same rustc, Clippy and rustfmt.
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
