@@ -625,7 +625,9 @@ fn collect_diagnostic_spans(text: &str, spans: &mut Vec<RedactionSpan>) {
         if let Some(span) = span {
             spans.push(span);
         }
-        skip_until = next_i;
+        if let Some(next_i) = next_i {
+            skip_until = next_i;
+        }
     }
 }
 
@@ -635,44 +637,23 @@ fn earliest_diagnostic_span(
     line_starts: &[usize],
     index: usize,
     line: &str,
-) -> (Option<RedactionSpan>, usize) {
+) -> (Option<RedactionSpan>, Option<usize>) {
     let lower = line.to_ascii_lowercase();
-    let mut best: Option<(usize, RedactionSpan, usize)> = None;
-    let mut consider = |candidate: Option<(usize, RedactionSpan, usize)>| {
-        if let Some((trigger_pos, span, next_index)) = candidate
-            && best
-                .as_ref()
-                .is_none_or(|(best_pos, _, _)| trigger_pos < *best_pos)
-        {
-            best = Some((trigger_pos, span, next_index));
-        }
-    };
-    consider(rclone_init_diagnostic_span(
-        full_text,
-        chunks,
-        line_starts,
-        index,
-        line,
-        &lower,
-    ));
-    consider(rclone_multiline_item_span(
-        full_text,
-        chunks,
-        line_starts,
-        index,
-        line,
-        &lower,
-    ));
-    consider(inline_diagnostic_span(
-        full_text,
-        line_starts[index],
-        line,
-        &lower,
-        index + 1,
-    ));
-    match best {
+    let candidates = [
+        rclone_init_diagnostic_span(full_text, chunks, line_starts, index, line, &lower)
+            .map(|(pos, span, next_i)| (pos, span, Some(next_i))),
+        rclone_multiline_item_span(full_text, chunks, line_starts, index, line, &lower)
+            .map(|(pos, span, next_i)| (pos, span, Some(next_i))),
+        inline_diagnostic_span(full_text, line_starts[index], line, &lower)
+            .map(|(pos, span)| (pos, span, None)),
+    ];
+    match candidates
+        .into_iter()
+        .flatten()
+        .min_by_key(|(trigger_pos, _, _)| *trigger_pos)
+    {
         Some((_, span, next_i)) => (Some(span), next_i),
-        None => (None, index + 1),
+        None => (None, None),
     }
 }
 
@@ -719,8 +700,7 @@ fn inline_diagnostic_span(
     line_start: usize,
     line: &str,
     lower: &str,
-    next_index: usize,
-) -> Option<(usize, RedactionSpan, usize)> {
+) -> Option<(usize, RedactionSpan)> {
     let line_end = line_start + line.len();
     let colon_match = [
         "could not parse line:",
@@ -739,10 +719,9 @@ fn inline_diagnostic_span(
                 end,
                 replacement: " <redacted>",
             },
-            next_index,
         ))
     })
-    .min_by_key(|(pos, _, _)| *pos);
+    .min_by_key(|(pos, _)| *pos);
     let parse_match = ["parse \"", "parse \\\""]
         .iter()
         .filter_map(|&needle| {
@@ -754,14 +733,13 @@ fn inline_diagnostic_span(
                     end: trim_trailing_hint_and_wrapper(full_text, line_start + idx, line_end),
                     replacement: "parse <url redacted>",
                 },
-                next_index,
             ))
         })
-        .min_by_key(|(pos, _, _)| *pos);
+        .min_by_key(|(pos, _)| *pos);
     [colon_match, parse_match]
         .into_iter()
         .flatten()
-        .min_by_key(|(pos, _, _)| *pos)
+        .min_by_key(|(pos, _)| *pos)
 }
 
 const VERBOSE_HINT_SUFFIX: &str = "; run with -v to see every restic message";
@@ -1289,7 +1267,7 @@ impl Restic {
         }
         match Self::run_captured(&mut cmd, Some(interrupt), None) {
             Ok(output) => self.report_cleanup_cache_output(config, &output),
-            Err(err) if err.is::<Cancelled>() || interrupt.cancelled() => {
+            Err(_) if interrupt.cancelled() => {
                 debug!("restic cache cleanup cancelled by signal");
             }
             Err(err) => warn!(
@@ -2783,13 +2761,10 @@ fn collect_fffd_ancestor_dirs(
         }
         let mut cur = node.path.as_str();
         while let Some((parent, _)) = cur.rsplit_once('/') {
-            if parent.len() < root.len() {
+            if !parent.starts_with(prefix) {
                 break;
             }
             dirs.insert(parent.to_owned());
-            if parent == root {
-                break;
-            }
             cur = parent;
         }
     }
@@ -4102,5 +4077,1648 @@ mod tests {
             format!("{err:#}"),
             "invalid UTF-8 boundary in restic hex escape"
         );
+    }
+
+    #[test]
+    fn snapshot_canonical_id_and_dir_ownership_helpers_cover_boundaries() {
+        let with_orig = Snapshot {
+            id: "new-id".to_owned(),
+            original: Some("orig-id".to_owned()),
+            hostname: "h".to_owned(),
+            tags: Vec::new(),
+            summary: None,
+        };
+        let without_orig = Snapshot {
+            original: None,
+            ..with_orig.clone()
+        };
+        assert_eq!(
+            (with_orig.canonical_id(), without_orig.canonical_id()),
+            ("orig-id", "new-id")
+        );
+
+        let tmp = crate::test_support::clean_tempdir();
+        let real_dir = tmp.path().join("owned");
+        fs::create_dir(&real_dir).unwrap();
+        let regular_file = tmp.path().join("file");
+        fs::write(&regular_file, "x").unwrap();
+        assert_eq!(
+            (
+                is_owned_dir(&real_dir),
+                is_owned_dir(Path::new("relative-dir")),
+                is_owned_dir(&regular_file),
+                is_owned_real_dir(&real_dir),
+                is_owned_real_dir(&regular_file),
+            ),
+            (true, false, false, true, false)
+        );
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_raises_preserves_sticky_and_surfaces_create_errors() {
+        let tmp = crate::test_support::clean_tempdir();
+        let nested = tmp.path().join("a/b");
+        ensure_private_dir(&nested).unwrap();
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let tight = tmp.path().join("tight");
+        fs::create_dir(&tight).unwrap();
+        fs::set_permissions(&tight, fs::Permissions::from_mode(0o500)).unwrap();
+        ensure_private_dir(&tight).unwrap();
+        assert_eq!(
+            fs::metadata(&tight).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Sticky bit 0o1700 satisfies owner-only rwx and must stay intact.
+        let sticky = tmp.path().join("sticky");
+        fs::create_dir(&sticky).unwrap();
+        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1700)).unwrap();
+        ensure_private_dir(&sticky).unwrap();
+        assert_eq!(
+            fs::metadata(&sticky).unwrap().permissions().mode() & 0o7777,
+            0o1700
+        );
+
+        let too_long = tmp.path().join("x".repeat(256));
+        let err = format!("{:#}", ensure_private_dir(&too_long).unwrap_err());
+        assert!(err.contains("create "), "{err}");
+    }
+
+    fn make_test_elf(class: u8, endian: u8, phentsize: u16, phnum: u16, p_type: u32) -> Vec<u8> {
+        let little = endian == 1;
+        let put16 = |buf: &mut [u8], val: u16| {
+            let bytes = if little {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            };
+            buf.copy_from_slice(&bytes);
+        };
+        let put32 = |buf: &mut [u8], val: u32| {
+            let bytes = if little {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            };
+            buf.copy_from_slice(&bytes);
+        };
+        let put64 = |buf: &mut [u8], val: u64| {
+            let bytes = if little {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            };
+            buf.copy_from_slice(&bytes);
+        };
+        let phoff = 64usize;
+        let extra = usize::from(phentsize) * usize::from(phnum);
+        let mut buf = vec![0u8; phoff + extra];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = class;
+        buf[5] = endian;
+        if class == 2 {
+            put64(&mut buf[32..40], 64);
+            put16(&mut buf[54..56], phentsize);
+            put16(&mut buf[56..58], phnum);
+        } else {
+            put32(&mut buf[28..32], 64);
+            put16(&mut buf[42..44], phentsize);
+            put16(&mut buf[44..46], phnum);
+        }
+        if phnum > 0 && phentsize >= 4 {
+            put32(&mut buf[phoff..phoff + 4], p_type);
+        }
+        buf
+    }
+
+    #[test]
+    fn elf_checker_handles_32bit_big_endian_and_degenerate_phdrs() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_ELF_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_elf_probe_assertions();
+            return;
+        }
+        run_isolated_restic_probe(
+            "restic::tests::elf_checker_handles_32bit_big_endian_and_degenerate_phdrs",
+            PROBE_ENV,
+        );
+        #[cfg(debug_assertions)]
+        {
+            let tmp = crate::test_support::clean_tempdir();
+            let dyn_path = tmp.path().join("dyn");
+            fs::write(&dyn_path, make_test_elf(2, 1, 56, 1, 3)).unwrap();
+            let exe = env::current_exe().unwrap();
+            let ok_out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "restic::tests::elf_checker_debug_override_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(
+                    "HOLO_TEST_RESTIC_ELF_DEBUG_OVERRIDE",
+                    crate::test_support::probe_token(),
+                )
+                .env("HOLO_TEST_ALLOW_DYNAMIC_HELPER", "1")
+                .env("HOLO_TEST_ELF_PATH", &dyn_path)
+                .env("HOLO_TEST_EXPECT_OK", "1")
+                .output()
+                .unwrap();
+            assert!(
+                ok_out.status.success()
+                    && String::from_utf8_lossy(&ok_out.stdout).contains("1 passed")
+            );
+            let err_out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "restic::tests::elf_checker_debug_override_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(
+                    "HOLO_TEST_RESTIC_ELF_DEBUG_OVERRIDE",
+                    crate::test_support::probe_token(),
+                )
+                .env("HOLO_TEST_ALLOW_DYNAMIC_HELPER", "0")
+                .env("HOLO_TEST_ELF_PATH", &dyn_path)
+                .env("HOLO_TEST_EXPECT_OK", "0")
+                .output()
+                .unwrap();
+            assert!(
+                err_out.status.success()
+                    && String::from_utf8_lossy(&err_out.stdout).contains("1 passed")
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn elf_checker_debug_override_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_RESTIC_ELF_DEBUG_OVERRIDE") {
+            return;
+        }
+        let path = PathBuf::from(env::var_os("HOLO_TEST_ELF_PATH").unwrap());
+        let expect_ok = env::var_os("HOLO_TEST_EXPECT_OK").as_deref() == Some(OsStr::new("1"));
+        assert_eq!(ensure_static_elf(&path, "restic").is_ok(), expect_ok);
+    }
+
+    fn run_elf_probe_assertions() {
+        let tmp = crate::test_support::clean_tempdir();
+        let cases = [
+            ("elf32-le-static", make_test_elf(1, 1, 32, 1, 1), true),
+            ("elf32-le-dyn", make_test_elf(1, 1, 32, 1, 3), false),
+            ("elf64-be-static", make_test_elf(2, 2, 56, 1, 1), true),
+            ("elf64-be-dyn", make_test_elf(2, 2, 56, 1, 3), false),
+            ("no-phdrs", make_test_elf(2, 1, 56, 0, 3), true),
+            ("short-phentsize", make_test_elf(2, 1, 3, 1, 3), true),
+            ("exact4-phentsize-dyn", make_test_elf(2, 1, 4, 1, 3), false),
+        ];
+        for (name, bytes, expect_ok) in cases {
+            let path = tmp.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                ensure_static_elf(&path, "restic").is_ok(),
+                expect_ok,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_password_prefers_holo_env_and_skips_empty_values() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_PW_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_resolve_password_case(&env::var("HOLO_TEST_PW_MODE").unwrap());
+            return;
+        }
+        for (mode, env_pw) in [
+            ("from-file", "env-pw"),
+            ("empty-file", "env-pw"),
+            ("empty-env", ""),
+        ] {
+            let exe = env::current_exe().unwrap();
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "restic::tests::resolve_password_prefers_holo_env_and_skips_empty_values",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(PROBE_ENV, crate::test_support::probe_token())
+                .env("HOLO_TEST_PW_MODE", mode)
+                .env("RESTIC_PASSWORD", env_pw)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{mode} failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn run_resolve_password_case(mode: &str) {
+        let tmp = crate::test_support::clean_tempdir();
+        match mode {
+            "from-file" => {
+                fs::write(
+                    tmp.path().join("env.toml"),
+                    "RESTIC_PASSWORD = \"file-pw\"\n",
+                )
+                .unwrap();
+                let cfg = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+                assert_eq!(resolve_password(&cfg).unwrap(), "file-pw");
+            }
+            "empty-file" => {
+                fs::write(tmp.path().join("env.toml"), "RESTIC_PASSWORD = \"\"\n").unwrap();
+                let cfg = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+                assert_eq!(resolve_password(&cfg).unwrap(), "env-pw");
+                assert_eq!(
+                    sanitize(&cfg, None, "", "leak env-pw here"),
+                    "leak ******** here"
+                );
+            }
+            _ => {
+                let cfg = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+                assert!(resolve_password(&cfg).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn derived_url_secret_variants_and_span_merges_cover_boundaries() {
+        let url_cases: &[(&str, &[&str])] = &[
+            ("plain-secret", &[]),
+            ("https://example.com/p", &[]),
+            ("HTTPS://example.com/p", &["https://example.com/p"]),
+            ("https://user:pw@Example.COM/p", &["https://example.com/p"]),
+            (
+                "HTTPS://Example.COM",
+                &["https://example.com", "https://example.com"],
+            ),
+        ];
+        for &(input, expected) in url_cases {
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(derived_url_secret_variants(input), expected_vec, "{input}");
+        }
+        assert_redaction_span_merges();
+    }
+
+    fn assert_redaction_span_merges() {
+        let span = |start, end, replacement| RedactionSpan {
+            start,
+            end,
+            replacement,
+        };
+        let cases = [
+            (vec![span(2, 2, "X")], "012345"),
+            (vec![span(0, 3, "A"), span(3, 6, "B")], "AB"),
+            (vec![span(0, 6, "OUT"), span(2, 6, "IN")], "OUT"),
+            (vec![span(0, 6, "OUT"), span(2, 4, "********")], "********"),
+            (vec![span(0, 6, "********"), span(2, 4, "IN")], "********"),
+            (vec![span(0, 4, "A"), span(2, 6, "B")], "********"),
+        ];
+        for (spans, expected) in cases {
+            assert_eq!(apply_redaction_spans("012345", spans), expected);
+        }
+        let mut empty_userinfo = Vec::new();
+        push_url_body_spans(8, "@host", &mut empty_userinfo);
+        assert_eq!(empty_userinfo.len(), 0);
+    }
+
+    #[test]
+    fn diagnostic_redaction_offsets_triggers_and_url_delimiters_hold() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_TRIGGERS_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_trigger_redaction_assertions();
+            run_url_delimiter_and_continuation_assertions();
+            return;
+        }
+        run_isolated_restic_probe(
+            "restic::tests::diagnostic_redaction_offsets_triggers_and_url_delimiters_hold",
+            PROBE_ENV,
+        );
+    }
+
+    fn run_trigger_redaction_assertions() {
+        let tmp = crate::test_support::clean_tempdir();
+        let cfg = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let cases = [
+            (
+                "hdr\nxx could not parse line: RAW1",
+                "hdr\nxx could not parse line: <redacted>",
+            ),
+            (
+                "hdr\nxx couldn't parse config item \"k\" = \"RAW2\"",
+                "hdr\nxx couldn't parse config item (redacted)",
+            ),
+            (
+                "hdr\nxx couldn't parse config item (redacted)",
+                "hdr\nxx couldn't parse config item (redacted)",
+            ),
+            (
+                "01234567890123456789\nxxx failed to load config file \"/c\": bad RAW3; run with -v to see every restic message",
+                "01234567890123456789\nxxx failed to load config file \"/c\": invalid configuration (content redacted); run with -v to see every restic message",
+            ),
+            (
+                "01234567890123456789\nxxx failed to create file system for \"r\": unknown RAW4; run with -v to see every restic message",
+                "01234567890123456789\nxxx failed to create file system for \"r\": remote initialization failed (details redacted; run `rclone lsd` to diagnose); run with -v to see every restic message",
+            ),
+            (
+                "hdr\nxx failed to parse sas url: RAW5",
+                "hdr\nxx failed to parse sas url: <redacted>",
+            ),
+            (
+                "hdr\nxx failed to parse sas url: <redacted>",
+                "hdr\nxx failed to parse sas url: <redacted>",
+            ),
+            (
+                "hdr\nxx failed to get bearer token using \"/bin/t\": RAW6",
+                "hdr\nxx failed to get bearer token using configured command (output redacted)",
+            ),
+            (
+                "hdr\nxx authorization: Bearer RAW7",
+                "hdr\nxx authorization: <redacted>",
+            ),
+            (
+                "01234567890123456789\nxxx parse \"https://u:p@h/RAW8\"; run with -v to see every restic message",
+                "01234567890123456789\nxxx parse <url redacted>; run with -v to see every restic message",
+            ),
+            (
+                "hdr\nxx parse \\\"https://u:p@h/RAW9\\\"",
+                "hdr\nxx parse <url redacted>",
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(sanitize(&cfg, None, "", raw), expected, "{raw}");
+        }
+        assert_eq!(
+            strip_quoted_for_classification("a \"in \\\"still\" connection refused"),
+            "a  connection refused"
+        );
+        assert_eq!(
+            (
+                is_safe_rclone_config_reason("config file is encrypted"),
+                is_safe_rclone_config_reason("open /c: no such file or directory"),
+                is_safe_rclone_config_reason("open /c: is a directory"),
+                is_safe_rclone_config_reason("open /c: permission denied"),
+                is_safe_rclone_config_reason("bad syntax"),
+            ),
+            (true, true, true, true, false)
+        );
+    }
+
+    fn run_url_delimiter_and_continuation_assertions() {
+        let tmp = crate::test_support::clean_tempdir();
+        let cfg = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        let url_cases = [
+            ("https://@host/path", "https://@host/<redacted>"),
+            ("https://host?tok=1", "https://host?<redacted>"),
+            ("https://host#frag", "https://host#<redacted>"),
+            (
+                "'https://u:p@host/sec' tail",
+                "'https://***@host/<redacted>' tail",
+            ),
+            (
+                "<https://u:p@host/sec> tail",
+                "<https://***@host/<redacted>> tail",
+            ),
+            (
+                "\"https://u:p@host/a\\\"b\" tail",
+                "\"https://***@host/<redacted>\" tail",
+            ),
+            (
+                "\\\"https://u:p@host/sec\\\" tail",
+                "\\\"https://***@host/<redacted>\\\" tail",
+            ),
+            (
+                "https://u:p@host/sec tail",
+                "https://***@host/<redacted> tail",
+            ),
+            // Earliest trigger wins when inline precedes multiline on the same line.
+            (
+                "authorization: RAW couldn't parse config item \"k\"",
+                "authorization: <redacted>",
+            ),
+        ];
+        for (raw, expected) in url_cases {
+            assert_eq!(sanitize(&cfg, None, "", raw), expected, "{raw}");
+        }
+
+        let chunks = ["a\n", "err\n", "more\n", "Fatal: stop\n"];
+        let starts = [0, 2, 6, 11];
+        assert_eq!(rclone_continuation_end(&chunks, &starts, 1, "err"), (10, 3));
+        let json_chunks = ["a\n", "err\n", "{\"k\":1}\n"];
+        let json_starts = [0, 2, 6];
+        assert_eq!(
+            rclone_continuation_end(&json_chunks, &json_starts, 1, "err"),
+            (5, 2)
+        );
+    }
+
+    #[test]
+    fn stream_restore_backup_ls_and_error_formatters_cover_branches() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_STREAM_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_stream_and_error_assertions();
+            return;
+        }
+        run_isolated_restic_probe(
+            "restic::tests::stream_restore_backup_ls_and_error_formatters_cover_branches",
+            PROBE_ENV,
+        );
+    }
+
+    fn run_stream_and_error_assertions() {
+        let seeded_stream = concat!(
+            r#"{"holo_event":"phase","phase":"seed"}"#,
+            "\n",
+            r#"{"holo_event":"seed_progress","seeded_bytes":20}"#,
+            "\n",
+            r#"{"holo_event":"phase","phase":"check"}"#,
+            "\n",
+            r#"{"holo_event":"seed_progress","seeded_bytes":99}"#,
+            "\n",
+            r#"{"message_type":"summary","total_bytes":5,"bytes_restored":5}"#,
+            "\n",
+            r#"{"holo_event":"space_ok","estimated_bytes":10,"reserve_bytes":5,"free_bytes":100}"#,
+            "\n",
+            r#"{"holo_event":"phase","phase":"restore"}"#,
+            "\n",
+            r#"{"message_type":"status","total_bytes":0,"bytes_restored":10}"#,
+            "\n",
+            r#"{"message_type":"summary","total_bytes":10,"bytes_restored":10}"#,
+            "\n",
+        );
+        let (seeded_res, logs) = crate::test_support::capture_logs(|| {
+            stream_restore_json(seeded_stream.as_bytes(), "plex", true)
+        });
+        assert_eq!(seeded_res.summary.unwrap().bytes_restored, 10);
+        assert!(
+            logs.contains("seeding unchanged files")
+                && logs.contains("checking space needed")
+                && logs.contains("verifying seeded files")
+                && logs.contains("restoring changed files")
+                && logs.contains("space check passed"),
+            "{logs}"
+        );
+
+        let check_only = concat!(
+            r#"{"holo_event":"phase","phase":"check"}"#,
+            "\n",
+            r#"{"holo_event":"seed_progress","seeded_bytes":99}"#,
+            "\n",
+            r#"{"message_type":"summary","total_bytes":5,"bytes_restored":5}"#,
+            "\n",
+        );
+        let mut check_events = Vec::new();
+        let check_res =
+            stream_restore_json_with(check_only.as_bytes(), true, |ev| check_events.push(ev));
+        assert!(check_res.summary.is_none());
+        assert_eq!(
+            check_events,
+            vec![RestoreStreamEvent::StartPhase(RestoreMeterPhase::Check)]
+        );
+
+        let unseeded = concat!(
+            r#"{"holo_event":"phase","phase":"restore"}"#,
+            "\n",
+            r#"{"message_type":"status","total_bytes":0,"bytes_restored":5}"#,
+            "\n",
+        );
+        let mut unseeded_events = Vec::new();
+        let _ = stream_restore_json_with(unseeded.as_bytes(), false, |ev| unseeded_events.push(ev));
+        assert_eq!(
+            unseeded_events,
+            vec![
+                RestoreStreamEvent::StartPhase(RestoreMeterPhase::Restore),
+                RestoreStreamEvent::Update {
+                    phase: RestoreMeterPhase::Restore,
+                    total: Total::Unknown,
+                    done: 5,
+                },
+            ]
+        );
+        run_backup_and_primary_error_assertions();
+    }
+
+    fn run_backup_and_primary_error_assertions() {
+        let backup_stream = concat!(
+            r#"{"message_type":"status","seconds_remaining":5,"total_bytes":0,"bytes_done":1}"#,
+            "\n",
+            r#"{"message_type":"error","item":"/a","error":{"message":"io boom"}}"#,
+            "\n",
+        );
+        let mut totals = Vec::new();
+        let parsed = stream_backup_json_with(backup_stream.as_bytes(), |t, _| totals.push(t));
+        assert_eq!((totals, parsed.errors.len()), (vec![Total::Unknown], 1));
+        assert_eq!(
+            (
+                parse_json_stderr_line(r#"{"message_type":"exit_error","message":"boom"}"#),
+                parse_json_stderr_line(r#"{"message_type":"status"}"#),
+            ),
+            (
+                Some(JsonStderrLine::ExitError {
+                    message: "boom".to_owned(),
+                }),
+                Some(JsonStderrLine::Other),
+            )
+        );
+        let ls_out = concat!(
+            "\n",
+            r#"{"message_type":"snapshot","id":"s1"}"#,
+            "\n",
+            r#"{"message_type":"node","path":"/apps/p","type":"dir","size":0}"#,
+            "\n",
+        );
+        let nodes = parse_ls_json(ls_out.as_bytes()).unwrap();
+        assert_eq!(
+            (
+                nodes.len(),
+                nodes[0].path.as_str(),
+                read_all_pipe(Some(&b"abc"[..])).unwrap(),
+                read_all_pipe(None::<&[u8]>).unwrap(),
+            ),
+            (1, "/apps/p", b"abc".to_vec(), Vec::new())
+        );
+        assert_primary_error_and_verbose_logging();
+        assert_select_primary_line_cases();
+    }
+
+    fn assert_primary_error_and_verbose_logging() {
+        let tmp = crate::test_support::clean_tempdir();
+        let cfg = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        assert_eq!(
+            (
+                format_primary_error(&cfg, "pw", b"only one pw\n", b"", false),
+                format_primary_error(&cfg, "pw", b"", b"first\nlast pw\n\n", false),
+                format_primary_error(
+                    &cfg,
+                    "pw",
+                    br#"{"message_type":"exit_error","message":"bad\n\n"}"#,
+                    b"",
+                    false,
+                ),
+                primary_error(&cfg, "pw", b"plain pw\n", b""),
+            ),
+            (
+                "only one ********".to_owned(),
+                "last ********".to_owned(),
+                "bad".to_owned(),
+                "plain ********".to_owned(),
+            )
+        );
+        let ((), debug_logs) = crate::test_support::capture_logs(|| {
+            log_verbose_lines(&cfg, "pw", b"  \nline1 pw\n\nline2\n");
+        });
+        assert_eq!(debug_logs, "line1 ********\nline2");
+        let no_debug =
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+                log_verbose_lines(&cfg, "pw", b"line1\n");
+                tracing::enabled!(tracing::Level::DEBUG)
+            });
+        assert!(!no_debug);
+    }
+
+    fn assert_select_primary_line_cases() {
+        let pick = |items: &[&str]| {
+            let owned: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
+            select_primary_line(&owned).to_owned()
+        };
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["rclone: NOTICE: error ok", "plain detail", "plain error"],
+                "plain error",
+            ),
+            (
+                &["rclone: NOTICE x", "plain detail", "plain critical"],
+                "plain critical",
+            ),
+            (
+                &["rclone: INFO: failed ok", "plain detail", "plain failed"],
+                "plain failed",
+            ),
+            (
+                &["rclone: INFO x", "plain detail", "plain fatal"],
+                "plain fatal",
+            ),
+            (&["rclone: DEBUG: fatal ok", "plain detail"], "plain detail"),
+            (&["rclone: DEBUG x", "plain detail"], "plain detail"),
+            (
+                &["rclone: INFO: first", "rclone: DEBUG: second"],
+                "rclone: INFO: first",
+            ),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(pick(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn fffd_helpers_and_single_worker_parallel_path_work() {
+        let nodes = vec![
+            LsNode {
+                path: "/apps/other/x\u{FFFD}".into(),
+                kind: "file".into(),
+                size: 1,
+            },
+            LsNode {
+                path: "/apps/plex/clean/f".into(),
+                kind: "file".into(),
+                size: 1,
+            },
+            LsNode {
+                path: "/apps/plex/d\u{FFFD}".into(),
+                kind: "dir".into(),
+                size: 0,
+            },
+            LsNode {
+                path: "/apps/plex/a/b/c\u{FFFD}".into(),
+                kind: "file".into(),
+                size: 2,
+            },
+        ];
+        let indexed = index_lossy_children("/apps/plex/", &nodes);
+        assert!(!indexed.contains_key("/apps/other"));
+        assert_eq!(indexed.get("/apps/plex/clean").unwrap().len(), 1);
+
+        let dirs = collect_fffd_ancestor_dirs("/apps/plex", "/apps/plex/", &nodes);
+        let expected: std::collections::BTreeSet<String> = [
+            "/apps/plex",
+            "/apps/plex/d\u{FFFD}",
+            "/apps/plex/a",
+            "/apps/plex/a/b",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(dirs, expected);
+
+        let caller = std::thread::current().id();
+        run_bounded_parallel(
+            &[1usize],
+            4,
+            || false,
+            |_| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(())
+            },
+        )
+        .unwrap();
+        run_bounded_parallel(
+            &[1usize, 2],
+            1,
+            || false,
+            |_| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn find_binary_mise_shim_and_check_version_resolve_correctly() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_FIND_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_find_binary_and_version_assertions();
+            return;
+        }
+        run_isolated_restic_probe(
+            "restic::tests::find_binary_mise_shim_and_check_version_resolve_correctly",
+            PROBE_ENV,
+        );
+    }
+
+    fn run_find_binary_and_version_assertions() {
+        use std::os::unix::fs::symlink;
+
+        let exec = crate::test_support::exec_tempdir();
+        let dir_only = exec.path().join("d1");
+        let non_exec = exec.path().join("d2");
+        let real_bin = exec.path().join("d3");
+        fs::create_dir_all(dir_only.join("restic")).unwrap();
+        fs::create_dir_all(&non_exec).unwrap();
+        fs::write(non_exec.join("restic"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(non_exec.join("restic"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::create_dir_all(&real_bin).unwrap();
+        let restic_ok = real_bin.join("restic");
+        crate::test_support::write_exec_script(
+            &restic_ok,
+            "#!/bin/sh\nprintf 'restic 2.3.4 compiled\\n'\n",
+        );
+        let restic_old = real_bin.join("restic-old");
+        crate::test_support::write_exec_script(
+            &restic_old,
+            "#!/bin/sh\nprintf 'restic 0.17.9\\n'\n",
+        );
+        let restic_fail = real_bin.join("restic-fail");
+        crate::test_support::write_exec_script(&restic_fail, "#!/bin/sh\nexit 1\n");
+
+        // check_version accepts >= 0.18.0 (with and without CancelHandle) and rejects old/failed.
+        let handle = CancelHandle::new();
+        assert_eq!(check_version(&restic_ok, None).unwrap(), (2, 3, 4));
+        assert_eq!(check_version(&restic_ok, Some(&handle)).unwrap(), (2, 3, 4));
+        assert!(check_version(&restic_old, None).is_err());
+        assert!(check_version(&restic_fail, None).is_err());
+
+        // unwrap_mise_shim resolves both `/mise/shims/restic` (setting MISE_DATA_DIR) and symlink to `mise`.
+        let mise_root = exec.path().join("mise");
+        let shims = mise_root.join("shims");
+        let mise_bin_dir = exec.path().join("mise-bin");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&mise_bin_dir).unwrap();
+        let shim_restic = shims.join("restic");
+        crate::test_support::write_exec_script(&shim_restic, "#!/bin/sh\nexit 99\n");
+        let fake_mise = mise_bin_dir.join("mise");
+        crate::test_support::write_exec_script(
+            &fake_mise,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = which ] && [ \"$2\" = restic ]; then\n\
+                   if [ -n \"$REQUIRE_DATA_DIR\" ] && [ \"$MISE_DATA_DIR\" != \"{}\" ]; then exit 2; fi\n\
+                   printf '%s\\n' '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+                mise_root.display(),
+                restic_ok.display()
+            ),
+        );
+        let symlink_dir = exec.path().join("sym");
+        fs::create_dir_all(&symlink_dir).unwrap();
+        let sym_restic = symlink_dir.join("restic");
+        symlink(&fake_mise, &sym_restic).unwrap();
+
+        let exe = env::current_exe().unwrap();
+        for (path_val, require_data, expect) in [
+            (
+                format!(
+                    "{}:{}:{}",
+                    dir_only.display(),
+                    non_exec.display(),
+                    real_bin.display()
+                ),
+                "",
+                restic_ok.canonicalize().unwrap(),
+            ),
+            (
+                format!("{}:{}", shims.display(), mise_bin_dir.display()),
+                "1",
+                restic_ok.canonicalize().unwrap(),
+            ),
+            (
+                format!("{}:{}", symlink_dir.display(), mise_bin_dir.display()),
+                "",
+                restic_ok.canonicalize().unwrap(),
+            ),
+        ] {
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "restic::tests::find_binary_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(
+                    "HOLO_TEST_FIND_BIN_CHILD",
+                    crate::test_support::probe_token(),
+                )
+                .env("PATH", &path_val)
+                .env("REQUIRE_DATA_DIR", require_data)
+                .env("EXPECT_BIN", &expect)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "PATH={path_val}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn find_binary_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_FIND_BIN_CHILD") {
+            return;
+        }
+        let expected = PathBuf::from(env::var_os("EXPECT_BIN").unwrap());
+        assert_eq!(find_binary(None).unwrap(), expected);
+        let handle = CancelHandle::new();
+        assert_eq!(find_binary(Some(&handle)).unwrap(), expected);
+    }
+
+    const FAKE_RESTIC_OPS: &str = r#"#!/bin/sh
+args="$*"
+if [ -n "$FAKE_OPS_LOG" ]; then
+  printf '%s\n' "$args" >> "$FAKE_OPS_LOG"
+fi
+if [ "$1" = version ]; then
+  printf 'restic 0.18.1\n'
+  exit 0
+fi
+if [ "$1" = cache ]; then
+  case "$FAKE_CACHE_MODE" in
+    fail) printf 'cache err pw-secret\n' >&2; exit 1 ;;
+    warn) printf 'cache warn pw-secret\n' >&2; exit 0 ;;
+    slow)
+      if [ -n "$FAKE_CACHE_READY" ]; then : > "$FAKE_CACHE_READY"; fi
+      i=0
+      while [ "$i" -lt 200 ] && [ ! -f "$FAKE_CACHE_RELEASE" ]; do
+        /bin/sleep 0.01
+        i=$((i + 1))
+      done
+      exit 1 ;;
+    *) exit 0 ;;
+  esac
+fi
+# Skip global -r <repo> --password-file <pf> [--no-cache] [--quiet]
+repo=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -r) repo="$2"; shift 2 ;;
+    --password-file) shift 2 ;;
+    --no-cache|--quiet) shift ;;
+    *) break ;;
+  esac
+done
+cmd="$1"; shift
+case "$cmd" in
+  cat)
+    kind="$1"; shift
+    [ "$1" = "--no-lock" ] && shift
+    obj="$1"
+    case "$kind:$obj" in
+      config:*)
+        case "$FAKE_CAT_CONFIG" in
+          missing) exit 10 ;;
+          wrongpw) printf 'wrong pw\n' >&2; exit 12 ;;
+          locked) printf 'locked\n' >&2; exit 11 ;;
+          *) printf 'noise\n{"version":2,"id":"rid-2"}\n'; exit 0 ;;
+        esac ;;
+      tree:s1:/apps)
+        case "$FAKE_ROOT_MODE" in
+          ok) printf '{"nodes":[{"name":"plex","type":"dir"}]}\n'; exit 0 ;;
+          noapps|appsfail) printf 'tree read failed\n' >&2; exit 1 ;;
+        esac ;;
+      tree:s1:/)
+        if [ "$FAKE_ROOT_MODE" = noapps ]; then
+          printf '{"nodes":[{"name":"other","type":"dir"}]}\n'
+        else
+          printf '{"nodes":[{"name":"apps","type":"dir"}]}\n'
+        fi
+        exit 0 ;;
+      tree:s-fffd:/apps/plex)
+        printf 'noise\n%s\n' '{"nodes":[{"name":"bad\\xff","type":"dir","subtree":"sub-fffd"},{"name":"clean","type":"dir","subtree":"sub-clean"},{"name":"top.txt","type":"file","size":4}]}'
+        exit 0 ;;
+      blob:sub-fffd)
+        printf '%s\n' '{"nodes":[{"name":"leaf\\xfe","type":"file","size":7}]}'
+        exit 0 ;;
+    esac ;;
+  init) exit 0 ;;
+  snapshots)
+    case "$FAKE_SNAP_MODE" in
+      missing) exit 10 ;;
+      null) printf 'null\n'; exit 0 ;;
+      *) printf '[{"id":"s1","hostname":"h","tags":["holo"]}]\n'; exit 0 ;;
+    esac ;;
+  stats)
+    [ "$FAKE_STATS_MODE" = missing ] && exit 10
+    printf '{"total_size":4242}\n'; exit 0 ;;
+  dump)
+    if [ "$FAKE_DUMP_FAIL" = 1 ]; then
+      printf 'SECRET_STDOUT\n'
+      printf 'dump failed\n' >&2
+      exit 1
+    fi
+    printf 'payload-bytes'; exit 0 ;;
+  ls)
+    if [ "$FAKE_LS_MODE" = fffd ]; then
+      printf '{"message_type":"node","path":"/apps/plex","type":"dir","size":0}\n'
+      printf '{"message_type":"node","path":"/apps/plex/bad\357\277\275","type":"dir","size":0}\n'
+      printf '{"message_type":"node","path":"/apps/plex/bad\357\277\275/leaf\357\277\275","type":"file","size":7}\n'
+      printf '{"message_type":"node","path":"/apps/plex/clean","type":"dir","size":0}\n'
+      printf '{"message_type":"node","path":"/apps/plex/clean/sub","type":"dir","size":0}\n'
+      printf '{"message_type":"node","path":"/apps/plex/clean/sub/ok.txt","type":"file","size":3}\n'
+      printf '{"message_type":"node","path":"/apps/plex/top.txt","type":"file","size":4}\n'
+    elif [ "$FAKE_LS_MODE" = noroot ]; then
+      printf '{"message_type":"node","path":"/apps/other","type":"dir","size":0}\n'
+      printf '{"message_type":"node","path":"/apps/plex/a.txt","type":"file","size":5}\n'
+    else
+      printf '{"message_type":"node","path":"/apps/plex","type":"dir","size":0}\n'
+      printf '{"message_type":"node","path":"/apps/plex/a.txt","type":"file","size":5}\n'
+    fi
+    exit 0 ;;
+  backup)
+    printf '{"message_type":"summary","snapshot_id":"b1","data_added_packed":1,"total_files_processed":1,"total_bytes_processed":2}\n'
+    exit "${FAKE_BACKUP_EXIT:-0}" ;;
+  tag)
+    printf '{"message_type":"changed","old_snapshot_id":"p1","new_snapshot_id":"p2"}\n'
+    printf '{"message_type":"summary","changed_snapshots":1}\n'
+    exit 0 ;;
+  rewrite|copy|check|restore) exit 0 ;;
+  forget) printf 'forgot pw-secret\n'; exit 0 ;;
+  prune) printf 'pruned pw-secret\n'; exit 0 ;;
+  unlock)
+    [ "$FAKE_LOCK_MODE" = missing ] && exit 10
+    exit 0 ;;
+  list)
+    [ "$FAKE_LOCK_MODE" = active ] && printf 'lock-1\n'
+    exit 0 ;;
+esac
+exit 1
+"#;
+
+    #[test]
+    fn restic_runner_methods_cache_cleanup_and_tree_queries_work() {
+        const PROBE_ENV: &str = "HOLO_TEST_RESTIC_RUNNER_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_restic_runner_probe();
+            return;
+        }
+        let exec = crate::test_support::exec_tempdir();
+        let fake = exec.path().join("restic");
+        crate::test_support::write_exec_script(&fake, FAKE_RESTIC_OPS);
+        let exe = env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic::tests::restic_runner_methods_cache_cleanup_and_tree_queries_work",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .env("PATH", exec.path())
+            .env("RESTIC_PASSWORD", "pw-secret")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_restic_runner_probe() {
+        let tmp = crate::test_support::clean_tempdir();
+        let work = tmp.path().canonicalize().unwrap();
+        let cfg = Config::load_from(work.join("config.toml"), |_| None).unwrap();
+        let cache = work.join("cache");
+        ensure_private_dir(&cache).unwrap();
+        let restic = Restic::prepare(&cfg, &cache, Some("64M"), None)
+            .unwrap()
+            .with_temp_dir(work.join("tmp"));
+        ensure_private_dir(&work.join("tmp")).unwrap();
+        assert_eq!(restic.password(), "pw-secret");
+        assert_eq!(restic.cache_dir(), cache.as_path());
+        assert_eq!(restic.drive_chunk_size(), Some("64M"));
+        assert!(!restic.acquire_cache_guard().uses_no_cache());
+
+        let file_parent = work.join("not-dir");
+        fs::write(&file_parent, "x").unwrap();
+        assert!(
+            test_runner(file_parent.join("child"), None)
+                .acquire_cache_guard()
+                .uses_no_cache()
+        );
+        let pass = work.join("pass");
+        let no_cache_prep = restic.prepare_command("/repo", &pass, false).unwrap();
+        assert!(no_cache_prep.cmd.get_args().any(|a| a == "--no-cache"));
+
+        // ensure_static checks the configured binary.
+        let static_bin = work.join("static-bin");
+        fs::write(&static_bin, make_test_elf(2, 1, 56, 1, 1)).unwrap();
+        let dyn_bin = work.join("dyn-bin");
+        fs::write(&dyn_bin, make_test_elf(2, 1, 56, 1, 3)).unwrap();
+        assert!(
+            Restic::for_test(static_bin, "pw", cache.clone())
+                .ensure_static()
+                .is_ok()
+        );
+        assert!(
+            Restic::for_test(dyn_bin, "pw", cache)
+                .ensure_static()
+                .is_err()
+        );
+
+        run_restic_cache_cleanup_assertions(&restic, &cfg, &work);
+        run_restic_repo_op_assertions(&restic, &cfg, &work);
+        run_restic_tree_and_root_check_assertions(&restic, &cfg, &work);
+    }
+
+    fn run_restic_cache_cleanup_assertions(restic: &Restic, cfg: &Config, work: &Path) {
+        let ops_log = work.join("ops.log");
+        let spawn_cleanup = |mode: &str, expect_warn: &str| {
+            let exe = env::current_exe().unwrap();
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "restic::tests::cleanup_cache_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(
+                    "HOLO_TEST_CLEANUP_CACHE_CHILD",
+                    crate::test_support::probe_token(),
+                )
+                .env("HOLO_TEST_BIN", restic.bin())
+                .env("HOLO_TEST_CFG", cfg.path())
+                .env("HOLO_TEST_CACHE", restic.cache_dir())
+                .env("HOLO_TEST_TMP", work.join("tmp"))
+                .env("FAKE_OPS_LOG", &ops_log)
+                .env("FAKE_CACHE_MODE", mode)
+                .env("HOLO_TEST_EXPECT_WARN", expect_warn)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "mode={mode}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        spawn_cleanup("ok", "");
+        spawn_cleanup("warn", "cache cleanup warning: cache warn ********");
+        spawn_cleanup("fail", "cache cleanup failed");
+        spawn_cleanup("badbin", "restic cache cleanup failed:");
+        spawn_cleanup("cancel-mid", "");
+        spawn_cleanup("skip-nocache", "");
+        spawn_cleanup("skip-cancelled", "");
+        spawn_cleanup("skip-missing-dir", "");
+        let excl_lock = FileLock::try_exclusive(&restic.cache_dir().join(CACHE_LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        spawn_cleanup("ok", "");
+        drop(excl_lock);
+        let logged = fs::read_to_string(&ops_log).unwrap();
+        assert_eq!(
+            logged
+                .lines()
+                .filter(|l| *l == "cache --cleanup --no-size")
+                .count(),
+            4
+        );
+
+        // with_prepared_temp_dir creates $XDG_CACHE_HOME/holo/restic-tmp.
+        let exe = env::current_exe().unwrap();
+        let xdg_cache = work.join("xdg-cache");
+        let prep_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic::tests::with_prepared_temp_dir_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "HOLO_TEST_PREP_TMP_CHILD",
+                crate::test_support::probe_token(),
+            )
+            .env("HOLO_TEST_BIN", restic.bin())
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .output()
+            .unwrap();
+        assert!(prep_out.status.success());
+        assert!(xdg_cache.join("holo/restic-tmp").is_dir());
+    }
+
+    #[test]
+    fn cleanup_cache_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_CLEANUP_CACHE_CHILD") {
+            return;
+        }
+        let mode = env::var("FAKE_CACHE_MODE").unwrap();
+        let bin = if mode == "badbin" {
+            PathBuf::from("/nonexistent-restic-binary")
+        } else {
+            PathBuf::from(env::var_os("HOLO_TEST_BIN").unwrap())
+        };
+        let cfg = Config::load_from(PathBuf::from(env::var_os("HOLO_TEST_CFG").unwrap()), |_| {
+            None
+        })
+        .unwrap();
+        let cache = if mode == "skip-missing-dir" {
+            PathBuf::from(env::var_os("HOLO_TEST_TMP").unwrap()).join("missing-cache-dir")
+        } else {
+            PathBuf::from(env::var_os("HOLO_TEST_CACHE").unwrap())
+        };
+        let tmp = PathBuf::from(env::var_os("HOLO_TEST_TMP").unwrap());
+        let runner = Restic {
+            bin,
+            password: "pw-secret".to_owned(),
+            cache_dir: cache,
+            drive_chunk_size: None,
+            temp_dir: Some(tmp.clone()),
+            no_cache: mode == "skip-nocache",
+        };
+        let interrupt = Interrupt::new(&cfg).unwrap();
+        if mode == "skip-cancelled" {
+            interrupt.cancel_for_test();
+        }
+        let expect_warn = env::var("HOLO_TEST_EXPECT_WARN").unwrap();
+        let ((), events) = crate::test_support::capture_log_events(|| {
+            if mode == "cancel-mid" {
+                run_cleanup_cancel_mid(&runner, &cfg, &tmp, &interrupt);
+            } else {
+                runner.cleanup_cache(&cfg, &interrupt);
+            }
+        });
+        let warns: Vec<_> = events
+            .into_iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::WARN)
+            .map(|(_, msg)| msg)
+            .collect();
+        if expect_warn.is_empty() {
+            assert_eq!(warns, Vec::<String>::new());
+        } else {
+            assert!(
+                warns.iter().any(|w| w.contains(&expect_warn)),
+                "expected `{expect_warn}` in {warns:?}"
+            );
+        }
+    }
+
+    fn run_cleanup_cancel_mid(runner: &Restic, cfg: &Config, tmp: &Path, interrupt: &Interrupt) {
+        let ready = tmp.join("cache-ready");
+        let release = tmp.join("cache-release");
+        let wrapper = crate::test_support::exec_tempdir();
+        let slow_bin = wrapper.path().join("slow-restic");
+        crate::test_support::write_exec_script(
+            &slow_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 export FAKE_CACHE_MODE=slow FAKE_CACHE_READY='{}' FAKE_CACHE_RELEASE='{}'\n\
+                 exec '{}' \"$@\"\n",
+                ready.display(),
+                release.display(),
+                runner.bin().display()
+            ),
+        );
+        let slow_runner = Restic {
+            bin: slow_bin,
+            ..runner.clone()
+        };
+        std::thread::scope(|scope| {
+            let r = &ready;
+            let rel = &release;
+            scope.spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !r.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                interrupt.cancel_for_test();
+                let _ = fs::write(rel, "");
+            });
+            slow_runner.cleanup_cache(cfg, interrupt);
+        });
+    }
+
+    #[test]
+    fn with_prepared_temp_dir_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_PREP_TMP_CHILD") {
+            return;
+        }
+        let bin = PathBuf::from(env::var_os("HOLO_TEST_BIN").unwrap());
+        let prepared = Restic::for_test(bin, "pw", PathBuf::from("/tmp/c"))
+            .with_prepared_temp_dir()
+            .unwrap();
+        assert!(
+            prepared
+                .temp_dir
+                .as_ref()
+                .unwrap()
+                .ends_with("holo/restic-tmp")
+        );
+    }
+
+    fn run_restic_repo_op_assertions(restic: &Restic, cfg: &Config, work: &Path) {
+        let exe = env::current_exe().unwrap();
+        let ops_log = work.join("repo-ops.log");
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic::tests::restic_happy_ops_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "HOLO_TEST_HAPPY_OPS_CHILD",
+                crate::test_support::probe_token(),
+            )
+            .env("HOLO_TEST_BIN", restic.bin())
+            .env("HOLO_TEST_CFG", cfg.path())
+            .env("HOLO_TEST_WORK", work)
+            .env("FAKE_OPS_LOG", &ops_log)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = fs::read_to_string(&ops_log).unwrap();
+        for expected in [
+            "init --repository-version 2",
+            "init --from-repo /src --copy-chunker-params",
+            "rewrite --forget s1 --exclude-file",
+            "copy --from-repo /src --from-password-file",
+            "forget --retry-lock 30s --prune --max-unused 5%",
+            "forget --retry-lock 30s s1",
+            "prune --max-unused 5%",
+            "check --retry-lock 30s --read-data",
+            "check --retry-lock 30s --read-data-subset 1/5",
+            "unlock",
+            "list locks --no-lock",
+            "restore s1 --target",
+        ] {
+            assert!(
+                logged.contains(expected),
+                "missing `{expected}` in:\n{logged}"
+            );
+        }
+        run_restic_error_and_edge_variants(restic, cfg, work);
+    }
+
+    #[test]
+    fn restic_happy_ops_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_HAPPY_OPS_CHILD") {
+            return;
+        }
+        let bin = PathBuf::from(env::var_os("HOLO_TEST_BIN").unwrap());
+        let cfg = Config::load_from(PathBuf::from(env::var_os("HOLO_TEST_CFG").unwrap()), |_| {
+            None
+        })
+        .unwrap();
+        let work = PathBuf::from(env::var_os("HOLO_TEST_WORK").unwrap());
+        let restic = Restic::for_test(bin, "pw-secret", work.join("cache"));
+        assert_restic_read_ops(&restic, &cfg);
+        assert_restic_write_ops(&restic, &cfg, &work);
+    }
+
+    fn assert_restic_read_ops(restic: &Restic, cfg: &Config) {
+        let interrupt = Interrupt::new(cfg).unwrap();
+        let handle = CancelHandle::new();
+        assert_eq!(
+            (
+                restic.repo_version(cfg, "/repo", None).unwrap(),
+                restic.repo_config(cfg, "/repo", None).unwrap().unwrap().id,
+                restic
+                    .snapshots(cfg, "/repo", None, Some(&handle))
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                restic
+                    .snapshots_cleanup(cfg, "/repo", &interrupt)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                restic.raw_size(cfg, "/repo", None, Some(&handle)).unwrap(),
+                restic
+                    .dump(cfg, "/repo", "s1", "/manifest.toml", None)
+                    .unwrap(),
+                restic.ls(cfg, "/repo", "s1", None).unwrap().len(),
+            ),
+            (
+                Some(2),
+                "rid-2".to_owned(),
+                1,
+                1,
+                Some(4242),
+                b"payload-bytes".to_vec(),
+                2
+            )
+        );
+    }
+
+    fn assert_restic_write_ops(restic: &Restic, cfg: &Config, work: &Path) {
+        let interrupt = Interrupt::new(cfg).unwrap();
+        restic.init(cfg, "/repo", None, &interrupt).unwrap();
+        restic.init(cfg, "/repo", Some("/src"), &interrupt).unwrap();
+        let backup = restic
+            .backup_staging_dir(cfg, "/repo", work, "h", &["t1".into()], &interrupt)
+            .unwrap();
+        let promoted = restic
+            .promote_config_tag(cfg, "/repo", "p1", "state:complete", &interrupt)
+            .unwrap();
+        restic
+            .rewrite_exclude(cfg, "/repo", "s1", &work.join("ex"), &interrupt)
+            .unwrap();
+        let empty_copy_err = restic.copy(cfg, "/dst", "/src", &[], &interrupt).is_err();
+        restic
+            .copy(cfg, "/dst", "/src", &["s1".into()], &interrupt)
+            .unwrap();
+        let forgot = restic
+            .forget(cfg, "/repo", &["s1".into()], Some("5%"), &interrupt)
+            .unwrap();
+        restic
+            .forget_cleanup(cfg, "/repo", &["s1".into()], &interrupt)
+            .unwrap();
+        let pruned = restic.prune(cfg, "/repo", "5%", true, &interrupt).unwrap();
+        restic.check(cfg, "/repo", true, None, &interrupt).unwrap();
+        restic
+            .check(cfg, "/repo", false, Some("1/5"), &interrupt)
+            .unwrap();
+        restic.preflight_locks(cfg, "/repo", &interrupt).unwrap();
+        restic
+            .restore_host(cfg, "/repo", "s1", work, true, Some(&interrupt))
+            .unwrap();
+        assert_eq!(
+            (
+                backup.exit_code,
+                promoted.as_str(),
+                empty_copy_err,
+                forgot.contains("forgot ********"),
+                pruned.contains("pruned ********"),
+            ),
+            (0, "p2", true, true, true)
+        );
+    }
+
+    fn run_restic_error_and_edge_variants(restic: &Restic, cfg: &Config, work: &Path) {
+        let exe = env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic::tests::restic_edge_variants_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_EDGE_CHILD", crate::test_support::probe_token())
+            .env("HOLO_TEST_BIN", restic.bin())
+            .env("HOLO_TEST_CFG", cfg.path())
+            .env("HOLO_TEST_WORK", work)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn restic_edge_variants_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_EDGE_CHILD") {
+            return;
+        }
+        let bin = PathBuf::from(env::var_os("HOLO_TEST_BIN").unwrap());
+        let cfg = Config::load_from(PathBuf::from(env::var_os("HOLO_TEST_CFG").unwrap()), |_| {
+            None
+        })
+        .unwrap();
+        let work = PathBuf::from(env::var_os("HOLO_TEST_WORK").unwrap());
+        let restic = Restic::for_test(bin, "pw-secret", work.join("cache"));
+        let exe = env::current_exe().unwrap();
+        for (env_k, env_v, case) in [
+            ("FAKE_CAT_CONFIG", "missing", "cat-missing"),
+            ("FAKE_CAT_CONFIG", "wrongpw", "cat-wrongpw"),
+            ("FAKE_CAT_CONFIG", "locked", "cat-locked"),
+            ("FAKE_SNAP_MODE", "missing", "snap-missing"),
+            ("FAKE_SNAP_MODE", "null", "snap-null"),
+            ("FAKE_STATS_MODE", "missing", "stats-missing"),
+            ("FAKE_DUMP_FAIL", "1", "dump-fail"),
+            ("FAKE_BACKUP_EXIT", "3", "backup-3"),
+            ("FAKE_BACKUP_EXIT", "1", "backup-1"),
+            ("FAKE_LOCK_MODE", "missing", "lock-missing"),
+            ("FAKE_LOCK_MODE", "active", "lock-active"),
+            ("FAKE_LS_MODE", "fffd", "ls-fffd"),
+            ("FAKE_LS_MODE", "noroot", "ls-noroot"),
+            ("FAKE_ROOT_MODE", "noapps", "root-noapps"),
+            ("FAKE_ROOT_MODE", "appsfail", "root-appsfail"),
+        ] {
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "restic::tests::restic_single_variant_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env(
+                    "HOLO_TEST_SINGLE_VARIANT",
+                    crate::test_support::probe_token(),
+                )
+                .env("HOLO_TEST_BIN", restic.bin())
+                .env("HOLO_TEST_CFG", cfg.path())
+                .env("HOLO_TEST_WORK", &work)
+                .env("HOLO_TEST_CASE", case)
+                .env(env_k, env_v)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "case={case}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn restic_single_variant_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_SINGLE_VARIANT") {
+            return;
+        }
+        let bin = PathBuf::from(env::var_os("HOLO_TEST_BIN").unwrap());
+        let cfg = Config::load_from(PathBuf::from(env::var_os("HOLO_TEST_CFG").unwrap()), |_| {
+            None
+        })
+        .unwrap();
+        let work = PathBuf::from(env::var_os("HOLO_TEST_WORK").unwrap());
+        let restic = Restic::for_test(bin, "pw-secret", work.join("cache"));
+        let case = env::var("HOLO_TEST_CASE").unwrap();
+        if !run_restic_variant_part1(&restic, &cfg, &case) {
+            run_restic_variant_part2(&restic, &cfg, &work, &case);
+        }
+    }
+
+    fn run_restic_variant_part1(restic: &Restic, cfg: &Config, case: &str) -> bool {
+        match case {
+            "cat-missing" => assert_eq!(restic.repo_config(cfg, "/r", None).unwrap(), None),
+            "cat-wrongpw" => {
+                let err = format!("{:#}", restic.repo_config(cfg, "/r", None).unwrap_err());
+                assert!(err.contains("does not unlock"), "{err}");
+            }
+            "cat-locked" => {
+                let err = format!("{:#}", restic.repo_config(cfg, "/r", None).unwrap_err());
+                assert!(err.contains("is locked"), "{err}");
+            }
+            "snap-missing" => assert!(restic.snapshots(cfg, "/r", None, None).unwrap().is_none()),
+            "snap-null" => assert_eq!(
+                restic
+                    .snapshots(cfg, "/r", None, None)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                0
+            ),
+            "stats-missing" => assert_eq!(restic.raw_size(cfg, "/r", None, None).unwrap(), None),
+            "dump-fail" => {
+                let err = format!(
+                    "{:#}",
+                    restic.dump(cfg, "/r", "s1", "/m", None).unwrap_err()
+                );
+                assert!(
+                    err.contains("dump failed") && !err.contains("SECRET_STDOUT"),
+                    "{err}"
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn run_restic_variant_part2(restic: &Restic, cfg: &Config, work: &Path, case: &str) {
+        let interrupt = Interrupt::new(cfg).unwrap();
+        match case {
+            "backup-3" => {
+                let res = restic
+                    .backup_staging_dir(cfg, "/r", work, "h", &[], &interrupt)
+                    .unwrap();
+                assert_eq!(res.exit_code, EXIT_INCOMPLETE_BACKUP);
+            }
+            "backup-1" => {
+                assert!(
+                    restic
+                        .backup_staging_dir(cfg, "/r", work, "h", &[], &interrupt)
+                        .is_err()
+                );
+            }
+            "lock-missing" => restic.preflight_locks(cfg, "/r", &interrupt).unwrap(),
+            "lock-active" => assert!(restic.preflight_locks(cfg, "/r", &interrupt).is_err()),
+            "ls-fffd" => assert_ls_fffd_nodes(restic, cfg),
+            "ls-noroot" => {
+                let nodes = restic
+                    .ls_exact_app_nodes(cfg, "/r", "s1", "/apps/plex", None)
+                    .unwrap();
+                let rels: Vec<Vec<u8>> = nodes.into_iter().map(|n| n.raw_rel).collect();
+                assert_eq!(rels, vec![b"a.txt".to_vec()]);
+            }
+            "root-noapps" => {
+                let err = format!(
+                    "{:#}",
+                    restic
+                        .verify_app_root_dirs(cfg, "/r", &[("s1", "plex")], None)
+                        .unwrap_err()
+                );
+                assert!(err.contains("does not contain /apps/plex"), "{err}");
+            }
+            "root-appsfail" => {
+                let err = format!(
+                    "{:#}",
+                    restic
+                        .verify_app_root_dirs(cfg, "/r", &[("s1", "plex")], None)
+                        .unwrap_err()
+                );
+                assert!(
+                    err.contains("check snapshot s1 for app `plex`")
+                        && err.contains("tree read failed"),
+                    "{err}"
+                );
+            }
+            other => panic!("unexpected case {other}"),
+        }
+    }
+
+    fn assert_ls_fffd_nodes(restic: &Restic, cfg: &Config) {
+        let nodes = restic
+            .ls_exact_app_nodes(cfg, "/r", "s-fffd", "/apps/plex", None)
+            .unwrap();
+        let rels: Vec<Vec<u8>> = nodes.into_iter().map(|n| n.raw_rel).collect();
+        for expected in [
+            b"bad\xff".to_vec(),
+            b"bad\xff/leaf\xfe".to_vec(),
+            b"clean/sub/ok.txt".to_vec(),
+            b"top.txt".to_vec(),
+            Vec::new(),
+        ] {
+            assert!(rels.contains(&expected), "missing {expected:?} in {rels:?}");
+        }
+    }
+
+    fn run_restic_tree_and_root_check_assertions(restic: &Restic, cfg: &Config, work: &Path) {
+        let clean = restic
+            .ls_exact_app_nodes(cfg, "/repo", "s1", "/apps/plex/", None)
+            .unwrap();
+        let rels: Vec<Vec<u8>> = clean.into_iter().map(|n| n.raw_rel).collect();
+        assert_eq!(rels, vec![b"a.txt".to_vec(), Vec::new()]);
+
+        // RootCheckCtx verify_one happy path (using FAKE_ROOT_MODE=ok via child) + Cancelled pass-through.
+        let cancelled = Interrupt::new(cfg).unwrap();
+        cancelled.cancel_for_test();
+        let pass = work.join("pass");
+        fs::write(&pass, "pw\n").unwrap();
+        let ctx = RootCheckCtx {
+            restic,
+            config: cfg,
+            repo: "/repo",
+            pass: &pass,
+            interrupt: Some(&cancelled),
+        };
+        let cancel_err = ctx.verify_one("s1", "plex").unwrap_err();
+        assert_eq!(
+            (cancel_err.is::<Cancelled>(), format!("{cancel_err:#}")),
+            (true, "backup or restore interrupted".to_owned())
+        );
+
+        let exe = env::current_exe().unwrap();
+        let ok_root = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic::tests::root_check_ok_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "HOLO_TEST_ROOT_OK_CHILD",
+                crate::test_support::probe_token(),
+            )
+            .env("HOLO_TEST_BIN", restic.bin())
+            .env("HOLO_TEST_CFG", cfg.path())
+            .env("HOLO_TEST_WORK", work)
+            .env("FAKE_ROOT_MODE", "ok")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ok_root.stdout);
+        assert!(
+            ok_root.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&ok_root.stderr)
+        );
+    }
+
+    #[test]
+    fn root_check_ok_child() {
+        if !crate::test_support::is_probe_child("HOLO_TEST_ROOT_OK_CHILD") {
+            return;
+        }
+        let bin = PathBuf::from(env::var_os("HOLO_TEST_BIN").unwrap());
+        let cfg = Config::load_from(PathBuf::from(env::var_os("HOLO_TEST_CFG").unwrap()), |_| {
+            None
+        })
+        .unwrap();
+        let work = PathBuf::from(env::var_os("HOLO_TEST_WORK").unwrap());
+        let restic = Restic::for_test(bin, "pw-secret", work.join("cache"));
+        restic
+            .verify_app_root_dirs(&cfg, "/repo", &[("s1", "plex")], None)
+            .unwrap();
     }
 }

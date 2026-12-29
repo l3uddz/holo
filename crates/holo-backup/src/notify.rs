@@ -391,6 +391,32 @@ impl Summary {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str) -> Self {
+        Self {
+            since: Instant::now(),
+            name: name.to_owned(),
+            apps: Vec::new(),
+            failures: Vec::new(),
+            bytes: 0,
+            total_bytes: 0,
+            published: true,
+            direct: false,
+            upload: Upload::Pending,
+            older_pending: 0,
+            removed_local: 0,
+            removed_remote: 0,
+            verify: Vec::new(),
+            verify_interrupted: false,
+            free: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_state_for_test(&self) -> (&'static str, usize) {
+        (self.upload.description(), self.older_pending)
+    }
+
     fn message(&self, outcome: &Result<ExitCode>) -> (&'static str, String) {
         if let Err(err) = outcome {
             if let Some(skip) = err.downcast_ref::<Skipped>() {
