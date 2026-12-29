@@ -597,6 +597,24 @@ mod tests {
         assert!(parse(long.as_bytes(), FIRST_LINE_LIMIT).is_none());
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_body_edits_protect_managed_services_from_automatic_upgrades(
+            name in "app-[a-z0-9]{1,16}", comment in "[a-zA-Z0-9 é界]{0,32}",
+            template in proptest::sample::select(&[Template::Dockflare, Template::Autoheal]),
+        ) {
+            let text = managed_with_version(template, 0, &name, &Answers::default()).unwrap();
+            let to = template.version();
+            let (header, edited) = parse(text.as_bytes(), FIRST_LINE_LIMIT).unwrap();
+            assert_eq!(header.service, name);
+            assert_eq!(plan(&header, edited), Action::Update { template, to });
+
+            let text = format!("{text}# {comment}\n");
+            let (header, edited) = parse(text.as_bytes(), FIRST_LINE_LIMIT).unwrap();
+            assert_eq!(plan(&header, edited), Action::Edited { template, to });
+        }
+    }
+
     #[test]
     fn plans_each_state() {
         let current = Template::Dockflare.version();

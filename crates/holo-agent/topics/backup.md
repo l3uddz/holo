@@ -79,6 +79,8 @@ holding `manifest.toml`, `config.toml`, `env.toml`, and every registered stack
 - `holo backup ls --all`: local and remote runs in one list.
 - `holo backup show latest` or `holo backup show <run> --remote`: prints the
   manifest details of a finished run with secrets masked.
+- If the run name contains an invalid date or time, the list and details
+  show the name without an age.
 - `holo backup verify` or `holo backup verify --remote --read-data-subset 5%`:
   runs `restic check` under the backup lock (`--read-data` checks all pack
   data; `--host <host>` implies `--remote`).

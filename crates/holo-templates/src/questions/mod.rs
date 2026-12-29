@@ -925,6 +925,25 @@ choices = [{ value = "lan" }, { value = "lan", label = "Again" }]
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_cli_answers_override_toml_without_losing_other_answers_or_equals_signs(
+            value in "[a-z0-9_=é]{1,32}", gpu in proptest::bool::ANY,
+        ) {
+            let questions = metadata(&format!("{PICK}{TEXT}{BOOL}")).unwrap().questions;
+            let file = format!("access = 'caddy'\nhostname = 'original'\ngpu = {gpu}\n");
+            let replacement = format!("prefix={value}");
+            let set = [format!("hostname={replacement}")];
+            let answers = questions.resolve_answers("web", Some(&file), &set).unwrap();
+            assert_eq!(
+                serde_json::to_value(answers).unwrap(),
+                serde_json::json!({
+                    "access": "caddy", "hostname": replacement, "gpu": gpu,
+                })
+            );
+        }
+    }
+
     #[test]
     fn resolves_flat_toml_answers_set_overrides_and_defaults_without_variable_notes() {
         use std::sync::Mutex;

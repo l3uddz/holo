@@ -382,6 +382,22 @@ mod tests {
         assert!(!err.contains("s3cr3t"), "{err}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_short_unicode_values_stay_completely_hidden(value in "(?s).{0,8}") {
+            assert_eq!(mask(&value), "********");
+        }
+
+        #[test]
+        fn proptest_long_values_only_show_escaped_endpoints(
+            first in proptest::char::any(), middle in "(?s).{7,32}", last in proptest::char::any(),
+        ) {
+            let masked = mask(&format!("{first}{middle}{last}"));
+            assert_eq!(masked, format!("{}********{}", first.escape_debug(), last.escape_debug()));
+            assert!(!masked.contains(char::is_control));
+        }
+    }
+
     #[test]
     fn masks_values() {
         let cases = [

@@ -1010,6 +1010,49 @@ mod tests {
 
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_nocow_paths_normalize_without_losing_label_line_numbers(
+            parts in proptest::collection::vec("[a-z]{1,12}", 1..8), blank in 0..12usize,
+        ) {
+            let prefix = "\n".repeat(blank);
+            let raw = format!("{prefix}  //{}/  \n", parts.join("//./"));
+            let entries = parse_entries("web", &raw).unwrap();
+            assert_eq!(
+                entries,
+                [Entry { line: blank + 1, path: PathBuf::from(format!("/{}", parts.join("/"))) }]
+            );
+            let invalid = format!("{prefix}/{}/../private-token", parts.join("/"));
+            let err = parse_entries("web", &invalid).unwrap_err().to_string();
+            assert!(err.contains(&format!("line {};", blank + 1)));
+            assert!(!err.contains("private-token"));
+        }
+
+        #[test]
+        fn proptest_restore_obeys_nested_mounts_without_hiding_similar_siblings(
+            child in "[a-z]{1,12}", leaf in "[a-z]{1,12}", reverse in proptest::bool::ANY,
+        ) {
+            let mut mounts = [
+                Mount {
+                    target: "/config".into(),
+                    kind: MountKind::Bind { source: "/data/web".into(), read_only: false },
+                },
+                Mount {
+                    target: format!("/config/{child}").into(),
+                    kind: MountKind::Other("tmpfs"),
+                },
+            ];
+            if reverse {
+                mounts.reverse();
+            }
+            let label = format!("/config/{child}/{leaf}\n/config/{child}-old/{leaf}");
+            let root = Path::new("/data");
+            let targets =
+                resolve_service_for_restore("web", Some(&label), &mounts, root, root).unwrap();
+            assert_eq!(targets, [("web".into(), PathBuf::from(format!("{child}-old/{leaf}")))]);
+        }
+    }
+
     #[test]
     fn parses_multiline_entries_and_normalizes_paths() {
         let entries = parse_entries(

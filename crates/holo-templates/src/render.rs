@@ -316,6 +316,22 @@ default = "example"
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_template_syntax_in_answers_is_always_literal(
+            before in "[a-z0-9= ]{0,12}", after in "[a-z0-9= ]{0,12}",
+            tag in proptest::sample::select(&[
+                "[[ name ]]", "[[ missing ]]", "[% if gpu %]", "[% raw %]",
+            ]),
+        ) {
+            let value = format!("{before}{tag}{after}");
+            let answers = answers(&["mode=lan", "gpu=false", &format!("value={value}")]);
+            let source = "services:\n  [[ name ]]:\n    command: '[[ value ]]'\n";
+            let text = render(source, "web", &answers).unwrap();
+            assert_eq!(text, format!("services:\n  web:\n    command: '{value}'\n"));
+        }
+    }
+
     #[test]
     fn preserves_literal_text_and_never_renders_an_answer_twice() {
         let answers = answers(&["mode=lan", "gpu=no", "value=[[ name ]]"]);

@@ -103,6 +103,21 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_extract_ignores_nested_namesakes_in_either_order(
+            directory in "[a-z]{1,16}", payload in proptest::collection::vec(0..=255u8, 1..128),
+            nested_first in proptest::bool::ANY,
+        ) {
+            let nested = format!("{directory}/holo");
+            let mut files = [("./holo", payload.as_slice()), (&nested, b"other".as_slice())];
+            if nested_first {
+                files.reverse();
+            }
+            assert_eq!(extract(&archive(&files), "holo").unwrap(), payload);
+        }
+    }
+
     #[test]
     fn takes_the_top_level_binary() {
         let only = archive(&[("LICENSE-MIT", b"mit"), ("holo", b"#!/bin/sh\n")]);

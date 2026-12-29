@@ -487,6 +487,28 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_local_edits_round_trip_without_changing_other_services(
+            key in "APP_[A-Z0-9_]{1,16}", value in "(?s).{0,64}",
+            newline in "\\r?\\n", environment in proptest::bool::ANY,
+        ) {
+            let original =
+                "services:\n  web:\n    image: example/web # keep\n  db:\n    image: example/db\n"
+                    .replace('\n', &newline);
+            let map = if environment { Map::Environment } else { Map::Labels };
+            let set = Edit::Set { map, key: &key, value: &value };
+            let (updated, changes) = apply(&original, "web", &[set, set]).unwrap();
+            assert_eq!(changes, [Applied::Set, Applied::Same]);
+            assert_eq!(entries(&updated, "web", map).unwrap(), [(key.clone(), Some(value))]);
+
+            let unset = Edit::Unset { map, key: &key };
+            let (restored, changes) = apply(&updated, "web", &[unset, unset]).unwrap();
+            assert_eq!(changes, [Applied::Removed, Applied::NotSet]);
+            assert_eq!(restored, original);
+        }
+    }
+
     #[test]
     fn reads_every_escape_it_writes() {
         let value = "bell\u{7} line\u{2028} \"q\" \\ tab\t";

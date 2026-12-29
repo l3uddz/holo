@@ -20,3 +20,6 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 tracing.workspace = true
 ureq.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

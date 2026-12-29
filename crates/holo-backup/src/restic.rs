@@ -3075,6 +3075,26 @@ mod tests {
         assert!(err.contains("dynamically linked"), "{err}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_restic_tree_escapes_distinguish_raw_bytes_from_unicode(
+            bytes in proptest::collection::vec(0x80u8..=255, 1..48),
+            letter in proptest::char::range('一', '龥'),
+        ) {
+            use std::fmt::Write as _;
+
+            let mut quoted = format!("\\u{:04x}", u32::from(letter));
+            for byte in &bytes {
+                write!(quoted, "\\x{byte:02x}").unwrap();
+            }
+            let mut expected = letter.to_string().into_bytes();
+            expected.extend(&bytes);
+            assert_eq!(unquote_restic_name(&quoted).unwrap(), expected);
+            quoted.pop();
+            assert!(unquote_restic_name(&quoted).is_err());
+        }
+    }
+
     #[test]
     fn unquote_restic_name_recovers_exact_bytes_and_distinguishes_fffd_from_invalid_utf8() {
         assert_eq!(unquote_restic_name("plain.txt").unwrap(), b"plain.txt");

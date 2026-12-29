@@ -206,6 +206,23 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_cleanup_spares_every_attached_network_but_not_similar_names(
+            active in proptest::collection::btree_set("holo_link_[a-z]{1,10}", 1..8),
+        ) {
+            use std::fmt::Write as _;
+
+            let idle: Vec<_> = active.iter().map(|name| format!("{name}-old")).collect();
+            let candidates = active.iter().chain(&idle).cloned().collect();
+            let mut rows = String::new();
+            for name in active {
+                writeln!(rows, "bridge, {name},other").unwrap();
+            }
+            assert_eq!(unused(candidates, &rows), idle);
+        }
+    }
+
     #[test]
     fn keeps_networks_that_a_container_names_in_any_state() {
         let names = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];

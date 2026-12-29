@@ -343,6 +343,25 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_a_higher_major_or_minor_wins_even_when_lower_components_reset(
+            major in 0..u32::MAX, minor in 0..u32::MAX, patch in 1..=u32::MAX,
+            bump_major in proptest::bool::ANY,
+        ) {
+            let old = format!("{major}.{minor}.{patch}");
+            let new = if bump_major {
+                format!("{}.0.0", major + 1)
+            } else {
+                format!("{major}.{}.0", minor + 1)
+            };
+            let installed = Version::parse(&old).unwrap();
+            let upgraded = Version::parse(&new).unwrap();
+            assert_eq!(decide(&release(&format!("v{new}")), installed), Outcome::Newer(upgraded));
+            assert_eq!(decide(&release(&format!("v{old}")), upgraded), Outcome::Current);
+        }
+    }
+
     #[test]
     fn decides_by_version() {
         let installed = Version::parse("0.2.0").unwrap();

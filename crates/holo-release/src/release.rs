@@ -226,6 +226,26 @@ mod tests {
         assert!(Version::parse("1.0.0") > Version::parse("0.99.99"));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_checksums_select_the_exact_asset_and_reject_changed_content(
+            stem in "[a-z0-9_-]{1,20}", bytes in proptest::collection::vec(0..=255u8, 1..256),
+            binary in proptest::bool::ANY,
+        ) {
+            let name = format!("{stem}.tar.gz");
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            let mut list = sums(&format!("{name}.old"), &changed);
+            list.push_str(&sums(&name, &bytes));
+            if binary {
+                list = list.replace("  ", " *");
+            }
+
+            check_sum(list.as_bytes(), &name, &bytes).unwrap();
+            assert!(check_sum(list.as_bytes(), &name, &changed).is_err());
+        }
+    }
+
     #[test]
     fn checks_sums() {
         let archive = b"archive";

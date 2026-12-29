@@ -943,6 +943,42 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_restore_starts_the_entire_network_chain_in_provider_order(
+            count in 2usize..16,
+            offset in 0usize..16,
+            by_name in proptest::bool::ANY,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().canonicalize().unwrap();
+            let app = data.join("db");
+            fs::create_dir(&app).unwrap();
+            let bind = serde_json::json!({"Type": "bind", "Source": app, "RW": true});
+            let mut rows = vec![
+                serde_json::json!(["id0", "/svc0", [bind], "bridge", null, false, false]),
+                serde_json::json!(["other", "/unrelated", [], "bridge", null, false, false]),
+            ];
+            let prefix = if by_name { "svc" } else { "id" };
+            for i in 1..count {
+                let network = format!("container:{prefix}{}", i - 1);
+                rows.push(serde_json::json!([
+                    format!("id{i}"), format!("/svc{i}"), [], network, null, false, false
+                ]));
+            }
+            rows.reverse();
+            rows.rotate_left(offset % count);
+            let containers = Containers {
+                items: serde_json::from_value(serde_json::Value::Array(rows)).unwrap(),
+                secrets: vec![],
+            };
+            let targets = containers.for_restore(&app, &data).unwrap();
+            let names: Vec<_> = targets.into_iter().map(|t| t.name).collect();
+            let expected: Vec<_> = (0..count).map(|i| format!("svc{i}")).collect();
+            assert_eq!(names, expected);
+        }
+    }
+
     #[test]
     fn multi_hop_dependents_restore_mode_and_broad_binds_work() {
         let dir = tempfile::tempdir().unwrap();

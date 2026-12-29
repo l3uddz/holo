@@ -565,6 +565,39 @@ mod tests {
         assert!(!err.contains("198.51.100.0"), "{err}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_compose_scalars_survive_quoting_and_interpolation(
+            left in "(?s).{0,24}", dollars in "[$]{1,8}", right in "(?s).{0,24}",
+        ) {
+            let raw = format!("{left}{dollars}{{NAME}}{right}");
+            let quoted = yaml_string(&raw);
+            assert!(!quoted.contains(['\r', '\n']));
+            let scalar: String = serde_json::from_str(&quoted).unwrap();
+            assert!(!scalar.replace("$$", "").contains('$'));
+            assert_eq!(unescape(&scalar), raw);
+        }
+
+        #[test]
+        fn proptest_compose_includes_only_enabled_files_in_byte_order(
+            names in proptest::collection::btree_set("app[a-z0-9.-]{1,8}", 1..7),
+        ) {
+            let mut folders: Vec<_> = names.iter().rev().map(String::as_str).collect();
+            // A shorter directory name need not yield an earlier path ('-' sorts before '/').
+            folders.extend(["web", "web-api", "off"]);
+            let (tmp, stack) = stack_with(&folders, &["off"]);
+            stage(&stack, "holo").unwrap().0.publish().unwrap();
+
+            let mut expected: Vec<_> =
+                names.iter().map(|name| format!("  - ./{name}/compose.yml")).collect();
+            expected.extend(["  - ./web/compose.yml".into(), "  - ./web-api/compose.yml".into()]);
+            expected.sort();
+            let generated = fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap();
+            let (_, includes) = generated.split_once("include:\n").unwrap();
+            assert_eq!(includes.lines().collect::<Vec<_>>(), expected);
+        }
+    }
+
     #[test]
     fn yaml_strings_are_quoted_and_never_interpolated() {
         assert_eq!(yaml_string("a${SECRET}b"), r#""a$${SECRET}b""#);

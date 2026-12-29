@@ -963,6 +963,33 @@ mod tests {
         assert!(!out.contains("networks:"));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_host_routes_preserve_ipv6_address_and_port(
+            host in 0..=u64::MAX, port in 1..=u16::MAX, direct in proptest::bool::ANY,
+        ) {
+            let ip = std::net::Ipv6Addr::from((0x2001_0db8u128 << 96) | u128::from(host));
+            let address = ip.to_string();
+            let fixture = Fixture::new();
+            let settings = Settings { lan_ip: Some(&address), ..fixture.settings() };
+            let kind = if direct { "direct" } else { "private" };
+            let config = json!({"services": {"web": {
+                "labels": {"holo.ingress": kind, "holo.port": port.to_string()},
+                "network_mode": "host"
+            }}});
+            let planned = plan(&config, None, &settings).unwrap();
+            let route = planned.routes().next().unwrap();
+            let upstream = if direct {
+                route.label("holo.caddy.reverse_proxy").unwrap()
+            } else {
+                route.label("dockflare.service").unwrap().strip_prefix("http://").unwrap()
+            };
+            let socket: SocketAddr = upstream.parse().unwrap();
+            assert_eq!(socket.ip(), IpAddr::V6(ip));
+            assert_eq!(socket.port(), port);
+        }
+    }
+
     #[test]
     fn host_mode_tunnel_routes_bracket_ipv6_addresses() {
         let mut fx = Fixture::new();

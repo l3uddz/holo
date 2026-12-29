@@ -585,6 +585,29 @@ mod tests {
         assert_eq!(units.folder, PathBuf::from("/srv/xdg/systemd/user"));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_reinstalling_a_timer_preserves_day_and_wall_clock_time(
+            day in proptest::option::of(proptest::sample::select(Day::value_variants())),
+            hour in 0..24u8, minute in 0..60u8, use_zone in proptest::bool::ANY,
+        ) {
+            let time = format!("{hour:02}:{minute:02}");
+            let schedule = Schedule { day, time: time.parse().unwrap() };
+            let timer = render_timer(&schedule.calendar(use_zone.then_some("Etc/UTC")));
+            let read = Schedule::read_timer(&timer).unwrap();
+            let expected = day.map_or_else(
+                || format!("daily --at {time}"),
+                |day| {
+                    format!(
+                        "weekly --day {} --at {time}",
+                        day.to_possible_value().unwrap().get_name()
+                    )
+                },
+            );
+            assert_eq!(read.command_args(), expected);
+        }
+    }
+
     #[test]
     fn command_args_reinstall_the_same_day_and_time() {
         for (calendar, args) in [

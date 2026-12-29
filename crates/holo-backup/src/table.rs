@@ -43,6 +43,18 @@ mod tests {
         assert!(now().abs_diff(expected) <= 60);
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_invalid_dates_and_times_have_no_age(
+            year in 1970..=2999u16, day in 30..=31u8, hour in 24..=99u8,
+        ) {
+            let name = format!("{year}02{day}T030000Z");
+            assert_eq!(name_and_age(&name, 1_800_000_000), name);
+            let name = format!("{year}0101T{hour}0000Z");
+            assert_eq!(name_and_age(&name, 1_800_000_000), name);
+        }
+    }
+
     #[test]
     fn the_age_follows_the_run_name() {
         let name = "20261202T155647Z";

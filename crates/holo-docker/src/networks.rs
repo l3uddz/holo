@@ -521,6 +521,29 @@ mod tests {
         assert!(err.contains("holo_link_postgres"), "{err}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_link_networks_are_wired_once_per_service_in_name_order(
+            links in proptest::collection::btree_set("net-[a-z0-9_-]{1,16}", 1..8),
+            default in proptest::bool::ANY,
+        ) {
+            let names: Vec<_> = links.iter().cloned().collect();
+            let listed: Vec<_> = names.iter().rev().chain(&names).map(String::as_str).collect();
+            let networks =
+                if default { json!({"default": null}) } else { json!({"internal": null}) };
+            let config = json!({"services": {"web": {
+                "networks": networks,
+                "labels": {"holo.networks": listed.join(" , ")}
+            }}});
+            let planned = plan(&config, None).unwrap();
+            assert_eq!(planned.links, links);
+            assert_eq!(
+                planned.wirings,
+                [Wiring { service: "web".into(), keep_default: default, links: names }]
+            );
+        }
+    }
+
     #[test]
     fn renders_single_and_multiple_links_keeping_default_only_when_present() {
         let resolved = json!({"services": {

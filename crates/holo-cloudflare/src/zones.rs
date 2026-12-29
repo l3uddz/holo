@@ -114,6 +114,22 @@ mod tests {
         json!([{"id": format!("z{}", name.replace('.', "")), "name": name, "status": status}])
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_zone_search_visits_every_parent_nearest_first(
+            labels in proptest::collection::vec("[a-z]{1,8}", 0..12),
+        ) {
+            let mut name = "example.com".to_owned();
+            let mut expected = vec![name.clone()];
+            for label in labels {
+                name = format!("{label}.{name}");
+                expected.push(name.clone());
+            }
+            expected.reverse();
+            assert_eq!(candidates(&name), expected);
+        }
+    }
+
     #[test]
     fn lists_candidates_down_to_two_labels() {
         assert_eq!(

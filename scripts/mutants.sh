@@ -10,6 +10,13 @@
 
 set -euo pipefail
 
+# Give the baseline and every mutant the same small set of cases. A failure
+# on a mutant is expected, so don't shrink it or save it as a regression.
+export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-42}"
+export PROPTEST_CASES="${PROPTEST_CASES:-32}"
+export PROPTEST_MAX_SHRINK_ITERS=0
+export PROPTEST_DISABLE_FAILURE_PERSISTENCE=1
+
 usage() {
     cat >&2 <<'EOF'
 Usage:
@@ -26,6 +33,8 @@ Environment variables:
   MUTANTS_PASS2_TIMEOUT     Test timeout in seconds for fast Pass 2 stages (default: 120)
   MUTANTS_BACKUP_TIMEOUT    Test timeout in seconds for backup nextest stage (default: 1800)
   MUTANTS_BASELINE_TIMEOUT  Timeout in seconds for Pass 2 baseline runs (default: build + stage timeout)
+  PROPTEST_RNG_SEED         Property test seed for all stages (default: 42)
+  PROPTEST_CASES            Cases per property for all stages (default: 32)
 EOF
     exit 1
 }

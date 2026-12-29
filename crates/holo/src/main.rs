@@ -329,6 +329,39 @@ mod tests {
         filled
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_interleaved_flags_preserve_env_set_detection(
+            before in proptest::collection::vec("-[vq]{1,3}", 0..4),
+            between in proptest::collection::vec("-[vq]{1,3}", 0..4),
+            name in "[A-Z]{1,16}",
+        ) {
+            let words = before.into_iter().chain(["env".into()]).chain(between);
+            let matches = |verb: &str| {
+                let args = words.clone().chain([verb.to_owned(), name.clone()]);
+                super::is_env_set(args.map(Into::into))
+            };
+            assert!(matches("set"));
+            assert!(!matches("get"));
+        }
+
+        #[test]
+        fn proptest_inline_answers_are_sensitive_even_with_non_utf8_bytes(
+            bytes in proptest::collection::vec(1u8..=255, 0..64),
+        ) {
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let value = super::OsString::from_vec(bytes);
+            let matches = |prefix: &str| {
+                let mut answer = super::OsString::from(prefix);
+                answer.push(&value);
+                super::has_set(["docker".into(), "new".into(), answer].into_iter())
+            };
+            assert!(matches("--set=password="));
+            assert!(!matches("--settings="));
+        }
+    }
+
     #[test]
     fn every_holo_command_in_the_agent_texts_parses() {
         let commands = holo_agent::texts()

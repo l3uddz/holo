@@ -405,6 +405,26 @@ fn remediation_hint(summary: &Summary) -> String {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_nested_mounts_can_hide_and_restore_btrfs_under_data_dir(
+            name in "[a-z]{1,16}", child in "[a-z]{1,16}",
+        ) {
+            let data = format!("/srv/{name}");
+            let table = format!(
+                "1 0 0:1 / /srv rw - btrfs disk rw\n\
+                 2 1 0:2 / {data} rw - ext4 disk rw\n\
+                 3 1 0:3 / {data}-old rw - btrfs disk rw\n"
+            );
+            let mut mounts = mountinfo::parse(table.as_bytes());
+            assert!(!has_btrfs_in_mounts(&mounts, Path::new(&data)));
+
+            let nested = format!("4 2 0:4 / {data}/{child} rw - btrfs disk rw\n");
+            mounts.extend(mountinfo::parse(nested.as_bytes()));
+            assert!(has_btrfs_in_mounts(&mounts, Path::new(&data)));
+        }
+    }
+
     #[test]
     fn detects_btrfs_at_or_beneath_data_dir() {
         let mounts = mountinfo::parse(

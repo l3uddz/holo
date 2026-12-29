@@ -198,6 +198,19 @@ mod tests {
             .info(json!({"page": 1, "total_pages": 1, "count": count, "total_count": count}))
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_query_values_round_trip_without_introducing_delimiters(
+            suffix in "(?s).{0,64}",
+        ) {
+            let value = format!("app&name=+%2F#? {suffix}");
+            let encoded = encode(&value);
+            assert!(encoded.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%".contains(&b)));
+            let decoded = percent_encoding::percent_decode_str(&encoded).decode_utf8().unwrap();
+            assert_eq!(decoded, value);
+        }
+    }
+
     #[test]
     fn encodes_query_values() {
         assert_eq!(

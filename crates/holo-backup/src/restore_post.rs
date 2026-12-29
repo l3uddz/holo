@@ -347,6 +347,26 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_root_stays_root_when_the_recorded_user_or_group_was_root(
+            id in 1..u32::MAX,
+            uid in 1..u32::MAX,
+            gid in 1..u32::MAX,
+        ) {
+            let to = Owner { uid, gid };
+            let source = Owner { uid: 0, gid: id };
+            let user = Remap { from: source, to };
+            assert_eq!(map_owner_ids(0, id, user), Owner { uid: 0, gid });
+            assert_eq!(map_owner_ids(id, 0, user), Owner { uid: id, gid: 0 });
+
+            let source = Owner { uid: id, gid: 0 };
+            let group = Remap { from: source, to };
+            assert_eq!(map_owner_ids(id, 0, group), Owner { uid, gid: 0 });
+            assert_eq!(map_owner_ids(0, id, group), Owner { uid: 0, gid: id });
+        }
+    }
+
     #[test]
     fn owner_mapping_remaps_only_matching_non_root_ids() {
         let remap = Remap {

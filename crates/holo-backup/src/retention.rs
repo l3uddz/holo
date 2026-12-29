@@ -5,10 +5,9 @@ use std::collections::BTreeSet;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key};
 use jiff::Timestamp;
-use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
-use crate::manifest::is_timestamp;
+use crate::manifest::{is_timestamp, run_datetime};
 
 /// Maximum number of failed or incomplete runs kept newer than the healthy
 /// keep-last cutoff (or when zero healthy runs exist).
@@ -345,20 +344,8 @@ fn collect_gfs_buckets<'a>(
 }
 
 pub(crate) fn parse_run_timestamp(time: &str) -> Result<Timestamp> {
-    ensure!(
-        is_timestamp(time.as_bytes()),
-        "invalid backup run timestamp `{time}`"
-    );
-    let year: i16 = time[0..4].parse()?;
-    let month: i8 = time[4..6].parse()?;
-    let day: i8 = time[6..8].parse()?;
-    let hour: i8 = time[9..11].parse()?;
-    let minute: i8 = time[11..13].parse()?;
-    let second: i8 = time[13..15].parse()?;
-    let dt = DateTime::new(year, month, day, hour, minute, second, 0)
-        .with_context(|| format!("invalid calendar date in backup run `{time}`"))?;
     TimeZone::UTC
-        .to_timestamp(dt)
+        .to_timestamp(run_datetime(time)?)
         .map_err(|err| anyhow::anyhow!("cannot convert backup run `{time}` to UTC: {err}"))
 }
 
@@ -389,6 +376,59 @@ mod tests {
         assert_eq!(load_timezone(None).unwrap(), TimeZone::UTC);
         let tz_err = load_timezone(Some("Mars/Olympus")).unwrap_err().to_string();
         assert!(tz_err.contains("Mars/Olympus"), "{tz_err}");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_pending_uploads_survive_zero_local_retention_until_confirmed(
+            days in proptest::collection::btree_set(1..=28u8, 1..12),
+        ) {
+            let pending: Vec<_> = days
+                .iter()
+                .map(|day| repo_run(&format!("202602{day:02}T030000Z"), "host", RunHealth::Healthy))
+                .collect();
+            let expected: Vec<_> = pending.iter().map(|run| run.time.clone()).collect();
+            let mut local = pending.clone();
+            let old = "20260101T030000Z";
+            local.push(repo_run(old, "host", RunHealth::Healthy));
+            local.push(repo_run("20260301T030000Z", "host", RunHealth::Unverified));
+            local.reverse();
+            let policy = RemotePolicy { last: days.len(), daily: 0, weekly: 0, monthly: 0 };
+            let plan = |remote: &[RepoRun]| {
+                plan_remote_uploads(&local, remote, "host", policy, &TimeZone::UTC).unwrap()
+            };
+
+            let before = plan(&[]);
+            assert_eq!(before.uploads, expected);
+            let retained = plan_local(&local, "host", 0, &before.protected_local);
+            assert_eq!(retained.expire, [old]);
+            assert_eq!(retained.kept_not_uploaded, days.len());
+
+            let after = plan(&pending);
+            assert_eq!(after.uploads, Vec::<String>::new());
+            let cleared = plan_local(&local, "host", 0, &after.protected_local);
+            assert_eq!(cleared.expire, [vec![old.to_owned()], expected].concat());
+        }
+
+        #[test]
+        fn proptest_daily_retention_keeps_the_latest_healthy_run_per_day(
+            days in proptest::collection::btree_set(1..=28u8, 1..12),
+            reverse in proptest::bool::ANY,
+        ) {
+            let mut runs = Vec::new();
+            let mut expired = Vec::new();
+            for day in &days {
+                let early = format!("202602{day:02}T000000Z");
+                runs.push(repo_run(&early, "host", RunHealth::Healthy));
+                runs.push(repo_run(&format!("202602{day:02}T235959Z"), "host", RunHealth::Healthy));
+                expired.push(early);
+            }
+            if reverse {
+                runs.reverse();
+            }
+            let policy = RemotePolicy { last: 0, daily: days.len(), weekly: 0, monthly: 0 };
+            assert_eq!(plan_remote_expiry(&runs, "host", policy, &TimeZone::UTC).unwrap(), expired);
+        }
     }
 
     #[test]

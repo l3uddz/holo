@@ -283,6 +283,22 @@ mod tests {
         assert_eq!(render(&contents).unwrap(), text);
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_config_preserves_every_stack_with_quoted_paths_and_dotted_names(
+            names in proptest::collection::btree_set("app\\.[a-z0-9_.-]{1,10}", 1..8),
+            directory in "[a-zA-Z0-9 _.'\"\\\\$#é界-]{0,24}",
+        ) {
+            let mut contents = Contents::default();
+            for name in names {
+                let path = PathBuf::from(format!("/srv/stacks {directory}/{name}"));
+                contents.stacks.insert(name, path);
+            }
+            let loaded = parse(&render(&contents).unwrap()).unwrap();
+            assert_eq!(loaded.stacks, contents.stacks);
+        }
+    }
+
     #[test]
     fn round_trips_dotted_names_and_unusual_paths() {
         let mut contents = Contents::default();

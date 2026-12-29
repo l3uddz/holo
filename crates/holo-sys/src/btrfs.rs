@@ -1216,6 +1216,19 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_nocow_traversal_rejects_parent_steps_at_any_depth(
+            before in proptest::collection::vec("[a-z]{1,12}", 0..8),
+            after in proptest::collection::vec("[a-z]{1,12}", 0..8),
+        ) {
+            let mut relative: PathBuf = before.iter().collect();
+            relative.push("..");
+            relative.extend(after);
+            assert!(relative_components(&relative, &Path::new("/data").join(&relative)).is_err());
+        }
+    }
+
     #[test]
     fn subvolume_ino_and_relative_components_enforce_boundaries() {
         assert!(is_subvolume_ino(256));

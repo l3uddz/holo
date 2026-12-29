@@ -24,8 +24,12 @@ description = "Run clippy with warnings as errors"
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
 [tasks.test]
-description = "Run all tests"
+description = "Run all tests including property tests"
 run = "cargo test --workspace --locked"
+
+[tasks.proptest]
+description = "Run just the property tests across all workspace crates"
+run = "cargo test --workspace --locked --tests proptest_"
 
 [tasks.mutants]
 description = "Run mutation tests on changes against the base branch"

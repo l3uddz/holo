@@ -511,6 +511,24 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_external_asset_redirects_keep_the_query_but_lose_authorization(
+            host in "[a-z]{1,16}", path in "[a-z0-9/]{1,24}", token in "[a-zA-Z0-9_-]{8,32}",
+        ) {
+            let here = uri("https://api.example.com/releases/latest");
+            let api = Origin::of(&here).unwrap();
+            let token = format!("signature-{token}");
+            let location = format!("//api.example.com.{host}.example.com/{path}?sig={token}");
+            let redirect = headers(&[("location", &location)]);
+            let err = next_hop(&here, &redirect, Accept::Json, &api).unwrap_err();
+            assert!(!format!("{err:#}").contains(&token));
+            let target = next_hop(&here, &redirect, Accept::Binary, &api).unwrap();
+            assert_eq!(target.to_string(), format!("https:{location}"));
+            assert!(!may_send_token(&target, &api));
+        }
+    }
+
     #[test]
     fn keeps_api_redirects_on_the_api_origin() {
         let api = github();

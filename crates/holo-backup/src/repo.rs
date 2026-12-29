@@ -850,6 +850,36 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_restic_tags_keep_each_app_and_canonical_id_after_copy(
+            names in proptest::collection::btree_set("app[éa-z0-9,%]{1,12},%2C", 1..10),
+        ) {
+            let mut snapshots = Vec::new();
+            let mut expected = Vec::new();
+            for (i, name) in names.into_iter().enumerate() {
+                let original = format!("{i:064x}");
+                let copy = format!("{:064x}", i + 100);
+                let tags = build_app_tags("20260101T030000Z", &name, "media", "snapshot");
+                // Restic splits each --tag argument at commas.
+                let joined = tags.join(",");
+                let fields: Vec<_> = joined.split(',').collect();
+                snapshots.push(snap(&copy, Some(&original), "host", &fields));
+                expected.push((name, original, copy));
+            }
+            let groups = group_snapshots(snapshots);
+            assert_eq!(groups.len(), 1);
+            let run = &groups[0];
+            assert_eq!(run.apps.len(), expected.len());
+            for (name, original, copy) in expected {
+                let found = run.find_app(&name, "media", &original).unwrap();
+                assert_eq!(found.id, copy);
+                assert!(run.find_app(&name, "other", &original).is_none());
+                assert!(run.find_app(&name, "media", &"f".repeat(64)).is_none());
+            }
+        }
+    }
+
     #[test]
     fn encodes_and_decodes_commas_and_percents_in_app_tags() {
         for name in ["plex", "app,one", "100%real,app%2C"] {

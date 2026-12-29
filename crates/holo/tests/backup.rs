@@ -5616,6 +5616,21 @@ fn remote_tag_repair_runs_prune_before_clearing_prune_pending() {
 }
 
 #[test]
+fn backup_ls_lists_an_invalid_calendar_date_without_an_age() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let repo = fx.local_repo();
+    fx.restic_raw(&repo, &["init"]);
+    inject_orphan_gamma(&fx, &repo, "20260230T030000Z");
+
+    fx.holo()
+        .args(["backup", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("20260230T030000Z  incomplete"));
+}
+
+#[test]
 fn retagged_run_timestamp_cannot_inspect_or_displace_healthy_backup() {
     let fx = Fixture::new();
     // Create an older config-only run at FIRST_RUN, then a healthy app run at SECOND_RUN.

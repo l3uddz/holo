@@ -873,6 +873,35 @@ mod tests {
         assert_eq!(run_time("<odd>"), "&lt;odd&gt;");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_truncated_notifications_keep_the_longest_complete_html_prefix(
+            tokens in proptest::collection::vec(
+                proptest::sample::select(&["a", "é", "🚀", "&amp;", "&lt;", "&gt;", "<b>Run</b>"]),
+                1..40,
+            ),
+            limit in 1usize..80,
+        ) {
+            let message = tokens.concat();
+            let result = cut_markup(&message, limit);
+            if message.chars().count() <= limit {
+                assert_eq!(result, message);
+            } else {
+                let kept = result.strip_suffix('…').unwrap();
+                assert!(result.chars().count() <= limit);
+                let mut prefix = String::new();
+                for token in tokens {
+                    if prefix == kept {
+                        assert!(prefix.chars().count() + token.chars().count() >= limit);
+                        break;
+                    }
+                    prefix.push_str(token);
+                }
+                assert_eq!(kept, prefix);
+            }
+        }
+    }
+
     #[test]
     fn cuts_a_message_without_leaving_a_split_tag_entity_or_label() {
         for (text, limit, cut) in [

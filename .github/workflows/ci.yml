@@ -36,7 +36,11 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: mise run test
+      - name: Run workspace tests including property tests
+        # Explore new inputs on each run and replay them on a retry.
+        env:
+          PROPTEST_RNG_SEED: ${{ github.run_id }}
+        run: mise run test
 
   deny:
     name: deny

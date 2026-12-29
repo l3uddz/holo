@@ -700,6 +700,23 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_image_cleanup_protects_exact_id_prefixes_only(
+            hex in "[0-9a-f]{64}", len in 1..=64usize, qualified in proptest::bool::ANY,
+        ) {
+            let id = format!("sha256:{hex}");
+            let prefix = if qualified { "sha256:" } else { "" };
+            let mut declared = format!("{prefix}{}", &hex[..len]);
+            let pulled = refs(&["example/app:1"]);
+            assert!(matches!(verdict(&id, &[], &pulled, &refs(&[&declared])), Verdict::Keep(_)));
+
+            let last = declared.pop().unwrap();
+            declared.push(if last == '0' { '1' } else { '0' });
+            assert_eq!(verdict(&id, &[], &pulled, &refs(&[&declared])), Verdict::Remove);
+        }
+    }
+
     #[test]
     fn keeps_what_a_service_names_by_id_or_digest() {
         let old = id('1');

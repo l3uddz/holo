@@ -284,6 +284,32 @@ mod tests {
     use crate::palette::tests::fixture;
     use clap::Command;
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_submitted_forms_preserve_repeated_options_and_flag_like_positionals(
+            values in proptest::collection::vec("[-=A-Za-z0-9é]{1,12}", 1..6),
+            file in "-[ a-z0-9=界-]{1,24}",
+        ) {
+            let mut cli = Command::new("holo").subcommand(
+                Command::new("example")
+                    .arg(Arg::new("file").required(true))
+                    .arg(Arg::new("include").long("include").action(ArgAction::Append)),
+            );
+            cli.build();
+            let catalog = Catalog::new(&cli);
+            let mut form = open(&catalog, "example");
+            set_text(&mut form, "file", &file);
+            set_text(&mut form, "include", &values.join("  "));
+            let action = form.submit(&catalog).unwrap();
+            let args = std::iter::once("holo").chain(action.args.iter().map(String::as_str));
+            let matches = cli.try_get_matches_from(args).unwrap();
+            let command = matches.subcommand_matches("example").unwrap();
+            assert_eq!(command.get_one::<String>("file"), Some(&file));
+            let includes = command.get_many::<String>("include").unwrap();
+            assert_eq!(includes.collect::<Vec<_>>(), values.iter().collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn form_words_round_trip_through_clap() {
         let mut cli = Command::new("holo").subcommand(

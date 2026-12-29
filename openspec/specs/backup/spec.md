@@ -727,13 +727,19 @@ With `--dry-run`, `holo backup create` SHALL print the target repository, mode a
 
 ### Requirement: Run list layout
 
-Each run line of `holo backup ls`, with or without `--remote` or `--all`, SHALL start with the run name, one space, and the age of the run in parentheses: `just now` below one minute, else `<n>m ago`, `<n>h ago` or `<n>d ago` in the largest unit that fits. holo SHALL pad every column except the last to its widest cell, with two spaces between columns. The total line SHALL not be padded.
+Each run line of `holo backup ls`, with or without `--remote` or `--all`, SHALL start with the run name. For a valid UTC date and time on or after the Unix epoch, holo SHALL append one space and the age in parentheses. The age is `just now` below one minute, else `<n>m ago`, `<n>h ago` or `<n>d ago` in the largest unit that fits. Otherwise holo SHALL omit the age. holo SHALL pad every column except the last to its widest cell, with two spaces between columns. The total line SHALL not be padded.
 
 #### Scenario: Age of a run
 
 - **GIVEN** the run `20261202T030000Z` in `backup_dir`, and the time is 2026-12-02 06:00 UTC
 - **WHEN** the user runs `holo backup ls`
 - **THEN** its line starts with `20261202T030000Z (3h ago)  `
+
+#### Scenario: An impossible run date
+
+- **GIVEN** a snapshot tagged `run:20260230T030000Z` in an incomplete run
+- **WHEN** the user runs `holo backup ls`
+- **THEN** the list shows `20260230T030000Z` and the state `incomplete` without an age
 
 ### Requirement: Total of the runs
 
@@ -1059,7 +1065,7 @@ When `backup_keep_local >= 1` and `backup_min_free > 0`, holo SHALL skip `holo b
 
 ### Requirement: Show backup run details
 
-`holo backup show [RUN] [--remote] [--host <host>] [--json]` SHALL read `manifest.toml` from `kind:config` (default `latest`) with `--no-lock` and without taking `backup.lock`, targeting the active repo (remote when `--remote`/`--host` is given or `backup_keep_local` is `0`). It SHALL print metadata, target rows, errors, warnings, exclusions, and skipped paths on stdout with stored secrets redacted, refusing incomplete runs.
+`holo backup show [RUN] [--remote] [--host <host>] [--json]` SHALL read `manifest.toml` from `kind:config` (default `latest`) with `--no-lock` and without taking `backup.lock` in the active repo (remote for `--remote`, `--host` or `backup_keep_local = 0`). It SHALL refuse incomplete runs and print metadata, target rows, errors, warnings, exclusions and skipped paths on stdout with stored secrets redacted. Plain text SHALL use the run list's age rules.
 
 #### Scenario: Inspect latest run
 
