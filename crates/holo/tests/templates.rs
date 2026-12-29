@@ -1890,7 +1890,9 @@ fn a_resumed_update_rewrites_files_from_repositories() {
         .env("MEDIA_DIR", "/srv/media")
         .assert()
         .success()
-        .stderr(predicate::str::contains("of media/plex from 1.4.0 to 1.5.0"))
+        .stderr(predicate::str::contains(
+            "of media/plex from 1.4.0 to 1.5.0",
+        ))
         // The variable is set.
         .stderr(predicate::str::contains("needs MEDIA_DIR").not());
     let compose = fx.compose("media/plex");

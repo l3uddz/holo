@@ -5302,7 +5302,9 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
             "\n· next steps for caddy:\n    1. allow TCP 80 and TCP 443 to this host",
         ))
         .stderr(predicate::str::contains("UDP 443").not())
-        .stderr(predicate::str::contains("\n    4. run `holo docker up infra`\n"))
+        .stderr(predicate::str::contains(
+            "\n    4. run `holo docker up infra`\n",
+        ))
         .stderr(predicate::str::contains(
             "holo docker new <stack>/<name> --image <image> --direct <port>",
         ))
