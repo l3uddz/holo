@@ -373,4 +373,56 @@ mod tests {
             render_builtin_upgrade("infra/caddy", &file, Template::Caddy, 9, Some(8)).unwrap();
         assert!(result.is_none());
     }
+
+    #[test]
+    fn update_templates_skips_file_stack_and_fails_on_unreadable_stack_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+
+        let file_stack = tmp.path().join("file-stack");
+        fs::create_dir(&file_stack).unwrap();
+        config.add_stack("file-stack", &file_stack).unwrap();
+        fs::remove_dir(&file_stack).unwrap();
+        fs::write(&file_stack, "").unwrap();
+
+        let broken_parent = tmp.path().join("broken-parent");
+        let broken_stack = broken_parent.join("stack");
+        fs::create_dir_all(&broken_stack).unwrap();
+        config.add_stack("broken", &broken_stack).unwrap();
+        fs::remove_dir_all(&broken_parent).unwrap();
+        fs::write(&broken_parent, "").unwrap();
+
+        let client = Client::new(&config, "test").unwrap();
+        let report = update_templates(&config, &client, true, false);
+        assert!(report.failed);
+        assert_eq!(report.services.len(), 1);
+        assert_eq!(report.services[0].id, "broken");
+        assert_eq!(report.services[0].status, TemplateStatus::Failed);
+    }
+
+    #[test]
+    fn check_mode_with_force_reports_edited_template_without_rewriting_file() {
+        let body = "# edited caddy v8\nservices: {}\n";
+        let edited_v8 = format!(
+            "# holo-template: template=caddy version=8 service=caddy sha256={}\n{body}# hand edit\n",
+            managed::sha256(body.as_bytes())
+        );
+        let (tmp, file) = write_inspected(&edited_v8);
+        assert!(file.edited);
+
+        let status = act(
+            "infra/caddy",
+            tmp.path(),
+            &file,
+            Mode {
+                check: true,
+                force: true,
+            },
+        );
+        assert_eq!(status, TemplateStatus::Edited);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(SERVICE_FILE)).unwrap(),
+            edited_v8
+        );
+    }
 }

@@ -235,4 +235,159 @@ mod tests {
         std::fs::write(root.join(".holo-stack"), "").unwrap();
         assert!(Stack::open_registered("media", root).is_ok());
     }
+
+    #[test]
+    fn backup_services_and_staged_services_report_enabled_disabled_and_dangling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/compose.yml"), "services: {}\n").unwrap();
+        std::fs::create_dir_all(root.join("off")).unwrap();
+        std::fs::write(root.join("off/compose.yml"), "services: {}\n").unwrap();
+        std::fs::write(root.join("off/.disabled"), "").unwrap();
+
+        let services = backup_services(root).unwrap();
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].name, "off");
+        assert!(!services[0].enabled);
+        assert_eq!(services[1].name, "web");
+        assert!(services[1].enabled);
+
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing.yml"), root.join("linked/compose.yml"))
+            .unwrap();
+        let staged = staged_services(root).unwrap();
+        assert_eq!(
+            staged,
+            BTreeSet::from(["linked".to_owned(), "off".to_owned(), "web".to_owned()])
+        );
+    }
+
+    #[test]
+    fn check_backup_nesting_rejects_inner_and_outer_nested_stacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        let sibling = dir.path().join("sibling");
+        for stack in [&outer, &inner, &sibling] {
+            std::fs::create_dir_all(stack).unwrap();
+            std::fs::write(stack.join(".holo-stack"), "").unwrap();
+        }
+        let mut config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        config.add_stack("outer", &outer).unwrap();
+        config.add_stack("sibling", &sibling).unwrap();
+        check_backup_nesting(&config, "outer", &outer).unwrap();
+
+        // Write nested config directly to bypass `add_stack` nesting checks.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[stacks]\nouter = \"{}\"\ninner = \"{}\"\n",
+                outer.display(),
+                inner.display()
+            ),
+        )
+        .unwrap();
+        let nested = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let err_outer = check_backup_nesting(&nested, "outer", &outer).unwrap_err();
+        assert!(
+            err_outer.to_string().contains("is inside stack"),
+            "{err_outer:#}"
+        );
+        let err_inner = check_backup_nesting(&nested, "inner", &inner).unwrap_err();
+        assert!(
+            err_inner.to_string().contains("is inside stack"),
+            "{err_inner:#}"
+        );
+    }
+
+    #[test]
+    fn project_extracts_backup_labels_nocow_binds_and_volumes() {
+        let resolved = serde_json::json!({
+            "services": {
+                "plex": {
+                    "labels": {
+                        "holo.backup.exclude": "Cache/$$1",
+                        "holo.btrfs.nocow": "/config/db",
+                        "other": "ignored"
+                    },
+                    "volumes": [
+                        {"type": "bind", "source": "/opt/plex/$$cfg", "target": "/config"},
+                        {"type": "volume", "source": "plex_cache", "target": "/cache"},
+                        {"type": "tmpfs", "target": "/tmp"}
+                    ]
+                }
+            }
+        });
+        let services = project(&resolved);
+        assert_eq!(services.len(), 1);
+        let svc = &services[0];
+        assert_eq!(svc.name, "plex");
+        assert_eq!(
+            svc.backup_labels
+                .get("holo.backup.exclude")
+                .map(String::as_str),
+            Some("Cache/$1")
+        );
+        assert_eq!(svc.nocow_label.as_deref(), Some("/config/db"));
+        assert_eq!(svc.binds.len(), 1);
+        assert_eq!(svc.binds[0].source, PathBuf::from("/opt/plex/$cfg"));
+        assert_eq!(svc.volumes, ["plex_cache"]);
+    }
+
+    #[test]
+    fn backup_view_and_cancellable_resolve_compose_and_stop_on_cancel() {
+        use holo_config::Key;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD_BIN_ENV: &str = "HOLO_TEST_VIEW_BACKUP_BIN";
+        let Some(bin_dir) = std::env::var_os(CHILD_BIN_ENV) else {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "view::tests::backup_view_and_cancellable_resolve_compose_and_stop_on_cancel",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_BIN_ENV, &bin)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .status()
+                .unwrap();
+            assert!(status.success(), "child view probe failed: {status}");
+            return;
+        };
+
+        let docker = PathBuf::from(bin_dir).join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\nprintf '{\"name\":\"apps\",\"services\":{\"web\":{\"volumes\":[{\"type\":\"bind\",\"source\":\"/opt/web\",\"target\":\"/data\"}]}}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let stack = dir.path().join("apps");
+        std::fs::create_dir_all(stack.join("web")).unwrap();
+        std::fs::write(stack.join("web/compose.yml"), "services: {}\n").unwrap();
+
+        let mut config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        config.set(Key::DockerGid, "999").unwrap();
+        config.add_stack("apps", &stack).unwrap();
+
+        let views = backup_view(&config).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].name, "apps");
+        assert_eq!(views[0].compose.as_ref().unwrap().len(), 1);
+
+        let active = CancelHandle::new();
+        let views_cancel = backup_view_cancellable(&config, &active).unwrap();
+        assert_eq!(views_cancel.len(), 1);
+
+        let cancelled = CancelHandle::new();
+        cancelled.cancel();
+        let err = backup_view_cancellable(&config, &cancelled).err().unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+    }
 }

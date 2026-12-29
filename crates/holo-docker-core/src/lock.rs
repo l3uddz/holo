@@ -258,4 +258,12 @@ mod tests {
         assert!(meta.file_type().is_file());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
+
+    #[test]
+    fn ensure_locks_dir_reports_create_errors_other_than_already_exists() {
+        let tmp = TempDir::new().unwrap();
+        let too_long = tmp.path().join("x".repeat(256));
+        let err = ensure_locks_dir(&too_long).unwrap_err();
+        assert!(err.to_string().contains("failed to create"), "{err:#}");
+    }
 }

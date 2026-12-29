@@ -83,4 +83,41 @@ mod tests {
         let err = read(&link).unwrap_err().to_string();
         assert!(err.contains("is a link to a missing file"), "{err}");
     }
+
+    #[test]
+    fn non_not_found_open_error_fails_and_clean_file_emits_no_warning() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        fs::write(&file, "").unwrap();
+        assert!(read(&file.join(".env")).is_err());
+
+        let clean = tmp.path().join("clean.env");
+        fs::write(&clean, "A=1\nB=2\n").unwrap();
+        let captured = BufWriter::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let values = tracing::subscriber::with_default(subscriber, || read(&clean)).unwrap();
+        assert_eq!(values.get("A").map(String::as_str), Some("1"));
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!logs.contains("ignored"), "{logs}");
+    }
 }

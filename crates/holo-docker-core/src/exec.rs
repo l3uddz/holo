@@ -804,9 +804,100 @@ mod tests {
 
     #[test]
     fn run_passes_stdin_and_reports_a_failure() {
-        let (result, out) = run_sh("cat; exit 3", Some("token\n"));
+        let (result, out) = run_sh("timeout 2 cat; exit 3", Some("token\n"));
         assert_eq!(out, "    token\n");
         let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("failed"), "{err:#}");
+    }
+
+    #[test]
+    fn layer_progress_and_env_error_enforce_exact_boundaries() {
+        // Exactly 13 bytes (12 hex + space, no status text) must not match.
+        assert!(!is_layer_progress(b"5a02ea32f356 "));
+        assert!(is_layer_progress(b"5a02ea32f356 x"));
+
+        // `": line "` without digits must not append an empty line suffix.
+        assert_eq!(
+            indented(b"failed to read /srv/app/.env: line : secret\n"),
+            b"    failed to read /srv/app/.env (holo hides the rest: it can quote a value)\n"
+        );
+    }
+
+    #[test]
+    fn runner_docker_run_and_spawn_distinguish_missing_vs_other_errors() {
+        let tmp = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("/bin/sh", tmp.path().join("docker")).unwrap();
+        let envs = [("PATH".to_owned(), tmp.path().to_string_lossy().into_owned())];
+        let noop = Interrupt::noop();
+        let runner = Runner::new(tmp.path(), &envs, &noop);
+        runner.docker_run(&["-c", "true"]).unwrap();
+        assert!(runner.docker_run(&["-c", "exit 1"]).is_err());
+
+        let missing = Cmd::new("holo-missing-bin-xyz", ["a"])
+            .output(tmp.path())
+            .unwrap_err();
+        assert!(
+            missing.to_string().contains("not found on PATH"),
+            "{missing:#}"
+        );
+
+        let not_a_dir = tmp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let bad_dir = Cmd::new("sh", ["-c", "true"])
+            .output(&not_a_dir)
+            .unwrap_err();
+        assert!(
+            bad_dir.to_string().contains("failed to run")
+                && !bad_dir.to_string().contains("not found on PATH"),
+            "{bad_dir:#}"
+        );
+    }
+
+    #[test]
+    fn output_cancellable_and_own_group_enforce_process_groups_and_errors() {
+        let tmp = TempDir::new().unwrap();
+        let active_cancel = CancelHandle::new();
+        let out = Cmd::new("sh", ["-c", "printf ok"])
+            .output_cancellable(tmp.path(), &active_cancel)
+            .unwrap();
+        assert_eq!(out, "ok");
+
+        let failed = Cmd::new("sh", ["-c", "exit 2"])
+            .output_cancellable(tmp.path(), &active_cancel)
+            .unwrap_err();
+        assert!(failed.to_string().contains("failed"), "{failed:#}");
+
+        let missing = Cmd::new("holo-missing-bin-xyz", ["a"])
+            .output_cancellable(tmp.path(), &active_cancel)
+            .unwrap_err();
+        assert!(
+            missing.to_string().contains("not found on PATH"),
+            "{missing:#}"
+        );
+
+        let cancelled = CancelHandle::new();
+        cancelled.cancel();
+        let interrupted = Cmd::new("sh", ["-c", "true"])
+            .output_cancellable(tmp.path(), &cancelled)
+            .unwrap_err();
+        assert!(
+            interrupted.to_string().contains("failed to run")
+                && !interrupted.to_string().contains("not found on PATH"),
+            "{interrupted:#}"
+        );
+
+        let check_pgid = |cmd: Cmd| {
+            let stat = cmd.output(tmp.path()).unwrap();
+            let pid = stat.split_whitespace().next().unwrap();
+            let (_, rest) = stat.rsplit_once(") ").unwrap();
+            let group_id = rest.split_whitespace().nth(2).unwrap();
+            assert_eq!(
+                pid, group_id,
+                "child must lead its own process group: {stat}"
+            );
+        };
+        check_pgid(Cmd::new("sh", ["-c", "exec cat /proc/self/stat"]).own_group(true));
+        let active_interrupt = crate::interrupt::test_active();
+        check_pgid(Cmd::new("sh", ["-c", "exec cat /proc/self/stat"]).interrupt(&active_interrupt));
     }
 }

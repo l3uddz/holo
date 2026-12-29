@@ -113,7 +113,11 @@ fn inspect_one(path: &Path) -> Result<Option<Saved>> {
             .with_context(|| format!("failed to read link {}", path.display()))?;
         return Ok(Some(Saved::Symlink(target)));
     }
-    match fs::read(path) {
+    classify_read(path, fs::read(path))
+}
+
+fn classify_read(path: &Path, res: io::Result<Vec<u8>>) -> Result<Option<Saved>> {
+    match res {
         Ok(contents) => Ok(Some(Saved::File(contents))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(Saved::Missing)),
         Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
@@ -153,10 +157,14 @@ fn restore_one(path: &Path, saved: &Saved) -> Result<()> {
 }
 
 fn restore_symlink(path: &Path, target: &Path) -> Result<()> {
+    restore_symlink_with_counter(path, target, &LINK_COUNTER)
+}
+
+fn restore_symlink_with_counter(path: &Path, target: &Path, counter: &AtomicU32) -> Result<()> {
     let dir = holo_sys::fs::parent_dir(path);
     let pid = std::process::id();
     for _ in 0..64 {
-        let n = LINK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let n = counter.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".holo.restore.{pid}.{n}.tmp"));
         match unix_fs::symlink(target, &tmp) {
             Ok(()) => {
@@ -319,5 +327,60 @@ mod tests {
 
         assert!(snapshot.restore().is_err());
         assert_eq!(fs::read_to_string(&second).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn inspect_and_restore_report_non_not_found_errors_and_retargeted_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+
+        // ENOTDIR is neither missing nor ignorable during take or restore.
+        assert!(Snapshot::take([file.join("child")]).is_err());
+        let missing_under_file = Snapshot::take([]).unwrap().and_missing(file.join("child"));
+        assert!(missing_under_file.restore().is_err());
+
+        // `classify_read` maps NotFound to Missing and propagates other I/O errors.
+        assert!(matches!(
+            classify_read(&file, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap(),
+            Some(Saved::Missing)
+        ));
+        assert!(
+            classify_read(&file, Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err()
+        );
+
+        // Retargeting an existing symlink to another target must be restored.
+        let target_a = tmp.path().join("a");
+        let target_b = tmp.path().join("b");
+        let link = tmp.path().join("live.yml");
+        symlink(&target_a, &link).unwrap();
+        let snap = Snapshot::take([link.clone()]).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&target_b, &link).unwrap();
+        snap.restore().unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target_a);
+    }
+
+    #[test]
+    fn restore_symlink_skips_occupied_temp_name_and_fails_fast_on_other_errors() {
+        let tmp = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let occupied = tmp.path().join(format!(".holo.restore.{pid}.0.tmp"));
+        fs::write(&occupied, "occupied").unwrap();
+        let link = tmp.path().join("restored.yml");
+        let target = tmp.path().join("target.yml");
+        let counter = AtomicU32::new(0);
+        restore_symlink_with_counter(&link, &target, &counter).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        let missing_dir = tmp.path().join("nope/link.yml");
+        let fail_counter = AtomicU32::new(0);
+        let err = restore_symlink_with_counter(&missing_dir, &target, &fail_counter).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to restore symlink"),
+            "{err:#}"
+        );
+        assert_eq!(fail_counter.load(Ordering::Relaxed), 1);
     }
 }

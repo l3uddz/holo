@@ -1,14 +1,15 @@
 //! Interactive terminal prompting and secret echo suppression for template
 //! questions.
 
-use std::io::{self, BufRead, Write};
-use std::os::fd::BorrowedFd;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, IsTerminal as _, Write};
+use std::os::fd::{AsFd as _, BorrowedFd};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_log::note;
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 
-use super::{Answer, Kind, Question};
+use super::{Answer, Kind, Question, Questions, Responses};
 
 pub(crate) struct Prompts<'a> {
     pub(crate) terminal: bool,
@@ -144,5 +145,127 @@ impl Prompts<'_> {
             input.pop();
         }
         Ok(input)
+    }
+}
+
+impl Questions {
+    /// Collects answers from `--set` and interactive standard-I/O prompts when
+    /// both stdin and stderr are terminals (or defaults otherwise).
+    pub(crate) fn ask_stdio(
+        &self,
+        service: &str,
+        set: &[String],
+        stored: &BTreeMap<String, Answer>,
+        variable_is_set: impl Fn(&str) -> bool,
+    ) -> Result<Responses> {
+        let stdin = io::stdin();
+        let terminal = stdin.is_terminal() && io::stderr().is_terminal();
+        let mut locked = stdin.lock();
+        let mut stderr = io::stderr();
+        self.ask(
+            service,
+            set,
+            stored,
+            variable_is_set,
+            &mut Prompts {
+                terminal,
+                echo_fd: terminal.then(|| stdin.as_fd()),
+                input: &mut locked,
+                output: &mut stderr,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+    use crate::questions::Metadata;
+
+    const PROBE_ENV: &str = "HOLO_TEST_PROMPT_PROBE";
+
+    fn run_in_script_pty(test_name: &str, probe_kind: &str, shell_suffix: &str) {
+        let exe = std::env::current_exe().unwrap();
+        let command = format!(
+            "exec \"$HOLO_TEST_EXE\" --exact '{test_name}' --test-threads=1 {shell_suffix}"
+        );
+        let output = Command::new("script")
+            .args(["--quiet", "--return", "--command", &command, "/dev/null"])
+            .env("HOLO_TEST_EXE", exe)
+            .env(PROBE_ENV, probe_kind)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "probe {probe_kind} failed ({:?}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn ask_stdio_requires_both_stdin_and_stderr_to_be_terminals() {
+        const TEST: &str =
+            "questions::prompt::tests::ask_stdio_requires_both_stdin_and_stderr_to_be_terminals";
+        if std::env::var_os(PROBE_ENV).as_deref() != Some("non_tty_stdin".as_ref()) {
+            run_in_script_pty(TEST, "non_tty_stdin", "< /dev/null");
+            return;
+        }
+        assert!(!io::stdin().is_terminal());
+        assert!(io::stderr().is_terminal());
+        let questions = Metadata::parse(
+            "description = 'Test'\n\
+             [[questions]]\n\
+             name = 'http3'\n\
+             ask = 'Enable HTTP/3?'\n\
+             type = 'yes-no'\n\
+             default = false\n",
+        )
+        .unwrap()
+        .questions;
+        let responses = questions
+            .ask_stdio("caddy", &[], &BTreeMap::new(), |_| false)
+            .unwrap();
+        assert_eq!(responses.answers.get("http3"), Some(&Answer::Bool(false)));
+    }
+
+    #[test]
+    fn echo_guard_disables_and_restores_terminal_echo_on_drop() {
+        const TEST: &str =
+            "questions::prompt::tests::echo_guard_disables_and_restores_terminal_echo_on_drop";
+        if std::env::var_os(PROBE_ENV).as_deref() != Some("echo_guard".as_ref()) {
+            run_in_script_pty(TEST, "echo_guard", "");
+            return;
+        }
+        let stdin = io::stdin();
+        assert!(stdin.is_terminal());
+        let mut initial = tcgetattr(&stdin).unwrap();
+        initial.local_modes.insert(LocalModes::ECHO);
+        tcsetattr(&stdin, OptionalActions::Now, &initial).unwrap();
+        assert!(
+            tcgetattr(&stdin)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+        );
+
+        let guard = EchoGuard::disable(stdin.as_fd()).unwrap();
+        assert!(
+            !tcgetattr(&stdin)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+        );
+        drop(guard);
+        assert!(
+            tcgetattr(&stdin)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+        );
     }
 }

@@ -216,6 +216,10 @@ impl State {
     }
 }
 
+fn is_poll_writable(count: usize, revents: PollFlags) -> bool {
+    count > 0 && revents.contains(PollFlags::OUT)
+}
+
 /// Tells the user that a second signal stopped holo at once. The command
 /// thread may hold the lock of stderr while it waits on a full pipe, so
 /// this writes to the descriptor itself, and only when it can take the
@@ -225,7 +229,7 @@ fn stopped_at_once(signal: Signal) {
     let stderr = std::io::stderr();
     let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
     let ready = poll(&mut fds, Some(&Timespec::default()))
-        .is_ok_and(|count| count > 0 && fds[0].revents().contains(PollFlags::OUT));
+        .is_ok_and(|count| is_poll_writable(count, fds[0].revents()));
     if ready {
         let _ = rustix::io::write(&stderr, line.as_bytes());
     }
@@ -356,8 +360,80 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_active() -> Interrupt {
+    Interrupt(Some(Arc::new(Session {
+        notifications: Vec::new(),
+        state: Mutex::default(),
+    })))
+}
+
+#[cfg(test)]
+pub(crate) fn test_interrupted() -> Interrupt {
+    Interrupt(Some(Arc::new(Session {
+        notifications: Vec::new(),
+        state: Mutex::new(State {
+            first: Some(Signal::INT),
+            group: None,
+        }),
+    })))
+}
+
+#[cfg(test)]
 mod tests {
+    use std::io::{ErrorKind, Write as _};
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use rustix::process::{kill_process, kill_process_group};
+
     use super::*;
+
+    struct ReapChild(Option<Child>);
+
+    impl Drop for ReapChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn proc_is_stopped(pid: Pid) -> bool {
+        let path = format!("/proc/{}/stat", pid.as_raw_nonzero());
+        match std::fs::read_to_string(&path) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
+            Err(err) if err.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
+    fn assert_proc_stopped(pid: Pid, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !proc_is_stopped(pid) {
+            assert!(Instant::now() < deadline, "{label} {pid:?} stayed alive");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_pid(pid_file: &Path) -> Pid {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pid_file)
+                && let Ok(raw) = text.trim().parse::<i32>()
+                && let Some(pid) = Pid::from_raw(raw)
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "descendant did not write pid");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn active_signals_filters_known_ignores_and_falls_back_on_unknown() {
@@ -373,9 +449,20 @@ mod tests {
     }
 
     #[test]
+    fn is_poll_writable_checks_count_and_out_flag() {
+        assert!(is_poll_writable(1, PollFlags::OUT));
+        assert!(!is_poll_writable(0, PollFlags::OUT));
+        assert!(!is_poll_writable(1, PollFlags::empty()));
+        assert!(!is_poll_writable(1, PollFlags::ERR));
+    }
+
+    #[test]
     fn output_or_message_clears_tracked_group_on_completion() {
         let dir = tempfile::TempDir::new().unwrap();
-        let (scope, session) = Scope::start().unwrap();
+        let session = Arc::new(Session {
+            notifications: Vec::new(),
+            state: Mutex::default(),
+        });
         let interrupt = Interrupt(Some(Arc::clone(&session)));
         let out = crate::exec::Cmd::new("sh", ["-c", "echo ok; echo warn >&2"])
             .interrupt(&interrupt)
@@ -383,6 +470,180 @@ mod tests {
             .unwrap();
         assert_eq!(out, "ok\n");
         assert!(lock(&session.state).group.is_none());
+    }
+
+    #[test]
+    fn interrupt_active_check_and_group_signaling() {
+        assert!(!Interrupt::noop().active());
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let session = Arc::new(Session {
+            notifications: vec![(Signal::INT, reader)],
+            state: Mutex::default(),
+        });
+        let interrupt = Interrupt(Some(Arc::clone(&session)));
+        assert!(interrupt.active());
+        interrupt.check().unwrap();
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("15").process_group(0);
+        let guard = ReapChild(Some(interrupt.spawn(&mut cmd).unwrap()));
+        let child_pid = Pid::from_child(guard.0.as_ref().unwrap());
+        writer.write_all(&[1]).unwrap();
+        let err = interrupt.check().unwrap_err();
+        assert!(err.is::<Interrupted>(), "{err:#}");
+        assert_proc_stopped(child_pid, "signaled group");
+        drop(guard);
+    }
+
+    #[test]
+    fn session_serve_processes_notifications_until_stop_socket_closes() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let (stop, wake) = UnixStream::pair().unwrap();
+        let session = Arc::new(Session {
+            notifications: vec![(Signal::TERM, reader)],
+            state: Mutex::default(),
+        });
+        let listener = Arc::clone(&session);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            listener.serve(&wake);
+            let _ = done_tx.send(());
+        });
+
+        writer.write_all(&[1]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&session.state).first.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "serve did not process notification"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&session.state).first, Some(Signal::TERM));
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "serve exited before stop socket closed"
+        );
+
+        stop.shutdown(Shutdown::Write).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("serve did not exit after stop socket closed");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn registrations_and_scope_drop_clean_up_resources() {
+        const CHILD_ENV: &str = "HOLO_TEST_INTERRUPT_SCOPE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interrupt::tests::registrations_and_scope_drop_clean_up_resources",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "child interrupt scope probe failed: {status}"
+            );
+            return;
+        }
+
+        let mut regs = Registrations::default();
+        let (_, mut reader) = regs.listen(Signal::USR1).unwrap();
+        let mut buf = [0_u8; 1];
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(regs);
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+
+        let (scope, _session) = Scope::start().unwrap();
+        let active = active_signals(unignored(&SIGNALS.map(Signal::as_raw)));
+        if let Some(sig) = active.first() {
+            assert_eq!(
+                holo_sys::signals::default_enabled(sig.as_raw()),
+                Some(false)
+            );
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            drop(scope);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Scope::drop hung waiting for worker");
+        if let Some(sig) = active.first() {
+            assert_eq!(holo_sys::signals::default_enabled(sig.as_raw()), Some(true));
+        }
+    }
+
+    #[test]
+    fn scope_drop_joins_worker_before_returning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (stop, mut wake) = UnixStream::pair().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let worker = thread::spawn(move || {
+            let mut byte = [0_u8; 1];
+            let _ = wake.read(&mut byte);
+            thread::sleep(Duration::from_millis(80));
+            flag.store(true, Ordering::Release);
+        });
+        let scope = Scope {
+            defaults: ConditionalDefaults::register(&[], "test").unwrap(),
+            stop,
+            worker: Some(worker),
+            _registrations: Registrations::default(),
+        };
         drop(scope);
+        assert!(
+            finished.load(Ordering::Acquire),
+            "Scope::drop returned before joining worker"
+        );
+    }
+
+    #[test]
+    fn interrupt_wait_kills_surviving_group_descendants_when_interrupted() {
+        struct KillPid(Option<Pid>);
+        impl Drop for KillPid {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = kill_process(pid, Signal::KILL);
+                }
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("desc.pid");
+        let session = Arc::new(Session {
+            notifications: Vec::new(),
+            state: Mutex::default(),
+        });
+        let interrupt = Interrupt(Some(Arc::clone(&session)));
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"sleep 15 & printf '%s\n' "$!" > "$1.tmp" && mv "$1.tmp" "$1""#,
+            "sh",
+        ])
+        .arg(&pid_file)
+        .process_group(0);
+        let child = interrupt.spawn(&mut cmd).unwrap();
+        let desc = wait_for_pid(&pid_file);
+        let _kill_desc = KillPid(Some(desc));
+        lock(&session.state).first = Some(Signal::INT);
+
+        let err = interrupt.wait(child).unwrap_err();
+        assert!(err.is::<Interrupted>(), "{err:#}");
+        assert_proc_stopped(desc, "group descendant");
     }
 }

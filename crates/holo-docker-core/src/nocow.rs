@@ -1362,4 +1362,230 @@ mod tests {
             vec![("plex".to_owned(), PathBuf::from("config/Databases"))]
         );
     }
+
+    #[test]
+    fn parse_helpers_handle_null_empty_tmpfs_and_shorthand_variants() {
+        let null_line = r#""/app" [{"Type":"tmpfs","Destination":"/tmp"}] {} null"#;
+        let parsed_null = parse_inspect_line(null_line).unwrap();
+        assert_eq!(parsed_null.label, None);
+        assert_eq!(
+            parsed_null.mounts,
+            [Mount {
+                target: PathBuf::from("/tmp"),
+                kind: MountKind::Other("tmpfs"),
+            }]
+        );
+        let empty_line = r#""/app" [] {} """#;
+        assert_eq!(parse_inspect_line(empty_line).unwrap().label, None);
+
+        assert_eq!(
+            parse_resolved_volume(&json!({"type": "tmpfs", "target": "/run"})),
+            Some(Mount {
+                target: PathBuf::from("/run"),
+                kind: MountKind::Other("tmpfs"),
+            })
+        );
+        assert_eq!(
+            parse_template_volume(&json!({"type": "tmpfs", "target": "/run"})),
+            Some(Mount {
+                target: PathBuf::from("/run"),
+                kind: MountKind::Other("tmpfs"),
+            })
+        );
+        assert_eq!(
+            parse_template_volume(&json!({"type": "volume", "source": "named", "target": "/data"})),
+            Some(Mount {
+                target: PathBuf::from("/data"),
+                kind: MountKind::Other("volume"),
+            })
+        );
+
+        let mut single_tmpfs = Vec::new();
+        parse_tmpfs_field(&json!({"tmpfs": "/cache:rw"}), false, &mut single_tmpfs);
+        assert_eq!(
+            single_tmpfs,
+            [Mount {
+                target: PathBuf::from("/cache"),
+                kind: MountKind::Other("tmpfs"),
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_volume_shorthand_classifies_binds_volumes_and_readonly_flags() {
+        let cases = [
+            (
+                "/host/a:/cfg:ro",
+                false,
+                MountKind::Bind {
+                    source: PathBuf::from("/host/a"),
+                    read_only: true,
+                },
+            ),
+            (
+                "/host/a:/cfg:rw",
+                false,
+                MountKind::Bind {
+                    source: PathBuf::from("/host/a"),
+                    read_only: false,
+                },
+            ),
+            (
+                "./rel:/cfg",
+                false,
+                MountKind::Bind {
+                    source: PathBuf::from("./rel"),
+                    read_only: false,
+                },
+            ),
+            (
+                "~/home:/cfg",
+                false,
+                MountKind::Bind {
+                    source: PathBuf::from("~/home"),
+                    read_only: false,
+                },
+            ),
+            (
+                "${HOLO_DATA_DIR}/app:/cfg",
+                true,
+                MountKind::Bind {
+                    source: PathBuf::from("${HOLO_DATA_DIR}/app"),
+                    read_only: false,
+                },
+            ),
+            (
+                "${HOLO_DATA_DIR}/app:/cfg",
+                false,
+                MountKind::Other("volume"),
+            ),
+            ("named_vol:/cfg", true, MountKind::Other("volume")),
+        ];
+        for (spec, template_mode, expected_kind) in cases {
+            assert_eq!(
+                parse_volume_shorthand(spec, template_mode),
+                Some(Mount {
+                    target: PathBuf::from("/cfg"),
+                    kind: expected_kind,
+                }),
+                "{spec} (template={template_mode})"
+            );
+        }
+    }
+
+    #[test]
+    fn winning_mount_prefers_deeper_then_shadowing_then_first_entry() {
+        let rw_a = Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Bind {
+                source: PathBuf::from("/opt/a"),
+                read_only: false,
+            },
+        };
+        let rw_b = Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Bind {
+                source: PathBuf::from("/opt/b"),
+                read_only: false,
+            },
+        };
+        let tmpfs = Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Other("tmpfs"),
+        };
+        let vol = Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Other("volume"),
+        };
+        let deep_rw = Mount {
+            target: PathBuf::from("/config/db"),
+            kind: MountKind::Bind {
+                source: PathBuf::from("/opt/db"),
+                read_only: false,
+            },
+        };
+
+        assert_eq!(
+            winning_mount(Path::new("/config/x"), &[rw_a.clone(), rw_b]),
+            Some(&rw_a)
+        );
+        assert_eq!(
+            winning_mount(Path::new("/config/x"), &[rw_a.clone(), tmpfs.clone()]),
+            Some(&tmpfs)
+        );
+        assert_eq!(
+            winning_mount(Path::new("/config/x"), &[tmpfs.clone(), rw_a]),
+            Some(&tmpfs)
+        );
+        assert_eq!(
+            winning_mount(Path::new("/config/x"), &[tmpfs.clone(), vol]),
+            Some(&tmpfs)
+        );
+        assert_eq!(
+            winning_mount(Path::new("/config/db/x"), &[tmpfs, deep_rw.clone()]),
+            Some(&deep_rw)
+        );
+    }
+
+    #[test]
+    fn template_source_parent_dir_and_skip_reason_display_enforce_rules() {
+        for (src, expected) in [
+            ("${HOLO_DATA_DIR}/app", true),
+            ("${HOLO_DATA_DIR}", false),
+            ("${HOLO_DATA_DIR}/.", false),
+            ("${HOLO_DATA_DIR}/$VAR", false),
+            ("${HOLO_DATA_DIR}/../escape", false),
+            ("/opt/app", false),
+        ] {
+            assert_eq!(is_template_data_dir_source(src), expected, "{src}");
+        }
+        assert!(has_parent_dir(Path::new("/opt/app/../secret")));
+        assert!(!has_parent_dir(Path::new("/opt/app")));
+
+        for (reason, expected) in [
+            (SkipReason::Unmapped, "unmapped"),
+            (SkipReason::Shadowed("tmpfs"), "shadowed by tmpfs"),
+            (SkipReason::ReadOnly, "read-only"),
+            (SkipReason::OutsideDataDir, "outside data_dir"),
+            (SkipReason::InvalidBindSource, "invalid bind source"),
+        ] {
+            assert_eq!(reason.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn same_fs_boundary_and_deepest_existing_dev_detect_device_changes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let expected_dev = fs::symlink_metadata(&root).unwrap().dev();
+        assert_eq!(
+            deepest_existing_dev(&root.join("missing/nested")),
+            Some((root.clone(), expected_dev))
+        );
+        assert!(same_fs_boundary(&root, &root.join("missing")));
+        assert!(!same_fs_boundary(&root, Path::new("/proc")));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn same_fs_boundary_detects_simulated_btrfs_boundary() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let non_btrfs = root.join("ext4");
+        fs::create_dir(&non_btrfs).unwrap();
+        let state = root.join("btrfs-state");
+        fs::write(
+            &state,
+            format!(
+                "root {}\nnonbtrfs {}\n",
+                root.display(),
+                non_btrfs.display()
+            ),
+        )
+        .unwrap();
+        holo_sys::btrfs::with_test_state(&state, || {
+            assert!(!same_fs_boundary(&root, &non_btrfs));
+            assert!(same_fs_boundary(&root, &root.join("sub")));
+        });
+    }
 }

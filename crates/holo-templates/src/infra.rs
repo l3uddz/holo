@@ -447,4 +447,29 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn managed_names_lists_built_in_services_and_helpers_for_folder_and_recorded_names() {
+        let tmp = TempDir::new().unwrap();
+        config_with(&tmp, &["infra"]);
+        let infra = Stack::open(&tmp.path().join("infra")).unwrap();
+        assert!(managed_names(&infra).unwrap().is_empty());
+
+        write(&infra.root().join("plain/compose.yml"), "services: {}\n");
+        from_template(&tmp, "infra", "dockflare", Template::Dockflare);
+        let caddy_path = from_template(&tmp, "infra", "caddy", Template::Caddy);
+        fs::rename(caddy_path.parent().unwrap(), infra.root().join("edge")).unwrap();
+
+        let expected = BTreeSet::from([
+            "caddy".to_owned(),
+            "caddy-socket-proxy".to_owned(),
+            "dockflare".to_owned(),
+            "dockflare-cloudflared".to_owned(),
+            "dockflare-redis".to_owned(),
+            "dockflare-socket-proxy".to_owned(),
+            "edge".to_owned(),
+            "edge-socket-proxy".to_owned(),
+        ]);
+        assert_eq!(managed_names(&infra).unwrap(), expected);
+    }
 }

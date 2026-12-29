@@ -3182,3 +3182,37 @@ fn templates_check_validates_holo_btrfs_nocow_entries() {
     assert_has(&stderr, &["\"plex\"", "service `plex`", "line 1", "tmpfs"]);
     assert_lacks(&stderr, &["secret-db"]);
 }
+
+#[test]
+fn docker_templates_downloads_archive_larger_than_one_mib() {
+    let fx = Fixture::new();
+    // Incompressible payload so the gzipped template archive exceeds 1 MiB.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut payload = vec![0_u8; 1_100_000];
+    for chunk in payload.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *chunk = state.to_le_bytes();
+    }
+    fx.github.publish_templates(
+        TEMPLATE_REPO_FIRST,
+        "v1.0.0",
+        &[
+            ("plex/compose.yml", TEMPLATE_COMPOSE),
+            ("plex/template.toml", TEMPLATE_TOML),
+            ("README.bin", &payload),
+        ],
+        Sums::Good,
+    );
+    let output = fx
+        .holo()
+        .env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPO_FIRST)
+        .args(["docker", "templates", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(template_names(&template_list(&output)).contains(&"plex"));
+}

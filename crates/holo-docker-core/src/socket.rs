@@ -218,4 +218,58 @@ mod tests {
         };
         assert!(gid_of("unix:///other", only_other).is_err());
     }
+
+    #[test]
+    fn docker_gid_logs_only_for_non_interrupt_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docker = tmp.path().join("docker");
+        fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [("PATH".to_owned(), tmp.path().to_string_lossy().into_owned())];
+
+        let capture = |interrupt: &Interrupt| {
+            let buf = BufWriter::default();
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let res = tracing::subscriber::with_default(subscriber, || {
+                docker_gid(&env, tmp.path(), interrupt)
+            });
+            let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            (res, logs)
+        };
+
+        let (res_err, logs_err) = capture(&Interrupt::noop());
+        assert_eq!(res_err, None);
+        assert!(
+            logs_err.contains("not detecting the Docker socket's GID"),
+            "{logs_err}"
+        );
+
+        let interrupted = crate::interrupt::test_interrupted();
+        let (res_int, logs_int) = capture(&interrupted);
+        assert_eq!(res_int, None);
+        assert!(
+            !logs_int.contains("not detecting the Docker socket's GID"),
+            "{logs_int}"
+        );
+    }
 }

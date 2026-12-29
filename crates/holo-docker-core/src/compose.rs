@@ -540,10 +540,21 @@ mod tests {
     #[test]
     fn default_network_may_only_carry_name_and_external() {
         let generated = serde_json::json!({
-            "networks": {"default": {"name": "holo", "external": true, "ipam": {}}}
+            "networks": {"default": {
+                "name": "holo",
+                "external": true,
+                "ipam": {},
+                "driver": null,
+                "labels": []
+            }}
         });
         assert!(check_default_network(&generated).is_ok());
         assert!(check_default_network(&serde_json::json!({})).is_ok());
+
+        let with_label = serde_json::json!({
+            "networks": {"default": {"name": "holo", "external": true, "labels": ["a=1"]}}
+        });
+        assert!(check_default_network(&with_label).is_err());
 
         let customised = serde_json::json!({
             "networks": {"default": {"name": "holo", "external": true, "driver": "bridge",
@@ -658,5 +669,52 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolved_for_backup_cancellable_parses_output_and_stops_when_cancelled() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD_BIN_ENV: &str = "HOLO_TEST_COMPOSE_BACKUP_BIN";
+        let Some(bin_dir) = std::env::var_os(CHILD_BIN_ENV) else {
+            let tmp = TempDir::new().unwrap();
+            let bin = tmp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "compose::tests::resolved_for_backup_cancellable_parses_output_and_stops_when_cancelled",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_BIN_ENV, &bin)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .status()
+                .unwrap();
+            assert!(status.success(), "child compose probe failed: {status}");
+            return;
+        };
+
+        let docker = PathBuf::from(bin_dir).join("docker");
+        fs::write(
+            &docker,
+            "#!/bin/sh\nprintf '{\"name\":\"apps\",\"services\":{\"web\":{}}}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tmp, stack) = stack_with(&["web"], &[]);
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.set(Key::DockerGid, "999").unwrap();
+
+        let active = CancelHandle::new();
+        let resolved =
+            resolved_for_backup_cancellable("apps", &stack, &config, true, &active).unwrap();
+        assert_eq!(resolved["name"], "apps");
+
+        let cancelled = CancelHandle::new();
+        cancelled.cancel();
+        assert!(
+            resolved_for_backup_cancellable("apps", &stack, &config, true, &cancelled).is_err()
+        );
     }
 }
