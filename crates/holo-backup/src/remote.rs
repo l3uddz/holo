@@ -777,10 +777,10 @@ remaining:            30 blobs / 40.1 MiB
             .unwrap();
         assert!(
             ls_all_section.lines().any(|line| {
-                line.contains("20261220T030000Z")
-                    && line.contains("local+remote")
-                    && !line.contains("local+remote(incomplete)")
-                    && line.contains("complete")
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.contains(&"20261220T030000Z")
+                    && words.contains(&"local+remote")
+                    && words.contains(&"complete")
             }),
             "expected synced local+remote run in ls --all:\n{ls_all_section}"
         );
@@ -973,12 +973,14 @@ exit 1
         );
         assert!(prune_logs.contains("pruned repository"), "{prune_logs}");
 
+        let before_direct = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap_or_default();
         assert_eq!(upload(direct_cfg).unwrap(), ExitCode::SUCCESS);
+        let after_direct = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        assert_remote_ops_log(cfg, &after_direct[before_direct.len()..]);
         assert_eq!(upload(cfg).unwrap(), ExitCode::SUCCESS);
-        assert_remote_ops_log(cfg, rem);
     }
 
-    fn assert_remote_ops_log(cfg: &Config, rem: &std::path::Path) {
+    fn assert_remote_ops_log(cfg: &Config, direct_remote_ops: &str) {
         let local_ops = std::fs::read_to_string(cfg.backup_dir().unwrap().join("ops.log")).unwrap();
         for expected in ["local:check", "local:prune"] {
             assert!(
@@ -986,11 +988,10 @@ exit 1
                 "missing {expected} in:\n{local_ops}"
             );
         }
-        let remote_ops = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
         for expected in ["remote:forget:rc2", "remote:prune"] {
             assert!(
-                remote_ops.lines().any(|line| line == expected),
-                "missing {expected} in:\n{remote_ops}"
+                direct_remote_ops.lines().any(|line| line == expected),
+                "missing {expected} in direct upload log:\n{direct_remote_ops}"
             );
         }
     }

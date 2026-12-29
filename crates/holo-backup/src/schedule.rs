@@ -958,23 +958,35 @@ exit 1
     fn verify_schedule_off_and_linger(cfg: &Config, xdg: &Path) {
         verify_linger_paths(xdg);
 
-        // Off removes both unit files and logs systemctl enable/disable/clean/daemon-reload.
+        let before_off = fs::read_to_string(xdg.join("systemctl.log")).unwrap();
+        assert!(
+            before_off
+                .lines()
+                .any(|line| line == "enable --now holo-backup.timer"),
+            "missing enable before Off in:\n{before_off}"
+        );
+
+        // Off removes both unit files and logs disable, clean, and daemon-reload.
         assert_eq!(run(cfg, &ScheduleCommand::Off).unwrap(), ExitCode::SUCCESS);
         assert!(matches!(status(None).unwrap(), ScheduleStatus::Off));
-        let sys_log = fs::read_to_string(xdg.join("systemctl.log")).unwrap();
+        let after_off = fs::read_to_string(xdg.join("systemctl.log")).unwrap();
+        let off_log = &after_off[before_off.len()..];
         for expected in [
-            "enable --now holo-backup.timer",
             "disable --now holo-backup.timer",
             "clean --what=state holo-backup.timer",
             "daemon-reload",
         ] {
             assert!(
-                sys_log.lines().any(|line| line == expected),
-                "missing {expected} in:\n{sys_log}"
+                off_log.lines().any(|line| line == expected),
+                "missing {expected} from Off in:\n{off_log}"
             );
         }
 
         // Single-unit remnants (only service or only timer) still run off().
+        verify_schedule_remnants();
+    }
+
+    fn verify_schedule_remnants() {
         let units = UnitFiles::new().unwrap();
         fs::write(units.folder.join(SERVICE), format!("{HEADER}\n[Service]\n")).unwrap();
         units.off().unwrap();

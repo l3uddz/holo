@@ -850,9 +850,21 @@ mod tests {
         // Directory must be hashed with tag `D` and recursively descend into children.
         fs::remove_file(&link).unwrap();
         fs::create_dir(&file).unwrap();
-        let fp_empty_sub = fp_dir();
-        fs::write(file.join("leaf"), b"1").unwrap();
-        assert_ne!(fp_dir(), fp_empty_sub);
+        let leaf = file.join("leaf");
+        fs::write(&leaf, b"1").unwrap();
+        let dir_stat = at::statat(dir_fd.as_fd(), "item", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let sub_fd = File::open(&file).unwrap();
+        let leaf_stat = at::statat(sub_fd.as_fd(), "leaf", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let mut expected_nested = Sha256::new();
+        expected_nested.update(b"{");
+        hash_entry(&mut expected_nested, b'D', b"item", &dir_stat);
+        expected_nested.update(b"{");
+        hash_entry(&mut expected_nested, b'F', b"leaf", &leaf_stat);
+        expected_nested.update(b"}}");
+        let fp_nested = fp_dir();
+        assert_eq!(fp_nested, hex(&expected_nested.finalize()));
+        fs::write(&leaf, b"12345").unwrap();
+        assert_ne!(fp_dir(), fp_nested);
 
         let meta_file = root.join("meta-file");
         let meta_link = root.join("meta-link");
