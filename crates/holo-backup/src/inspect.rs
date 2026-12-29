@@ -797,9 +797,6 @@ for a in "$@"; do
   prev="$a"
 done
 bak="${repo%/repo}"
-if [ -n "$bak" ] && [ -d "$bak" ]; then
-  printf '%s\n' "$*" >> "$bak/ops.log"
-fi
 dump_file() {
   while IFS= read -r line || [ -n "$line" ]; do
     printf '%s\n' "$line"
@@ -824,7 +821,24 @@ for arg in "$@"; do
       printf '{"version":2,"id":"repo123"}\n'
       exit 0
       ;;
-    forget|prune|cache|ls)
+    forget)
+      args=""
+      seen=0
+      for a in "$@"; do
+        if [ "$seen" = "1" ]; then
+          args="${args:+$args }$a"
+        elif [ "$a" = "forget" ]; then
+          seen=1
+        fi
+      done
+      printf 'forget:%s\n' "$args" >> "$bak/ops.log"
+      exit 0
+      ;;
+    prune)
+      printf 'prune\n' >> "$bak/ops.log"
+      exit 0
+      ;;
+    cache|ls)
       exit 0
       ;;
   esac
@@ -886,15 +900,12 @@ exit 1
             rm(&cfg, "20261202T030000Z", false).unwrap(),
             ExitCode::SUCCESS
         );
-        let ops = std::fs::read_to_string(root.join("bak/ops.log")).unwrap();
-        assert!(
-            ops.lines()
-                .any(|line| line.contains("forget") && line.contains("c1") && !line.contains("c2")),
-            "expected forget for c1 in ops.log:\n{ops}"
-        );
-        assert!(
-            ops.lines().any(|line| line.contains("prune")),
-            "expected prune in ops.log:\n{ops}"
+        let ops_text = std::fs::read_to_string(root.join("bak/ops.log")).unwrap();
+        let ops: Vec<&str> = ops_text.lines().collect();
+        assert_eq!(
+            ops,
+            ["forget:--retry-lock 30s c1", "prune"],
+            "expected exact forget+prune sequence in ops.log"
         );
     }
 
