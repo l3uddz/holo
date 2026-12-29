@@ -152,12 +152,7 @@ impl Session {
             .active
             .as_ref()
             .map_or_default(|active| routes(active.plan));
-        let has_direct = !direct.is_empty()
-            || kept.as_ref().is_ok_and(|kept| !kept.direct.is_empty())
-            || start
-                .active
-                .as_ref()
-                .is_some_and(|active| !active.services.direct.is_empty());
+        let has_direct = has_direct_routes(&direct, &kept, start.active.as_ref());
         let mut client = match interrupt.step(|| Client::new(start.config))? {
             Ok(client) => client,
             Err(err) => {
@@ -428,6 +423,12 @@ fn failure(step: &str, err: &anyhow::Error, has_direct: bool) -> Line {
     }
 }
 
+fn has_direct_routes(direct: &Named, kept: &Result<Services>, active: Option<&Active<'_>>) -> bool {
+    !direct.is_empty()
+        || kept.as_ref().is_ok_and(|kept| !kept.direct.is_empty())
+        || active.is_some_and(|active| !active.services.direct.is_empty())
+}
+
 fn emit(line: &Line) {
     match line.level {
         Level::Debug => debug!("{}", line.text),
@@ -461,5 +462,99 @@ mod tests {
         assert_eq!(failure("list", &refused, true).level, Level::Warn);
         let timeout = anyhow::anyhow!("the request timed out");
         assert_eq!(failure("list", &timeout, false).level, Level::Warn);
+    }
+
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_info(f: impl FnOnce()) -> String {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::level_filters::LevelFilter::INFO)
+            .with_writer(move || LogBuffer(std::sync::Arc::clone(&writer)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn gate_logs_warnings_and_promotes_skips_only_when_routes_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a/media");
+        let b = tmp.path().join("b/media");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join(".holo-stack"), "").unwrap();
+        std::fs::write(b.join(".holo-stack"), "").unwrap();
+        let stack = Stack::open(&a).unwrap();
+
+        let empty_cfg = Config::load_from(tmp.path().join("empty.toml"), |_| None).unwrap();
+        let quiet = capture_info(|| {
+            assert!(gate(&empty_cfg, &stack, "one", false).is_none());
+        });
+        assert!(quiet.is_empty(), "{quiet}");
+        let noted = capture_info(|| {
+            assert!(gate(&empty_cfg, &stack, "one", true).is_none());
+        });
+        assert!(noted.contains("public_domain is not set"), "{noted}");
+
+        let mut clash = Config::load_from(tmp.path().join("clash.toml"), |_| None).unwrap();
+        clash.set(Key::PublicDomain, "example.com").unwrap();
+        clash.set(Key::PublicIp, "192.0.2.10").unwrap();
+        clash.set_variable(TOKEN_VAR, "tok").unwrap();
+        clash.add_stack("two", &b).unwrap();
+        let warned = capture_info(|| {
+            assert!(gate(&clash, &stack, "one", false).is_none());
+        });
+        assert!(warned.contains("another registered stack"), "{warned}");
+    }
+
+    #[test]
+    fn has_direct_routes_checks_planned_kept_and_active_services() {
+        let empty_named = Named::new();
+        let one_named = Named::from([("app".to_owned(), "app.example.com".to_owned())]);
+        let empty_services = Services::default();
+        let mut with_direct = Services::default();
+        with_direct.direct.insert("app".to_owned());
+        let plan = Plan::default();
+        let active_empty = Active {
+            plan: &plan,
+            services: &empty_services,
+        };
+        let active_direct = Active {
+            plan: &plan,
+            services: &with_direct,
+        };
+
+        assert!(!has_direct_routes(
+            &empty_named,
+            &Err(anyhow::anyhow!("boom")),
+            Some(&active_empty),
+        ));
+        assert!(has_direct_routes(
+            &one_named,
+            &Err(anyhow::anyhow!("boom")),
+            Some(&active_empty),
+        ));
+        let mut kept_direct = Services::default();
+        kept_direct.direct.insert("app".to_owned());
+        assert!(has_direct_routes(&empty_named, &Ok(kept_direct), None));
+        assert!(has_direct_routes(
+            &empty_named,
+            &Err(anyhow::anyhow!("boom")),
+            Some(&active_direct),
+        ));
     }
 }

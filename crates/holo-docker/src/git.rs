@@ -32,8 +32,11 @@ pub(crate) fn offer(stacks: &[(String, PathBuf)], action: Action) {
     if !offers_at(LevelFilter::current()) {
         return;
     }
-    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
-    offer_with(stacks, action, terminal.then_some(ask));
+    offer_with(stacks, action, interactive_terminal().then_some(ask));
+}
+
+fn interactive_terminal() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
 /// Whether holo offers at the log `level`. With `-q` it shows only
@@ -785,5 +788,118 @@ mod tests {
         repo.run(&["checkout", "-q", "--detach", "HEAD"]);
         assert_eq!(repo.offer(&[]), Vec::<String>::new());
         assert_eq!(repo.head(), head);
+    }
+
+    #[test]
+    fn changes_skips_ad_and_classifies_unstaged_deletions() {
+        let map = changes(b"AD gone.yml\0 M keep.yml\0MD unstaged.yml\0D  staged.yml\0");
+        assert!(!map.contains_key(Path::new("gone.yml")));
+        assert!(matches!(
+            map.get(Path::new("keep.yml")),
+            Some(Change::Ordinary)
+        ));
+        assert!(matches!(
+            map.get(Path::new("unstaged.yml")),
+            Some(Change::Deleted)
+        ));
+        assert!(matches!(
+            map.get(Path::new("staged.yml")),
+            Some(Change::StagedDeletion)
+        ));
+    }
+
+    #[test]
+    fn check_deletions_refuses_replaced_paths_and_propagates_inspection_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replaced = tmp.path().join("replaced.yml");
+        fs::write(&replaced, "new\n").unwrap();
+        let mut deleted = BTreeMap::new();
+        deleted.insert(Path::new("missing.yml"), Change::Deleted);
+        check_deletions(tmp.path(), &deleted).unwrap();
+
+        deleted.insert(Path::new("replaced.yml"), Change::Deleted);
+        let err = check_deletions(tmp.path(), &deleted)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("another entry replaced it"), "{err}");
+
+        let err = check_deleted_path(tmp.path(), Path::new("replaced.yml/child"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot check the deletion of"), "{err}");
+    }
+
+    fn run_git_pty_probe(test_name: &str, mode: &str, suffix: &str) {
+        let exe = std::env::current_exe().unwrap();
+        let command =
+            format!("exec \"$HOLO_TEST_EXE\" --exact '{test_name}' --test-threads=1 {suffix}");
+        let output = Command::new("script")
+            .args(["--quiet", "--return", "--command", &command, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env("HOLO_TEST_EXE", exe)
+            .env("HOLO_TEST_GIT_PROBE", mode)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "probe {mode} failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+    }
+
+    #[test]
+    fn interactive_terminal_requires_both_stdin_and_stderr_ttys() {
+        const TEST: &str = "git::tests::interactive_terminal_requires_both_stdin_and_stderr_ttys";
+        match std::env::var("HOLO_TEST_GIT_PROBE").as_deref() {
+            Ok("both") => {
+                assert!(io::stdin().is_terminal() && io::stderr().is_terminal());
+                assert!(interactive_terminal());
+            }
+            Ok("no_stdin") => {
+                assert!(!io::stdin().is_terminal() && io::stderr().is_terminal());
+                assert!(!interactive_terminal());
+            }
+            Ok("no_stderr") => {
+                assert!(io::stdin().is_terminal() && !io::stderr().is_terminal());
+                assert!(!interactive_terminal());
+            }
+            _ => {
+                run_git_pty_probe(TEST, "both", "");
+                run_git_pty_probe(TEST, "no_stdin", "< /dev/null");
+                run_git_pty_probe(TEST, "no_stderr", "2> /dev/null");
+            }
+        }
+    }
+
+    #[test]
+    fn ask_reads_yes_and_no_from_stdin() {
+        const TEST: &str = "git::tests::ask_reads_yes_and_no_from_stdin";
+        match std::env::var("HOLO_TEST_GIT_ASK").as_deref() {
+            Ok("yes") => assert!(ask("Commit?")),
+            Ok("no") => assert!(!ask("Commit?")),
+            _ => {
+                for (mode, input) in [("yes", b"y\n".as_slice()), ("no", b"n\n".as_slice())] {
+                    let mut child = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST, "--test-threads=1"])
+                        .env("HOLO_TEST_GIT_ASK", mode)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    child.stdin.take().unwrap().write_all(input).unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        output.status.success() && stdout.contains("1 passed"),
+                        "ask probe {mode} failed: {stdout}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+        }
     }
 }

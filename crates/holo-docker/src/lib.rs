@@ -782,3 +782,36 @@ fn set_enabled(config: &Config, address: &str, enabled: bool) -> Result<()> {
 fn state(enabled: bool) -> &'static str {
     if enabled { "enabled" } else { "disabled" }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn disabled_modes_match_enabled_and_disabled_stacks() {
+        let tmp = TempDir::new().unwrap();
+        let enabled_dir = tmp.path().join("enabled");
+        let disabled_dir = tmp.path().join("disabled");
+        fs::create_dir(&enabled_dir).unwrap();
+        fs::create_dir(&disabled_dir).unwrap();
+        fs::write(disabled_dir.join(".disabled"), "").unwrap();
+
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.add_stack("a", &enabled_dir).unwrap();
+        config.add_stack("b", &disabled_dir).unwrap();
+        let selected = target::select(&config, &[], Order::InfraFirst).unwrap();
+        let enabled = selected.iter().find(|s| s.name == "a").unwrap();
+        let disabled = selected.iter().find(|s| s.name == "b").unwrap();
+
+        assert!(!Disabled::Note.notes(enabled));
+        assert!(Disabled::Note.notes(disabled));
+        assert!(!Disabled::Run.notes(disabled));
+        assert!(!Disabled::Skip.skips(enabled));
+        assert!(Disabled::Skip.skips(disabled));
+        assert!(!Disabled::Note.skips(disabled));
+    }
+}

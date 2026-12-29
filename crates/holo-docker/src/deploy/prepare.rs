@@ -96,7 +96,11 @@ impl Deployment<'_> {
         }
     }
 
-    fn recover_concurrent_network_create(&self, network: &str, err: anyhow::Error) -> Result<()> {
+    pub(super) fn recover_concurrent_network_create(
+        &self,
+        network: &str,
+        err: anyhow::Error,
+    ) -> Result<()> {
         let err = self.interrupt.before_recovery(err)?;
         match self.network_exists(network) {
             Ok(true) => {

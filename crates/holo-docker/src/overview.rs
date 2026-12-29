@@ -550,6 +550,93 @@ mod tests {
         assert!(marked.rows.is_empty());
     }
 
+    #[test]
+    fn container_state_maps_all_states_and_counts_multiple_running_replicas() {
+        let cases = [
+            ("running", "Up (unhealthy)", ContainerState::Unhealthy),
+            ("running", "Up (health: starting)", ContainerState::Starting),
+            ("running", "Up (healthy)", ContainerState::Healthy),
+            ("running", "Up 2 hours", ContainerState::Running),
+            ("restarting", "Restarting", ContainerState::Restarting),
+            ("exited", "Exited (0)", ContainerState::Exited),
+            ("created", "Created", ContainerState::Created),
+            ("paused", "Paused", ContainerState::Paused),
+            ("dead", "Dead", ContainerState::Unknown),
+        ];
+        for (state, status, expected) in cases {
+            assert_eq!(container_state(state, status), expected, "{state}/{status}");
+        }
+
+        let projects = parse(concat!(
+            "media\tapi\trunning\tUp 1 hour\t\t\t\t\n",
+            "media\tapi\trunning\tUp 2 hours\t\t\t\t\n",
+        ));
+        let api = &projects["media"]["api"];
+        assert_eq!((api.running, api.total), (2, 2));
+    }
+
+    #[test]
+    fn overview_returns_stacks_from_isolated_docker_and_read_services_flags_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const BIN_ENV: &str = "HOLO_TEST_OVERVIEW_BIN";
+        const TEST: &str = "overview::tests::overview_returns_stacks_from_isolated_docker_and_read_services_flags_errors";
+        let Some(bin_dir) = std::env::var_os(BIN_ENV) else {
+            let exe = std::env::current_exe().unwrap();
+            let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+            let bin = tmp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let output = Command::new(&exe)
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(BIN_ENV, &bin)
+                .env("PATH", &bin)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "overview probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let stack_dir = tmp.path().join("media");
+        fs::create_dir(&stack_dir).unwrap();
+        fs::write(stack_dir.join(".holo-stack"), "").unwrap();
+        let docker = PathBuf::from(bin_dir).join("docker");
+        fs::write(
+            &docker,
+            "#!/bin/sh\nprintf 'media\\tweb\\trunning\\tUp 1 minute\\t\\t\\t\\t\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.add_stack("media", &stack_dir).unwrap();
+
+        let view = overview(&config);
+        assert!(view.docker_available);
+        assert_eq!(view.stacks.len(), 1);
+        assert_eq!(view.stacks[0].name, "media");
+        assert_eq!(
+            view.stacks[0].rows[0].containers.as_ref().unwrap().running,
+            1
+        );
+
+        let blocker = tmp.path().join("blocker");
+        let broken = blocker.join("stack");
+        fs::create_dir_all(&broken).unwrap();
+        let selected = registered(&tmp, "broken", &broken);
+        fs::remove_dir_all(&blocker).unwrap();
+        fs::write(&blocker, "").unwrap();
+        assert!(matches!(
+            read_services(&selected),
+            Err(StackIssue::Unreadable(_))
+        ));
+    }
+
     fn registered(tmp: &TempDir, name: &str, path: &Path) -> Selected {
         let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
         config.add_stack(name, path).unwrap();

@@ -210,7 +210,11 @@ pub(crate) fn exec(config: &Config, opts: &ExecArgs) -> Result<ExitCode> {
             container.state,
         );
     }
-    let tty = !opts.no_tty && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let tty = exec_tty(
+        opts.no_tty,
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+    );
     let args = exec_args(&container.name, opts, tty);
     // Never log `opts.command`: it may hold secrets passed to the container.
     debug!("running docker exec on {}", container.name);
@@ -568,6 +572,10 @@ fn logs_args(container: &str, opts: &LogsArgs) -> Vec<String> {
     args
 }
 
+fn exec_tty(no_tty: bool, stdin_tty: bool, stdout_tty: bool) -> bool {
+    !no_tty && stdin_tty && stdout_tty
+}
+
 fn exec_args(container: &str, opts: &ExecArgs, tty: bool) -> Vec<String> {
     let mut args = vec!["exec".to_owned(), "-i".to_owned()];
     if tty {
@@ -778,5 +786,168 @@ mod tests {
                 "echo hi"
             ]
         );
+    }
+
+    #[test]
+    fn exec_tty_requires_both_streams_to_be_terminals_unless_disabled() {
+        assert!(exec_tty(false, true, true));
+        assert!(!exec_tty(true, true, true));
+        assert!(!exec_tty(false, false, true));
+        assert!(!exec_tty(false, true, false));
+    }
+
+    #[test]
+    fn is_other_folder_handles_non_not_found_and_missing_stack_root() {
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join("apps");
+        std::fs::create_dir(&existing).unwrap();
+        let too_long = tmp.path().join("x".repeat(256));
+        assert!(is_other_folder(Some(&too_long), &existing));
+
+        let missing = tmp.path().join("gone");
+        assert!(is_other_folder(Some(&existing), &missing));
+    }
+
+    #[test]
+    fn resolve_containers_checks_helper_fallback_and_stack_collisions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const BIN_ENV: &str = "HOLO_TEST_OPS_RESOLVE_BIN";
+        const TEST: &str =
+            "ops::tests::resolve_containers_checks_helper_fallback_and_stack_collisions";
+        let Some(bin_dir) = std::env::var_os(BIN_ENV) else {
+            let tmp = TempDir::new().unwrap();
+            let bin = tmp.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(BIN_ENV, &bin)
+                .env(
+                    "PATH",
+                    std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                        .unwrap(),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "ops probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let infra = tmp.path().join("infra");
+        let apps = tmp.path().join("apps");
+        let media = tmp.path().join("media");
+        for dir in [&infra, &apps, &media] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".holo-stack"), "").unwrap();
+        }
+        std::fs::create_dir_all(apps.join("web")).unwrap();
+        std::fs::write(apps.join("web/compose.yml"), "services: {}\n").unwrap();
+
+        let bin = PathBuf::from(bin_dir);
+        std::fs::write(
+            bin.join("ps.out"),
+            format!(
+                "apps\tweb\tapps-web\trunning\tUp\t{apps}\n\
+                 apps\tworker\tapps-worker\trunning\tUp\t{apps}\n\
+                 apps\tbad$name\tapps-bad\trunning\tUp\t{apps}\n\
+                 media\tweb\tmedia-web\trunning\tUp\t{media}\n",
+                apps = apps.display(),
+                media = media.display()
+            ),
+        )
+        .unwrap();
+        let docker = bin.join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\nexec cat \"$HOLO_TEST_OPS_RESOLVE_BIN/ps.out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.add_stack("infra", &infra).unwrap();
+        config.add_stack("apps", &apps).unwrap();
+        config.add_stack("media", &media).unwrap();
+        let noop = Interrupt::noop();
+
+        // Non-compose name or explicit --compose-service skips helper fallback even when matching
+        // containers exist in `docker ps`.
+        assert!(resolve_containers(&config, "bad$name", None, &noop).is_err());
+        let explicit = resolve_containers(&config, "worker", Some("web"), &noop)
+            .err()
+            .unwrap();
+        assert!(explicit.to_string().contains("no service"), "{explicit:#}");
+
+        // Qualified address skips cross-stack collision check.
+        let qualified = resolve_containers(&config, "apps/web", None, &noop).unwrap();
+        assert_eq!(qualified.containers.len(), 1);
+        assert_eq!(qualified.containers[0].name, "apps-web");
+
+        // Unqualified address lists only the owning and colliding stacks, not `infra`.
+        let ambiguous = resolve_containers(&config, "web", None, &noop)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            ambiguous,
+            "`web` is ambiguous: use one of apps/web, media/web"
+        );
+    }
+
+    #[test]
+    fn run_passthrough_distinguishes_missing_docker_from_exec_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const MODE_ENV: &str = "HOLO_TEST_OPS_PASSTHROUGH";
+        const TEST: &str =
+            "ops::tests::run_passthrough_distinguishes_missing_docker_from_exec_errors";
+        match std::env::var(MODE_ENV).as_deref() {
+            Ok("missing") => {
+                let tmp = TempDir::new().unwrap();
+                let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+                let err = run_passthrough(&config, &[], "docker exec")
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("not found on PATH"), "{err}");
+            }
+            Ok("eacces") => {
+                let tmp = TempDir::new().unwrap();
+                let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+                let bin = PathBuf::from(std::env::var_os("PATH").unwrap());
+                let docker = bin.join("docker");
+                std::fs::write(&docker, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let err = run_passthrough(&config, &[], "docker exec")
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("failed to run") && !err.contains("not found on PATH"),
+                    "{err}"
+                );
+            }
+            _ => {
+                for mode in ["missing", "eacces"] {
+                    let tmp = TempDir::new().unwrap();
+                    let output = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST, "--test-threads=1"])
+                        .env(MODE_ENV, mode)
+                        .env("PATH", tmp.path())
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        output.status.success() && stdout.contains("1 passed"),
+                        "passthrough probe {mode} failed: {stdout}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+        }
     }
 }

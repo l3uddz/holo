@@ -55,12 +55,7 @@ pub(crate) fn check(
     .envs(env)
     .output(root)
     .with_context(|| format!("could not list the containers of the Compose project {project}"))?;
-    let inner: Vec<_> = stack_nesting(&own, registry)
-        .filter_map(|nesting| match nesting {
-            StackNesting::Inner { name, resolved, .. } if name != stack => Some(resolved),
-            _ => None,
-        })
-        .collect();
+    let inner = inner_stacks(&own, stack, registry);
     let other = out
         .lines()
         .filter_map(parse_line)
@@ -77,6 +72,15 @@ pub(crate) fn check(
     }
     debug!("no other folder uses the Compose project {project}");
     Ok(())
+}
+
+fn inner_stacks(own: &Path, stack: &str, registry: &BTreeMap<String, PathBuf>) -> Vec<PathBuf> {
+    stack_nesting(own, registry)
+        .filter_map(|nesting| match nesting {
+            StackNesting::Inner { name, resolved, .. } if name != stack => Some(resolved),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One line of the listing: the container ID, then its folder label, which
@@ -366,5 +370,24 @@ mod tests {
         let infra = hint("infra", false, Some("copy"));
         assert!(!infra.contains("docker compose -p"), "{infra}");
         assert!(infra.contains("a rename doesn't help"), "{infra}");
+    }
+
+    #[test]
+    fn inner_stacks_excludes_same_stack_name_and_keeps_other_nested_stacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let same = outer.join("same");
+        let other = outer.join("other");
+        std::fs::create_dir_all(&same).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let own = outer.canonicalize().unwrap();
+        let registry = BTreeMap::from([
+            ("apps".to_owned(), same),
+            ("nested".to_owned(), other.clone()),
+        ]);
+        assert_eq!(
+            inner_stacks(&own, "apps", &registry),
+            vec![other.canonicalize().unwrap()]
+        );
     }
 }

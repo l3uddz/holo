@@ -257,10 +257,11 @@ impl<'a> Doc<'a> {
             let body = text.trim_start_matches(' ');
             self.indent(index).is_some() || text.len() - body.len() > indent
         };
-        (block.header + 1..block.end)
+        let last = (block.header..block.end)
             .rev()
             .find(|&index| belongs(index))
-            .map_or(block.header + 1, |index| index + 1)
+            .unwrap_or(block.header);
+        last + 1
     }
 
     fn check_top_level(&self) -> Result<(), Refused> {
@@ -311,7 +312,7 @@ impl<'a> Doc<'a> {
     /// Refuses a merge key, an anchor, an alias, or a tag anywhere in the
     /// service's block.
     fn check_service(&self, block: Block) -> Result<(), Refused> {
-        for index in block.header + 1..block.end {
+        for index in block.header..block.end {
             if self.in_scalar[index] || self.indent(index).is_none() {
                 continue;
             }
@@ -413,24 +414,27 @@ fn is_item(body: &str) -> bool {
 /// the depth after it on return.
 pub(super) fn open_quote(body: &[u8], flow: &mut usize) -> bool {
     let mut start = true;
-    let mut at = 0;
-    while let Some(&byte) = body.get(at) {
-        let blank_before = at == 0 || is_blank(body[at - 1]);
-        let blank_after = body.get(at + 1).is_none_or(|&next| is_blank(next));
+    let mut prev_blank = true;
+    let mut rest = body;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let blank_after = tail.first().is_none_or(|&next| is_blank(next));
         match byte {
-            b' ' | b'\t' => {}
-            b'#' if blank_before => return false,
-            b'"' | b'\'' if start => match quoted_len(&body[at + 1..], byte) {
-                Some(len) => {
-                    at += len;
-                    start = false;
-                }
-                None => return true,
-            },
-            b'!' | b'&' if start => at = skip_word(body, at),
-            _ => start = next_start(byte, start, blank_after, flow),
+            b' ' | b'\t' => rest = tail,
+            b'#' if prev_blank => return false,
+            b'"' | b'\'' if start => {
+                let Some(after) = after_quoted(tail, byte) else {
+                    return true;
+                };
+                rest = after;
+                start = false;
+            }
+            b'!' | b'&' if start => rest = after_word(tail),
+            _ => {
+                start = next_start(byte, start, blank_after, flow);
+                rest = tail;
+            }
         }
-        at += 1;
+        prev_blank = is_blank(byte);
     }
     false
 }
@@ -439,28 +443,33 @@ fn is_blank(byte: u8) -> bool {
     byte == b' ' || byte == b'\t'
 }
 
-/// The index of the last byte of the word that starts at `at`.
-fn skip_word(body: &[u8], at: usize) -> usize {
-    body[at..]
+/// The remaining slice after the word that began before `rest`.
+fn after_word(rest: &[u8]) -> &[u8] {
+    let end = rest
         .iter()
         .position(|&byte| is_blank(byte) || matches!(byte, b',' | b']' | b'}'))
-        .map_or(body.len(), |len| at + len)
-        - 1
+        .unwrap_or(rest.len());
+    &rest[end..]
 }
 
-/// The length of a quoted scalar's text and its closing `quote`, or `None`
+/// The remaining slice after a quoted scalar's closing `quote`, or `None`
 /// when the line ends before the closing quote.
-fn quoted_len(rest: &[u8], quote: u8) -> Option<usize> {
-    let mut at = 0;
-    while let Some(&byte) = rest.get(at) {
+fn after_quoted(mut rest: &[u8], quote: u8) -> Option<&[u8]> {
+    while let Some((&byte, tail)) = rest.split_first() {
         if byte == quote {
-            if quote == b'\'' && rest.get(at + 1) == Some(&b'\'') {
-                at += 2;
+            if quote == b'\''
+                && let Some(escaped) = tail.strip_prefix(b"'")
+            {
+                rest = escaped;
                 continue;
             }
-            return Some(at + 1);
+            return Some(tail);
         }
-        at += if quote == b'"' && byte == b'\\' { 2 } else { 1 };
+        rest = if quote == b'"' && byte == b'\\' {
+            tail.get(1..).unwrap_or(&[])
+        } else {
+            tail
+        };
     }
     None
 }

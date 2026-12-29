@@ -355,4 +355,19 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("failed to inspect"), "{err}");
     }
+
+    #[test]
+    fn checks_and_dir_exists_propagate_non_not_found_errors() {
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "").unwrap();
+
+        let err = checks(&BTreeSet::from([blocker.join("sub.conf")]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to inspect"), "{err}");
+
+        let err = dir_exists(&blocker.join("child")).unwrap_err().to_string();
+        assert!(err.contains("failed to inspect"), "{err}");
+    }
 }

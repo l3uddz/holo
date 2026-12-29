@@ -1099,4 +1099,36 @@ mod tests {
         let lines = report(&tunnel_routes(), &listed, &[]);
         assert!(texts(&lines, Level::Warn)[0].contains("blocks Dockflare"));
     }
+
+    #[test]
+    fn create_enforces_exact_comment_limit_and_pointing_here_distinguishes_proxy_states() {
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let facts = Facts {
+            stack: "s",
+            registered: "s",
+            domain: "example.com",
+            ip,
+        };
+        let base_len = facts.marker("").chars().count();
+        let exact_service = "a".repeat(COMMENT_LIMIT - base_len);
+        let over_service = "a".repeat(COMMENT_LIMIT - base_len + 1);
+
+        let exact = create(&facts, &exact_service, "a.example.com", &[]);
+        assert!(exact.marker.is_some());
+        assert_eq!(texts(&exact.lines, Level::Warn), Vec::<&str>::new());
+
+        let over = create(&facts, &over_service, "a.example.com", &[]);
+        assert!(over.marker.is_none());
+        assert!(texts(&over.lines, Level::Warn)[0].contains("longer than"));
+
+        let mut proxied_true = record("1", "A", "a.example.com", "192.0.2.10", None);
+        proxied_true.proxied = Some(true);
+        let true_lines = pointing_here("web", "a.example.com", &proxied_true, &[]);
+        assert!(texts(&true_lines, Level::Warn)[0].contains("is proxied"));
+
+        let mut proxied_none = record("2", "A", "a.example.com", "192.0.2.10", None);
+        proxied_none.proxied = None;
+        let none_lines = pointing_here("web", "a.example.com", &proxied_none, &[]);
+        assert!(texts(&none_lines, Level::Warn)[0].contains("may be proxied"));
+    }
 }

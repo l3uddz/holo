@@ -132,8 +132,12 @@ mod tests {
             .unwrap();
         assert_eq!(creds.user(), "alice");
         assert_eq!(creds.token, "secret");
-        assert!(!format!("{creds:?}").contains("secret"));
-        assert!(!format!("{creds:?}").contains("alice"));
+        let debug = format!("{creds:?}");
+        assert!(debug.contains("Credentials"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("********"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(!debug.contains("alice"), "{debug}");
         let command = creds.login_command().to_string();
         assert_eq!(command, "docker login ghcr.io -u ******** --password-stdin");
     }
