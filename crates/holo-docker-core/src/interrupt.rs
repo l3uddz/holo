@@ -480,10 +480,15 @@ mod tests {
         assert!(interrupt.active());
         interrupt.check().unwrap();
 
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "trap - TERM; echo ready; exec sleep 15"])
-            .stdout(Stdio::piped())
-            .process_group(0);
+        let mut cmd = Command::new("env");
+        cmd.args([
+            "--default-signal=TERM",
+            "sh",
+            "-c",
+            "echo ready; exec sleep 15",
+        ])
+        .stdout(Stdio::piped())
+        .process_group(0);
         let mut guard = ReapChild(Some(interrupt.spawn(&mut cmd).unwrap()));
         wait_ready(guard.0.as_mut().unwrap());
         writer.write_all(&[1]).unwrap();
@@ -628,7 +633,7 @@ mod tests {
 
         let mut member = ReapChild(Some(
             Command::new("sh")
-                .args(["-c", "trap - TERM; echo ready; exec sleep 15"])
+                .args(["-c", "echo ready; exec sleep 15"])
                 .stdout(Stdio::piped())
                 .process_group(leader_pgid)
                 .spawn()
