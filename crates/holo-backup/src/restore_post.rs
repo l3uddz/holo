@@ -199,32 +199,9 @@ fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Resu
         tv_nsec: meta.mtime_nsec(),
     };
     let owner = map_owner_ids(meta.uid(), meta.gid(), remap);
-    if (owner.uid, owner.gid) != (meta.uid(), meta.gid()) {
-        let cap = if is_symlink {
-            None
-        } else {
-            xattr::read_xattr_value(path, "security.capability")?
-        };
-        at::chownat(
-            CWD,
-            path,
-            Some(Uid::from_raw(owner.uid)),
-            Some(Gid::from_raw(owner.gid)),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .with_context(|| format!("remap owner of {}", path.display()))?;
-        if !is_symlink {
-            let mode = Mode::from_raw_mode(meta.mode() & 0o7777);
-            at::chmodat(CWD, path, mode, AtFlags::empty())
-                .with_context(|| format!("restore mode of {}", path.display()))?;
-            if let Some(cap_bytes) = cap {
-                at::lsetxattr(path, "security.capability", &cap_bytes, XattrFlags::empty())
-                    .with_context(|| {
-                        format!("restore security.capability of {}", path.display())
-                    })?;
-            }
-        }
-        apply_times(path, atime, mtime)?;
+    let remapped = (owner.uid, owner.gid) != (meta.uid(), meta.gid());
+    if remapped {
+        remap_owner_preserving_metadata(path, &meta, owner, is_symlink)?;
     }
     if is_dir {
         dirs.push(SavedDirTimes {
@@ -232,8 +209,41 @@ fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Resu
             atime,
             mtime,
         });
+    } else if remapped {
+        apply_times(path, atime, mtime)?;
     }
     Ok(is_dir)
+}
+
+fn remap_owner_preserving_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    owner: Owner,
+    is_symlink: bool,
+) -> Result<()> {
+    let cap = if is_symlink {
+        None
+    } else {
+        xattr::read_xattr_value(path, "security.capability")?
+    };
+    at::chownat(
+        CWD,
+        path,
+        Some(Uid::from_raw(owner.uid)),
+        Some(Gid::from_raw(owner.gid)),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .with_context(|| format!("remap owner of {}", path.display()))?;
+    if !is_symlink {
+        let mode = Mode::from_raw_mode(meta.mode() & 0o7777);
+        at::chmodat(CWD, path, mode, AtFlags::empty())
+            .with_context(|| format!("restore mode of {}", path.display()))?;
+        if let Some(cap_bytes) = cap {
+            at::lsetxattr(path, "security.capability", &cap_bytes, XattrFlags::empty())
+                .with_context(|| format!("restore security.capability of {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn map_owner_ids(uid: u32, gid: u32, remap: Remap) -> Owner {

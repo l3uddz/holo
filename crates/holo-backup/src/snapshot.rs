@@ -131,11 +131,9 @@ impl Host {
         };
         let mounted = self.mounts.iter().any(|mount| mount.path == path);
         let different_device = self.device.is_some_and(|dev| dev != meta.dev());
-        let own_subvolume = is_own_btrfs_subvolume(
-            meta.is_dir(),
-            meta.ino(),
-            is_btrfs(rustix::fs::statfs(path)?.f_type),
-        );
+        let own_subvolume = is_own_btrfs_subvolume(meta.is_dir(), meta.ino(), || {
+            Ok(is_btrfs(rustix::fs::statfs(path)?.f_type))
+        })?;
         Ok(is_independent_root(
             mounted,
             different_device,
@@ -198,8 +196,16 @@ const fn is_subvolume_root(is_dir: bool, ino: u64) -> bool {
     is_dir && ino == 256
 }
 
-const fn is_own_btrfs_subvolume(is_dir: bool, ino: u64, on_btrfs: bool) -> bool {
-    is_subvolume_root(is_dir, ino) && on_btrfs
+fn is_own_btrfs_subvolume(
+    is_dir: bool,
+    ino: u64,
+    check_btrfs: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if is_subvolume_root(is_dir, ino) {
+        check_btrfs()
+    } else {
+        Ok(false)
+    }
 }
 
 const fn is_independent_root(mounted: bool, different_device: bool, own_subvolume: bool) -> bool {
@@ -379,8 +385,10 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let child = root.join("nested");
         let file = root.join("regular");
+        let dangling = root.join("dangling");
         fs::create_dir(&child).unwrap();
         fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), &dangling).unwrap();
 
         let mounts = vec![
             Mount {
@@ -414,9 +422,10 @@ mod tests {
                 host.has_mount_below(&child),
                 host.eligible().is_ok(),
                 host.has_app_root(&root.join("absent")).unwrap(),
+                host.has_app_root(&dangling).unwrap(),
                 host.has_app_root(&file.join("notdir")).is_err(),
             ),
-            (true, false, true, false, true, false, true)
+            (true, false, true, false, true, false, false, true)
         );
 
         let other_dev = Host {
@@ -439,14 +448,7 @@ mod tests {
         {
             assert_eq!(is_subvolume_root(is_dir, ino), expected);
         }
-        for (is_dir, ino, on_btrfs, expected) in [
-            (true, 256, true, true),
-            (true, 256, false, false),
-            (true, 257, true, false),
-            (false, 256, true, false),
-        ] {
-            assert_eq!(is_own_btrfs_subvolume(is_dir, ino, on_btrfs), expected);
-        }
+        assert_own_btrfs_subvolume_short_circuits();
         for (mounted, diff_dev, own_subvol, expected) in [
             (false, false, false, false),
             (true, false, false, true),
@@ -454,6 +456,22 @@ mod tests {
             (false, false, true, true),
         ] {
             assert_eq!(is_independent_root(mounted, diff_dev, own_subvol), expected);
+        }
+    }
+
+    fn assert_own_btrfs_subvolume_short_circuits() {
+        assert!(is_own_btrfs_subvolume(true, 256, || Ok(true)).unwrap());
+        assert!(!is_own_btrfs_subvolume(true, 256, || Ok(false)).unwrap());
+        assert!(
+            is_own_btrfs_subvolume(true, 256, || Err(anyhow::anyhow!("statfs failed"))).is_err()
+        );
+        for (is_dir, ino) in [(false, 256), (true, 257)] {
+            assert!(
+                !is_own_btrfs_subvolume(is_dir, ino, || {
+                    Err(anyhow::anyhow!("must not invoke statfs"))
+                })
+                .unwrap()
+            );
         }
     }
 

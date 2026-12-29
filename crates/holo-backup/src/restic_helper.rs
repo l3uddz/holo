@@ -913,13 +913,17 @@ mod tests {
     #[test]
     fn read_dry_run_stdout_forwards_only_status_messages() {
         const PROBE_ENV: &str = "HOLO_TEST_RH_DRY_STDOUT_PROBE";
+        const BEGIN: &str = "HOLO_DRY_STDOUT_BEGIN";
+        const END: &str = "HOLO_DRY_STDOUT_END";
         if crate::test_support::is_probe_child(PROBE_ENV) {
             let sample = concat!(
                 "{\"message_type\":\"status\",\"percent_done\":0.5}\n",
                 "{\"message_type\":\"verbose_status\",\"action\":\"restored\"}\n",
                 "{\"message_type\":\"summary\",\"total_files\":2,\"files_restored\":2,\"total_bytes\":512,\"bytes_restored\":512}\n",
             );
+            emit_stdout_json(&format!("\n{BEGIN}")).unwrap();
             let summary = read_dry_run_stdout(sample.as_bytes()).unwrap().unwrap();
+            emit_stdout_json(END).unwrap();
             assert_eq!((summary.files_restored, summary.total_bytes), (2, 512));
             return;
         }
@@ -941,11 +945,19 @@ mod tests {
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(
-            stdout.contains(r#"{"message_type":"status","percent_done":0.5}"#),
-            "{stdout}"
+        let lines: Vec<&str> = stdout.lines().collect();
+        let start = lines
+            .iter()
+            .position(|&l| l == BEGIN)
+            .expect("missing begin marker");
+        let end = lines
+            .iter()
+            .position(|&l| l == END)
+            .expect("missing end marker");
+        assert_eq!(
+            &lines[start + 1..end],
+            [r#"{"message_type":"status","percent_done":0.5}"#]
         );
-        assert!(!stdout.contains("verbose_status"), "{stdout}");
     }
 
     #[test]
@@ -1440,7 +1452,7 @@ exit 1
         let guard_flag = Arc::clone(&other_flag);
         let guard_done = Arc::clone(&other_done);
         let guard = std::thread::spawn(move || {
-            for _ in 0..15 {
+            for _ in 0..200 {
                 if guard_done.load(Ordering::Acquire) {
                     return;
                 }
@@ -1455,8 +1467,11 @@ exit 1
         assert!(!other_flag.load(Ordering::Acquire));
 
         // Matching phase writes the ready file and waits until interrupted becomes true.
+        // Always release `seed_flag` on timeout so a missing ready write fails cleanly instead of hanging.
         let seed_flag = Arc::new(AtomicBool::new(false));
+        let saw_ready = Arc::new(AtomicBool::new(false));
         let watcher_flag = Arc::clone(&seed_flag);
+        let watcher_saw = Arc::clone(&saw_ready);
         let watcher_ready = ready_path.clone();
         let watcher = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1464,18 +1479,26 @@ exit 1
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             if watcher_ready.exists() {
+                watcher_saw.store(true, Ordering::Release);
                 std::thread::sleep(std::time::Duration::from_millis(30));
-                watcher_flag.store(true, Ordering::Release);
             }
+            watcher_flag.store(true, Ordering::Release);
         });
         test_pause_if_requested("seed", &seed_flag).unwrap();
+        watcher.join().unwrap();
+        assert!(
+            saw_ready.load(Ordering::Acquire),
+            "pause hook never wrote ready file"
+        );
         assert!(seed_flag.load(Ordering::Acquire));
         assert_eq!(std::fs::read_to_string(&ready_path).unwrap(), "seed");
-        watcher.join().unwrap();
 
         assert!(test_chmod_seeded_file(&root, "plex").is_err());
+        assert_non_root_privilege_drop_fails();
+    }
 
-        // Non-root privilege drop must fail when clearing supplementary groups.
+    #[cfg(debug_assertions)]
+    fn assert_non_root_privilege_drop_fails() {
         if rustix::process::geteuid().as_raw() != 0 {
             let uid = rustix::process::geteuid().as_raw();
             let gid = rustix::process::getegid().as_raw();

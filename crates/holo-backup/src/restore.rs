@@ -2232,13 +2232,13 @@ mod tests {
             SpacePlan::Fits
         );
         for (target_data, apps, expect_cfg_first, expect_oversized) in [
-            (data, vec![mk_app("a1", 101)], false, 1usize),
-            (other_data, vec![mk_app("a1", 101)], true, 1usize),
+            (data, vec![mk_app("a1", 101)], false, &["a1"][..]),
+            (other_data, vec![mk_app("a1", 101)], true, &["a1"][..]),
             (
                 data,
                 vec![mk_app("a1", 100), mk_app("a2", 101)],
                 true,
-                1usize,
+                &["a2"][..],
             ),
         ] {
             let sf = plan_space(
@@ -2254,8 +2254,10 @@ mod tests {
             .unwrap();
             match sf {
                 SpacePlan::Shortfall(s) => {
+                    let oversized_names: Vec<&str> =
+                        s.oversized.iter().map(|o| o.name.as_str()).collect();
                     assert_eq!(
-                        (s.any_live, s.needs_config_first, s.oversized.len()),
+                        (s.any_live, s.needs_config_first, oversized_names.as_slice()),
                         (true, expect_cfg_first, expect_oversized)
                     );
                 }

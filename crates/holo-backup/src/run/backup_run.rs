@@ -1707,7 +1707,8 @@ exit 0
             ..*runner
         };
 
-        // Cancelled error leaves archive unfailed and omitted from manifest in run_apps.
+        // Cancelled error in run_apps omits the archive from manifest; directly calling
+        // backup_one_app with a Cancelled error must leave archive.status unfailed (not Failed).
         let mut cancel_manifest = make_manifest(runner.host.data());
         assert!(
             cancel_runner
@@ -1716,10 +1717,27 @@ exit 0
         );
         assert!(cancel_manifest.archives.is_empty());
 
+        let mut warned = BTreeSet::new();
+        let mut cancelled_arch =
+            Archive::new(Kind::App, "alpha".into(), Some("media".into()), "live");
+        let cancelled_err = cancel_runner
+            .backup_one_app(
+                &cancel_helper,
+                alpha,
+                BackupMode::Live,
+                None,
+                "20261220T030000Z",
+                "nuc",
+                &mut warned,
+                &mut cancelled_arch,
+            )
+            .unwrap_err();
+        assert!(cancelled_err.is::<crate::signals::Cancelled>());
+        assert_eq!(cancelled_arch.status, Status::Complete);
+
         // Non-Cancelled error while interrupted still records archive failure.
         let bad_path_app = App::stub("bad:app", "media", runner.host.data().join("bad:app"));
         let mut bad_arch = Archive::new(Kind::App, "bad:app".into(), Some("media".into()), "live");
-        let mut warned = BTreeSet::new();
         assert!(
             cancel_runner
                 .backup_one_app(

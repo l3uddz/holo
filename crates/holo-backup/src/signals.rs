@@ -1159,51 +1159,87 @@ mod tests {
         assert_eq!(line.trim(), "ready");
     }
 
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn graceful_shutdown_signals_restic_before_terminating_bridges() {
         use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         use std::process::Stdio;
 
-        // Trap SIGINT, delay briefly (simulating lock release), and exit 0 so
-        // skipping `wait_for_restic_exit` would SIGKILL it instead of waiting.
-        let mut restic = Command::new("env")
-            .args([
-                "--default-signal=INT",
-                "sh",
-                "-c",
-                "trap 'sleep 0.15; exit 0' INT; echo ready; while :; do sleep 0.05; done",
-            ])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        wait_ready(&mut restic);
-        let mut bridge = ready_sleeper_command("TERM").spawn().unwrap();
-        wait_ready(&mut bridge);
+        let dir = crate::test_support::clean_tempdir();
+        let events_log = dir.path().join("shutdown-events.log");
+
+        // Trap SIGINT, log receipt, delay briefly (simulating lock release), log
+        // completion, and exit 0 so skipping `wait_for_restic_exit` SIGKILLs it
+        // and premature bridge termination shows up out of order in the event log.
+        let mut restic = ChildGuard(
+            Command::new("env")
+                .args([
+                    "--default-signal=INT",
+                    "sh",
+                    "-c",
+                    "trap 'printf \"restic-int\\n\" >> \"$EVENT_LOG\"; sleep 0.15; printf \"restic-done\\n\" >> \"$EVENT_LOG\"; exit 0' INT; echo ready; i=0; while [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done",
+                ])
+                .env("EVENT_LOG", &events_log)
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        wait_ready(&mut restic.0);
+        let mut bridge = ChildGuard(
+            Command::new("env")
+                .args([
+                    "--default-signal=TERM",
+                    "sh",
+                    "-c",
+                    "trap 'printf \"bridge-term\\n\" >> \"$EVENT_LOG\"; trap - TERM; kill -TERM $$' TERM; echo ready; i=0; while [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done",
+                ])
+                .env("EVENT_LOG", &events_log)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        wait_ready(&mut bridge.0);
         let state = Arc::new(State::default());
         state
             .host_restic
             .lock()
             .unwrap()
-            .insert(1, Pid::from_child(&restic));
+            .insert(1, Pid::from_child(&restic.0));
         state
             .bridges
             .lock()
             .unwrap()
-            .insert(1, Pid::from_child(&bridge));
+            .insert(1, Pid::from_child(&bridge.0));
 
         let wait_state = Arc::clone(&state);
         let reaper = std::thread::spawn(move || {
-            let status = wait_child_bounded(&mut restic, Duration::from_secs(3));
+            let status = wait_child_bounded(&mut restic.0, Duration::from_secs(3));
             wait_state.host_restic.lock().unwrap().remove(&1);
             status
         });
 
         graceful_shutdown(&[], &state, Duration::from_secs(2));
-        let bridge_status = wait_child_bounded(&mut bridge, Duration::from_secs(2));
+        let bridge_status = wait_child_bounded(&mut bridge.0, Duration::from_secs(2));
         let restic_status = reaper.join().unwrap();
         assert_eq!(restic_status.code(), Some(0));
         assert_eq!(bridge_status.signal(), Some(Signal::TERM.as_raw()));
+        let events: Vec<String> = std::fs::read_to_string(&events_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events, ["restic-int", "restic-done", "bridge-term"]);
     }
 
     #[test]
@@ -1214,12 +1250,12 @@ mod tests {
         let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
         let env = vec![("PATH".to_owned(), path_env)];
         let state = Arc::new(State::default());
+        let started = Instant::now();
         let trigger_state = Arc::clone(&state);
         let trigger = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
             trigger_state.dropping.store(true, Ordering::Release);
         });
-        let started = Instant::now();
         let ok = run_docker_kill(
             &env,
             &["--signal", "SIGINT", "holo-helper-stalled"],
@@ -1726,15 +1762,17 @@ mod tests {
             None,
             Duration::from_secs(2)
         ));
-        let mut victim = Command::new("sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut victim = ChildGuard(
+            Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         state.children.lock().unwrap().insert(
             "c2".to_owned(),
             TrackedHelper {
-                pid: victim.id(),
+                pid: victim.0.id(),
                 graceful: false,
             },
         );
@@ -1742,7 +1780,7 @@ mod tests {
         let after_cancel = std::fs::read_to_string(&log_path).unwrap();
         assert!(after_cancel.contains("kill c2"), "{after_cancel}");
         force_kill_helpers(&env, state);
-        let killed = wait_child_bounded(&mut victim, Duration::from_secs(2));
+        let killed = wait_child_bounded(&mut victim.0, Duration::from_secs(2));
         assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()));
         let log = std::fs::read_to_string(&log_path).unwrap();
         assert!(
