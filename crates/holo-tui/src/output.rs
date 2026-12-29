@@ -211,4 +211,44 @@ mod tests {
             ["line 5", "line 6", "line 7"]
         );
     }
+
+    #[test]
+    fn status_labels_describe_every_outcome() {
+        assert_eq!(Status::Running.label(), "running");
+        assert_eq!(Status::StartFailed.label(), "failed to start");
+        assert_eq!(Status::Finished(Outcome::Done).label(), "done");
+        assert_eq!(
+            Status::Finished(Outcome::Failed(2)).label(),
+            "failed (exit 2)"
+        );
+        assert_eq!(
+            Status::Finished(Outcome::Interrupted).label(),
+            "interrupted"
+        );
+    }
+
+    #[test]
+    fn page_up_scroll_zero_and_c1_string_terminators_work() {
+        let mut output = Output::default();
+        for index in 0..6 {
+            output.push(&format!("line {index}"));
+        }
+        assert_eq!(output.visible(2).collect::<Vec<_>>(), ["line 4", "line 5"]);
+        output.page(false);
+        assert_eq!(output.visible(2).collect::<Vec<_>>(), ["line 2", "line 3"]);
+
+        // With `top = Some(0)` at `last == 0`, `scroll(0)` resumes follow mode (`delta < 0` is false).
+        let mut short = Output::default();
+        short.push("a");
+        assert_eq!(short.visible(2).collect::<Vec<_>>(), ["a"]);
+        short.first();
+        short.scroll(0);
+        short.push("b");
+        short.push("c");
+        assert_eq!(short.visible(2).collect::<Vec<_>>(), ["b", "c"]);
+
+        // C1 ST (\u{009c}) terminates an OSC string; a bare backslash without ESC does not.
+        assert_eq!(clean("\x1b]0;title\u{009c}visible"), "visible");
+        assert_eq!(clean("\x1b]0;a\\still-hidden\x07shown"), "shown");
+    }
 }

@@ -1490,4 +1490,21 @@ mod tests {
         // Tiny terminal size must never panic on u16 subtraction.
         let _ = render(&mut app, 2, 2, Theme::plain());
     }
+
+    #[test]
+    fn draw_sizes_output_pane_focuses_output_border_and_renders_header_counts() {
+        let mut app = example();
+        app.focus = Pane::Output;
+        // Height 30 -> `30 / 3 = 10` (vs `30 % 3 = 0 -> max(8) = 8`).
+        let focused = render(&mut app, 90, 30, Theme::color());
+        assert_eq!(app.pane_areas.output.bounds.height, 10);
+        let out_y = app.pane_areas.output.bounds.y;
+        assert_eq!(focused[(0, out_y)].fg, Color::Cyan);
+        let text = screen_text(&focused);
+        assert!(text.contains("1 stacks · 1 services · 1 running"), "{text}");
+
+        app.focus = Pane::Stacks;
+        let unfocused = render(&mut app, 90, 30, Theme::color());
+        assert_ne!(unfocused[(0, out_y)].fg, Color::Cyan);
+    }
 }

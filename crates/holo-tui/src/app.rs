@@ -598,3 +598,151 @@ impl Move {
         clamp(Some(next), len)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use holo_docker::overview::{ContainerState, Containers, Directory, Route};
+
+    use super::*;
+    use crate::action::Action;
+    use crate::refresh::BackupFacts;
+
+    #[test]
+    fn pane_area_rejects_exact_row_count_and_height_boundaries() {
+        let area = PaneArea {
+            bounds: Rect::new(0, 0, 20, 6),
+            content: Rect::new(1, 2, 18, 3),
+            offset: 1,
+            row_count: 3,
+        };
+        assert_eq!(area.row_at(Position::new(2, 3)), Some(2));
+        assert_eq!(area.row_at(Position::new(2, 4)), None);
+        assert_eq!(area.beside_row(3), Some(Position::new(20, 4)));
+        assert_eq!(area.beside_row(4), None);
+    }
+
+    #[test]
+    fn remote_mismatch_keeps_matching_local_confirm_overlay() {
+        let mut app = App {
+            backups: Backups::new(|| Ok(None)),
+            ..App::default()
+        };
+        let folder = Some(PathBuf::from("/srv/backups/repo"));
+        let host = Some("host-a".to_owned());
+        app.backups.facts = Some(BackupFacts {
+            local_enabled: true,
+            folder: folder.clone(),
+            host: host.clone(),
+            remote_location: Some("r2:bucket/host-a".into()),
+            local: Ok(Vec::new()),
+            schedule: Ok(holo_backup::overview::ScheduleStatus::Off),
+        });
+        let action = Action::builtin("backup rm", vec![], vec!["r1".into()])
+            .with_backup_target(BackupTarget::Local { folder, host });
+        app.overlay = Some(Overlay::Confirm {
+            action,
+            scroll: 0,
+            return_to: None,
+        });
+
+        app.invalidate_stale_backup_overlay(true);
+        assert!(app.pending().is_some());
+    }
+
+    #[test]
+    fn filters_preserve_service_selection_reset_on_pane_switch_and_match_route_kind() {
+        let row = |name: &str, kind: &str| ServiceRow {
+            name: name.into(),
+            directory: Some(Directory {
+                enabled: true,
+                local: false,
+                template: None,
+            }),
+            containers: Some(Containers {
+                state: ContainerState::Running,
+                running: 1,
+                total: 1,
+                route: Some(Route {
+                    kind: kind.into(),
+                    hostname: "app.example.com".into(),
+                }),
+            }),
+        };
+        let mut app = App {
+            backups: Backups::new(|| Ok(None)),
+            ..App::default()
+        };
+        app.refresh(Ok(Overview {
+            stacks: vec![StackOverview {
+                name: "apps".into(),
+                path: PathBuf::from("/srv/apps"),
+                enabled: true,
+                issue: None,
+                rows: vec![row("alpha", "tunnel"), row("beta", "direct")],
+            }],
+            docker_available: true,
+        }));
+        app.services.select(Some(1));
+        assert_eq!(app.selected_row().unwrap().name, "beta");
+
+        // Updating a Stacks filter while replacing a Services filter keeps `beta` selected
+        // even though `beta` shifts from filtered index 0 to unfiltered index 1.
+        app.filter = Some(PaneFilter {
+            pane: Pane::Services,
+            query: "beta".into(),
+            editing: false,
+        });
+        app.services.select(Some(0));
+        assert_eq!(app.selected_row().unwrap().name, "beta");
+        app.update_filter(Pane::Stacks, |f| {
+            *f = Some(PaneFilter {
+                pane: Pane::Stacks,
+                query: "app".into(),
+                editing: false,
+            });
+        });
+        assert_eq!(app.selected_row().unwrap().name, "beta");
+
+        // Starting a filter on a different pane replaces the existing filter cleanly.
+        app.focus = Pane::Services;
+        app.start_filter();
+        assert_eq!(
+            app.filter,
+            Some(PaneFilter {
+                pane: Pane::Services,
+                query: String::new(),
+                editing: true,
+            })
+        );
+
+        // Service filter matches route kind (`direct`) even when name and hostname do not.
+        app.update_filter(Pane::Services, |f| {
+            f.as_mut().unwrap().query = "direct".into();
+        });
+        let visible = app.visible_services();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "beta");
+    }
+
+    #[test]
+    fn move_selection_up_in_output_pane_scrolls_backward() {
+        let mut app = App {
+            backups: Backups::new(|| Ok(None)),
+            ..App::default()
+        };
+        for index in 0..6 {
+            app.output.push(&format!("line {index}"));
+        }
+        assert_eq!(
+            app.output.visible(2).collect::<Vec<_>>(),
+            ["line 4", "line 5"]
+        );
+        app.move_selection(Pane::Output, Move::Up);
+        assert_eq!(
+            app.output.visible(2).collect::<Vec<_>>(),
+            ["line 3", "line 4"]
+        );
+    }
+}

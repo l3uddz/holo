@@ -285,9 +285,7 @@ pub(crate) fn handoff(
     print_result(io::stdout().lock(), &status).context("failed to print the command result")?;
     wait_for_enter(signals)?;
 
-    if action.destination == Destination::Restart
-        && should_restart(program, started_binary, &status)
-    {
+    if handoff_restarts(&action.destination, program, started_binary, &status) {
         before_restart();
         return restart_tui(program);
     }
@@ -299,6 +297,15 @@ pub(crate) fn handoff(
     enable_mouse_capture(terminal)?;
     SCREEN_ACTIVE.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+fn handoff_restarts(
+    destination: &Destination,
+    program: &Path,
+    started_binary: Option<BinaryId>,
+    status: &io::Result<ExitStatus>,
+) -> bool {
+    *destination == Destination::Restart && should_restart(program, started_binary, status)
 }
 
 fn should_restart(
@@ -559,5 +566,204 @@ mod tests {
         fs::write(&replacement, "new").unwrap();
         fs::rename(&replacement, &direct).unwrap();
         assert!(should_restart(&direct, direct_started, &fail));
+        assert!(handoff_restarts(
+            &Destination::Restart,
+            &direct,
+            direct_started,
+            &fail
+        ));
+        assert!(!handoff_restarts(
+            &Destination::Terminal,
+            &direct,
+            direct_started,
+            &ok
+        ));
+        assert!(!handoff_restarts(
+            &Destination::Restart,
+            &v1,
+            BinaryId::of(&v1),
+            &fail
+        ));
+    }
+
+    #[test]
+    fn binary_id_and_interrupt_status_classification() {
+        assert_eq!(
+            BinaryId::current_exe(),
+            BinaryId::of(&std::env::current_exe().unwrap())
+        );
+
+        assert!(interrupted(ExitStatus::from_raw(SIGINT)));
+        assert!(interrupted(ExitStatus::from_raw(SIGQUIT)));
+        assert!(interrupted(ExitStatus::from_raw(130 << 8)));
+        assert!(!interrupted(ExitStatus::from_raw(1 << 8)));
+        assert!(!interrupted(ExitStatus::from_raw(0)));
+    }
+
+    #[test]
+    fn print_result_formats_signal_and_start_error_variants() {
+        let mut sigint = Vec::new();
+        print_result(&mut sigint, &Ok(ExitStatus::from_raw(SIGINT))).unwrap();
+        assert!(String::from_utf8_lossy(&sigint).contains("interrupted"));
+
+        let mut sigterm = Vec::new();
+        print_result(&mut sigterm, &Ok(ExitStatus::from_raw(SIGTERM))).unwrap();
+        assert!(
+            String::from_utf8_lossy(&sigterm).contains("failed (exit 143)"),
+            "{}",
+            String::from_utf8_lossy(&sigterm)
+        );
+
+        let mut err = Vec::new();
+        print_result(&mut err, &Err(io::Error::other("boom"))).unwrap();
+        assert!(String::from_utf8_lossy(&err).contains("failed to start: boom"));
+    }
+
+    fn run_term_probe(test_name: &str, env_key: &str) {
+        let output = Command::new("env")
+            .arg("--default-signal=USR1")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--test-threads=1"])
+            .env(env_key, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "term probe {test_name} failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn session_signals_clear_discard_and_unregister_on_drop() {
+        use signal_hook::consts::SIGUSR1;
+
+        const ENV: &str = "HOLO_TEST_TUI_TERM_SIG";
+        const TEST: &str = "terminal::tests::session_signals_clear_discard_and_unregister_on_drop";
+        if std::env::var_os(ENV).is_none() {
+            run_term_probe(TEST, ENV);
+            return;
+        }
+
+        let keeper = Arc::new(AtomicBool::new(false));
+        let keep_id = signal_hook::flag::register(SIGUSR1, Arc::clone(&keeper)).unwrap();
+        let watched = Arc::new(AtomicBool::new(false));
+        let watched_id = signal_hook::flag::register(SIGUSR1, Arc::clone(&watched)).unwrap();
+        let signals = SessionSignals {
+            default_interrupts: ConditionalDefaults::register(&[], "test").unwrap(),
+            hangup: Arc::default(),
+            terminated: Arc::default(),
+            interrupted: Arc::new(AtomicBool::new(true)),
+            quit: Arc::new(AtomicBool::new(true)),
+            recorders: vec![watched_id],
+        };
+        signals.clear_interrupts();
+        assert!(!signals.interrupted.load(Ordering::SeqCst));
+        assert!(!signals.quit.load(Ordering::SeqCst));
+
+        signals.terminated.store(true, Ordering::SeqCst);
+        let err = discard_pending_events(&signals).unwrap_err().to_string();
+        assert!(err.contains("SIGTERM"), "{err}");
+        let wait_err = wait_for_enter(&signals).unwrap_err().to_string();
+        assert!(wait_err.contains("SIGTERM"), "{wait_err}");
+
+        drop(signals);
+        signal_hook::low_level::raise(SIGUSR1).unwrap();
+        assert!(keeper.load(Ordering::SeqCst));
+        assert!(!watched.load(Ordering::SeqCst));
+        signal_hook::low_level::unregister(keep_id);
+    }
+
+    #[test]
+    fn install_panic_hook_deactivates_screen_on_panic() {
+        const ENV: &str = "HOLO_TEST_TUI_TERM_PANIC";
+        const TEST: &str = "terminal::tests::install_panic_hook_deactivates_screen_on_panic";
+        if std::env::var_os(ENV).is_none() {
+            run_term_probe(TEST, ENV);
+            return;
+        }
+
+        install_panic_hook();
+        let _guard = ScreenGuard::activate();
+        let _ = std::panic::catch_unwind(|| panic!("expected test panic"));
+        assert!(!SCREEN_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn run_in_terminal_and_restart_tui_work_inside_a_pty() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const MODE_ENV: &str = "HOLO_TEST_TUI_PTY_MODE";
+        const TEST: &str = "terminal::tests::run_in_terminal_and_restart_tui_work_inside_a_pty";
+        match std::env::var(MODE_ENV).as_deref() {
+            Ok("run") => {
+                let signals = SessionSignals {
+                    default_interrupts: ConditionalDefaults::register(&[], "test").unwrap(),
+                    hangup: Arc::default(),
+                    terminated: Arc::default(),
+                    interrupted: Arc::default(),
+                    quit: Arc::default(),
+                    recorders: Vec::new(),
+                };
+                let status = run_in_terminal(
+                    Path::new("/bin/false"),
+                    &Action::plugin(Vec::new()),
+                    &signals,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(status.code(), Some(1));
+            }
+            Ok("restart_err") => {
+                let err = restart_tui(Path::new("/nonexistent/holo-missing"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("failed to start the updated holo tui"),
+                    "{err}"
+                );
+            }
+            Ok("restart_exec") => {
+                let target = Path::new(&std::env::var_os("HOLO_TEST_TUI_PTY_DIR").unwrap())
+                    .join("fake-holo");
+                fs::write(
+                    &target,
+                    "#!/bin/sh\nprintf 'restarted:%s:%s\\n' \"$*\" \"${HOLO_EXPECTED_BACKUP_TARGET-unset}\"\nexit 0\n",
+                )
+                .unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+                let _ = restart_tui(&target);
+                panic!("restart_tui returned instead of execing");
+            }
+            _ => {
+                let exe = std::env::current_exe().unwrap();
+                let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+                for (mode, needle) in [
+                    ("run", "1 passed"),
+                    ("restart_err", "1 passed"),
+                    ("restart_exec", "restarted:tui:unset"),
+                ] {
+                    let cmd = format!("exec \"$HOLO_TEST_EXE\" --exact '{TEST}' --test-threads=1");
+                    let output = Command::new("script")
+                        .args(["--quiet", "--return", "--command", &cmd, "/dev/null"])
+                        .env("SHELL", "/bin/sh")
+                        .env("HOLO_TEST_EXE", &exe)
+                        .env(MODE_ENV, mode)
+                        .env("HOLO_TEST_TUI_PTY_DIR", tmp.path())
+                        .env(EXPECTED_TARGET_ENV, "stale")
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(
+                        output.status.success() && stdout.contains(needle),
+                        "PTY probe {mode} failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+                        output.status
+                    );
+                }
+            }
+        }
     }
 }

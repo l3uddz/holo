@@ -158,11 +158,10 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
     let mut col = 0_usize;
     for part in text.split_inclusive(' ') {
         let len = Line::from(part).width();
-        if col > 0 && col + len > width {
-            lines += 1;
-            col = 0;
-        }
-        if len > width {
+        if col + len > width {
+            if col > 0 {
+                lines += 1;
+            }
             lines += (len - 1) / width;
             col = (len - 1) % width + 1;
         } else {
@@ -386,4 +385,163 @@ fn dialog_area(area: Rect) -> Rect {
         area.width.saturating_sub(2).min(100),
         area.height.saturating_sub(2).min(28),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
+    use ratatui::widgets::ListState;
+
+    use super::*;
+
+    #[test]
+    fn wrapped_line_count_handles_exact_fits_word_breaks_and_long_tokens() {
+        let cases = [
+            ("a b", 0, 0),
+            ("ab cd", 5, 1),
+            ("a b", 2, 2),
+            ("abcd", 4, 1),
+            ("abc", 2, 2),
+            ("abcdef", 3, 2),
+            ("abcdefg", 3, 3),
+            ("abcdefg x", 3, 3),
+            ("abcdefg xy", 3, 4),
+        ];
+        for (text, width, expected) in cases {
+            assert_eq!(
+                wrapped_line_count(text, width),
+                expected,
+                "{text:?} @ {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn menu_lines_and_draw_menu_respect_exact_and_overflow_heights() {
+        assert_eq!(menu_lines("abcd", 4, 3).len(), 1);
+        assert_eq!(menu_lines("a世", 2, 3).len(), 2);
+
+        let mut exact_menu = Menu {
+            title: "m".into(),
+            anchor: Position::new(0, 0),
+            bounds: Rect::default(),
+            selection: ListState::default().with_selected(Some(0)),
+            items: vec![
+                Item {
+                    name: "one",
+                    key: None,
+                    command: Command::OpenPalette,
+                },
+                Item {
+                    name: "two",
+                    key: None,
+                    command: Command::OpenPalette,
+                },
+            ],
+            item_areas: Vec::new(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_menu(frame, frame.area(), Theme::plain(), &mut exact_menu))
+            .unwrap();
+        assert_eq!(exact_menu.item_areas.len(), 2);
+
+        // Two-line wrapped second item does not fit in the single remaining row (2 > 1).
+        let mut clipped_menu = Menu {
+            title: "m".into(),
+            anchor: Position::new(0, 0),
+            bounds: Rect::default(),
+            selection: ListState::default().with_selected(Some(0)),
+            items: vec![
+                Item {
+                    name: "a",
+                    key: None,
+                    command: Command::OpenPalette,
+                },
+                Item {
+                    name: "abcdefghij",
+                    key: None,
+                    command: Command::OpenPalette,
+                },
+            ],
+            item_areas: Vec::new(),
+        };
+        let mut narrow = Terminal::new(TestBackend::new(8, 4)).unwrap();
+        narrow
+            .draw(|frame| draw_menu(frame, frame.area(), Theme::plain(), &mut clipped_menu))
+            .unwrap();
+        assert_eq!(clipped_menu.item_areas.len(), 1);
+    }
+
+    #[test]
+    fn confirmation_exact_width_does_not_wrap() {
+        // Area width 76 -> popup width 72 -> inner width 70; "holo " + 65 'a's = 70 chars.
+        let action = Action::plugin(vec!["a".repeat(65)]);
+        assert_eq!(action.to_string().len(), 70);
+        let mut scroll = 3;
+        let mut terminal = Terminal::new(TestBackend::new(76, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_confirmation(frame, Theme::plain(), &action, &mut scroll))
+            .unwrap();
+        assert_eq!(scroll, 0);
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("scroll"), "{text}");
+    }
+
+    #[test]
+    fn field_line_shows_dim_default_only_for_unset_text_and_choice() {
+        let mut toggle_with_default = Field::text("flag", "", false, false);
+        toggle_with_default.value = FieldValue::Toggle(false);
+        toggle_with_default.default = "off".into();
+        let toggle_line = field_line(&toggle_with_default);
+        assert_eq!(toggle_line.spans[1].content, "[ ]");
+
+        let mut set_text = Field::text("name", "", false, false);
+        set_text.value = FieldValue::Text {
+            input: "custom".into(),
+            multiple: false,
+        };
+        set_text.default = "fallback".into();
+        let set_line = field_line(&set_text);
+        assert_eq!(set_line.spans[1].content, "custom");
+        assert_eq!(set_line.spans[1].style, Style::new());
+
+        let empty_default = Field::text("plain", "", false, false);
+        let empty_line = field_line(&empty_default);
+        assert_eq!(empty_line.spans[1].style, Style::new());
+
+        let mut with_default = Field::text("opt", "", false, false);
+        with_default.default = "def".into();
+        let def_line = field_line(&with_default);
+        assert_eq!(def_line.spans[1].content, "def");
+        assert_eq!(def_line.spans[1].style, Theme::DIM);
+    }
+
+    #[test]
+    fn draw_fields_skips_cursor_when_height_is_zero() {
+        let mut form = Form {
+            entry: 0,
+            selection: ListState::default().with_selected(Some(0)),
+            fields: vec![Field::text("first", "", false, false)],
+            hint: None,
+        };
+        let mut term = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        term.draw(|frame| {
+            // Set a sentinel cursor first; height == 0 gives row == area.height (0 == 0).
+            frame.set_cursor_position((1, 3));
+            draw_fields(frame, Rect::new(0, 0, 20, 0), &mut form);
+        })
+        .unwrap();
+        assert_eq!(term.backend().cursor_position(), Position::new(1, 3));
+    }
 }
