@@ -815,4 +815,449 @@ mod tests {
         assert_eq!(retained[1].path, wrapper);
         assert!(retained[1].inside_app);
     }
+
+    fn sample_scan(on_btrfs: bool, cow_files: usize, total_bytes: u64) -> ScanReport {
+        ScanReport {
+            status: ScanStatus::Ok,
+            on_btrfs,
+            dev: 1,
+            boundary: Boundary::None,
+            leftover_stages: Vec::new(),
+            dirs_missing_nocow: 0,
+            cow_files,
+            cow_bytes: total_bytes,
+            total_files: cow_files,
+            total_bytes,
+            immutable_or_append: 0,
+            special_files: 0,
+            unreadable: 0,
+            free_bytes: Some(1000),
+        }
+    }
+
+    fn sample_target(path: PathBuf) -> Target {
+        Target {
+            bind_source: path.clone(),
+            host_path: path,
+            service: "plex".into(),
+            container_path: "/db".into(),
+        }
+    }
+
+    fn run_isolated_nocow_probe(test_name: &str, probe_env: &str) {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env(probe_env, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn partition_binds_overlaps_free_space_and_unique_run_id_enforce_rules() {
+        const PROBE_ENV: &str = "HOLO_TEST_NOCOW_RULES_PROBE";
+        if !crate::test_support::is_probe_child(PROBE_ENV) {
+            run_isolated_nocow_probe(
+                "nocow::tests::partition_binds_overlaps_free_space_and_unique_run_id_enforce_rules",
+                PROBE_ENV,
+            );
+            return;
+        }
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let bak = root.join("bak");
+        let stack = root.join("stacks/media");
+        fs::create_dir_all(data.join("plex/db")).unwrap();
+        fs::create_dir_all(&bak).unwrap();
+        fs::create_dir_all(&stack).unwrap();
+        fs::write(root.join("env.toml"), "TOK = \"s3cr3t-nocow\"\n").unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |name| match name {
+            "HOLO_DATA_DIR" => Some(data.display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            mask_path(&cfg, Path::new("/data/s3cr3t-nocow/db")),
+            "/data/********/db"
+        );
+
+        let all = BTreeSet::from(["plex".to_owned(), "sonarr".to_owned()]);
+        let resolved = json!({
+            "services": {
+                "plex": {"volumes": [{"type": "bind", "source": data.join("plex/db"), "target": "/db"}]},
+                "sonarr": {"volumes": [{"type": "bind", "source": data.join("sonarr/db"), "target": "/db"}]},
+                "rw-helper": {"volumes": [{"type": "bind", "source": data.join("plex/db"), "target": "/rw"}]},
+                "ro-helper": {"volumes": [{"type": "bind", "source": data.join("plex/db"), "target": "/ro", "read_only": true}]}
+            }
+        });
+        let (named, unclaimed) = partition_compose_for_service(&resolved, "plex", &all, &data);
+        assert!(named["services"].get("plex").is_some());
+        assert!(named["services"].get("sonarr").is_none());
+        assert!(unclaimed["services"].get("rw-helper").is_some());
+        assert!(unclaimed["services"].get("ro-helper").is_none());
+
+        let clean = PlannedTarget {
+            target: sample_target(data.join("plex/db")),
+            scan: sample_scan(true, 1, 400),
+        };
+        assert_overlaps_and_free_space(&cfg, &data, &bak, clean);
+        assert_unique_run_id_collision(&data);
+    }
+
+    fn assert_overlaps_and_free_space(cfg: &Config, data: &Path, bak: &Path, clean: PlannedTarget) {
+        check_overlaps(cfg, "plex", std::slice::from_ref(&clean)).unwrap();
+        let bad_bak = PlannedTarget {
+            target: sample_target(bak.join("sub")),
+            scan: sample_scan(true, 1, 400),
+        };
+        assert!(check_overlaps(cfg, "plex", &[bad_bak]).is_err());
+
+        let host = Host::read(data).unwrap();
+        let second = PlannedTarget {
+            target: sample_target(data.join("plex/db2")),
+            scan: sample_scan(true, 1, 600),
+        };
+        let summaries = check_free_space(&host, &[clean, second]).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!((summaries[0].targets, summaries[0].required), (2, 1000));
+        let too_big = PlannedTarget {
+            target: sample_target(data.join("plex/big")),
+            scan: sample_scan(true, 1, 1001),
+        };
+        assert!(check_free_space(&host, &[too_big]).is_err());
+    }
+
+    fn assert_unique_run_id_collision(data: &Path) {
+        // Retry if the 1-second wall-clock timestamp ticks between the two calls.
+        let mut collided = false;
+        for _ in 0..3 {
+            let (id1, old1) = unique_run_id(data, "plex").unwrap();
+            fs::create_dir(&old1).unwrap();
+            let (id2, old2) = unique_run_id(data, "plex").unwrap();
+            assert_ne!(id2, id1);
+            if id2 == format!("{id1}-1") {
+                assert_eq!(old2, data.join(format!(".plex.nocow-old-{id1}-1")));
+                collided = true;
+                break;
+            }
+        }
+        assert!(collided, "unique_run_id never produced -1 suffix");
+    }
+
+    #[test]
+    fn check_scan_result_accepts_skips_and_rejects_all_preconditions() {
+        const PROBE_ENV: &str = "HOLO_TEST_NOCOW_SCAN_RESULT_PROBE";
+        if !crate::test_support::is_probe_child(PROBE_ENV) {
+            run_isolated_nocow_probe(
+                "nocow::tests::check_scan_result_accepts_skips_and_rejects_all_preconditions",
+                PROBE_ENV,
+            );
+            return;
+        }
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let host = Host::read(&root).unwrap();
+        let path = root.join("db");
+
+        // Non-btrfs Ok/Missing and already-nocow skip cleanly (Ok(false)).
+        assert!(!check_scan_result(&cfg, &host, &path, &sample_scan(false, 1, 10)).unwrap());
+        let mut missing_ext4 = sample_scan(false, 0, 0);
+        missing_ext4.status = ScanStatus::Missing;
+        assert!(!check_scan_result(&cfg, &host, &path, &missing_ext4).unwrap());
+        assert!(!check_scan_result(&cfg, &host, &path, &sample_scan(true, 0, 0)).unwrap());
+
+        // Btrfs target needing migration returns Ok(true).
+        assert!(check_scan_result(&cfg, &host, &path, &sample_scan(true, 2, 100)).unwrap());
+
+        // All failing scan states must return Err.
+        for bad in [
+            ScanReport {
+                status: ScanStatus::Missing,
+                ..sample_scan(true, 0, 0)
+            },
+            ScanReport {
+                status: ScanStatus::Symlink,
+                ..sample_scan(true, 0, 0)
+            },
+            ScanReport {
+                status: ScanStatus::NotDir,
+                ..sample_scan(true, 0, 0)
+            },
+            ScanReport {
+                status: ScanStatus::Unreadable,
+                ..sample_scan(true, 0, 0)
+            },
+            ScanReport {
+                boundary: Boundary::TargetRoot,
+                ..sample_scan(true, 1, 10)
+            },
+            ScanReport {
+                boundary: Boundary::Nested,
+                ..sample_scan(true, 1, 10)
+            },
+            ScanReport {
+                leftover_stages: vec![".db.nocow-stage-1".into()],
+                ..sample_scan(true, 1, 10)
+            },
+            ScanReport {
+                immutable_or_append: 1,
+                ..sample_scan(true, 1, 10)
+            },
+            ScanReport {
+                special_files: 1,
+                ..sample_scan(true, 1, 10)
+            },
+        ] {
+            assert!(
+                check_scan_result(&cfg, &host, &path, &bad).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_nocow_exercises_dry_run_live_migration_recheck_and_reporting() {
+        const PROBE_ENV: &str = "HOLO_TEST_NOCOW_MOD_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_nocow_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("docker"), FAKE_NOCOW_DOCKER);
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "nocow::tests::run_nocow_exercises_dry_run_live_migration_recheck_and_reporting",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    const FAKE_NOCOW_DOCKER: &str = r#"#!/bin/sh
+if [ "$1" = "compose" ]; then
+  printf '{"services":{"plex":{"image":"alpine","labels":{"holo.btrfs.nocow":"/db"},"volumes":[{"type":"bind","source":"%s/plex/db","target":"/db"}]}}}\n' "$HOLO_DATA_DIR"
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then
+  for a in "$@"; do
+    case "$a" in
+      *holo.helper*) exit 0 ;;
+    esac
+  done
+  if [ -f "$HOLO_BACKUP_DIR/recheck-writer" ]; then
+    printf 'ab01\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  printf '"ab01" "/intruder" [{"Type":"bind","Source":"%s/plex/db","RW":true}] "bridge" null false false\n' "$HOLO_DATA_DIR"
+  exit 0
+fi
+if [ "$1" = "stop" ] || [ "$1" = "start" ]; then exit 0; fi
+if [ "$1" = "run" ]; then
+  sub=""
+  for a in "$@"; do
+    case "$a" in
+      nocow-scan|nocow-copy|nocow-swap|remove) sub="$a" ;;
+    esac
+  done
+  printf '%s\n' "$sub" >> "$HOLO_BACKUP_DIR/helper.log"
+  case "$sub" in
+    nocow-scan)
+      printf 'holo-helper-result {"status":"Ok","on_btrfs":true,"dev":1,"boundary":"None","leftover_stages":[],"dirs_missing_nocow":1,"cow_files":2,"cow_bytes":200,"total_files":2,"total_bytes":200,"immutable_or_append":0,"special_files":0,"unreadable":0,"free_bytes":10000}\n' >&2
+      exit 0
+      ;;
+    nocow-copy)
+      printf 'holo-helper-result {"files":2,"unique_bytes":200,"fingerprint":"fp1"}\n' >&2
+      exit 0
+      ;;
+    nocow-swap)
+      printf 'holo-helper-result {"old_path":"%s/old-slot","exdev_fallback":false}\n' "$HOLO_DATA_DIR" >&2
+      exit 0
+      ;;
+    remove)
+      exit 0
+      ;;
+  esac
+fi
+exit 1
+"#;
+
+    fn run_nocow_probe(root: &Path) {
+        let data = root.join("data");
+        let bak = root.join("bak");
+        let media = root.join("stacks/media");
+        fs::create_dir_all(data.join("plex/db")).unwrap();
+        fs::create_dir_all(&bak).unwrap();
+        fs::create_dir_all(media.join("plex")).unwrap();
+        fs::create_dir_all(media.join("off")).unwrap();
+        fs::write(media.join(".holo-stack"), "").unwrap();
+        fs::write(
+            media.join("plex/compose.yml"),
+            "services:\n  plex:\n    image: alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            media.join("off/compose.yml"),
+            "services:\n  off:\n    image: alpine\n",
+        )
+        .unwrap();
+        fs::write(media.join("off/.disabled"), "").unwrap();
+
+        let cfg_path = root.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "data_dir = {:?}\nbackup_dir = {:?}\n[stacks]\nmedia = {:?}\n",
+                data.display().to_string(),
+                bak.display().to_string(),
+                media.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(cfg_path, |_| None).unwrap();
+        assert_eq!(recheck_timeout(), Duration::from_secs(30));
+
+        // Disabled service is rejected.
+        assert!(
+            run_nocow(
+                &cfg,
+                &NocowRequest {
+                    service: "off".into(),
+                    dry_run: true,
+                    keep_old: false,
+                },
+            )
+            .is_err()
+        );
+
+        verify_nocow_dry_live_and_failure(&cfg, &data, &bak);
+    }
+
+    fn verify_nocow_dry_live_and_failure(cfg: &Config, data: &Path, bak: &Path) {
+        // Dry-run logs plan and never runs copy/swap.
+        let (dry_res, dry_logs) = crate::test_support::capture_logs(|| {
+            run_nocow(
+                cfg,
+                &NocowRequest {
+                    service: "plex".into(),
+                    dry_run: true,
+                    keep_old: true,
+                },
+            )
+        });
+        assert_eq!(dry_res.unwrap(), ExitCode::SUCCESS);
+        assert!(dry_logs.contains("dry run for media/plex"), "{dry_logs}");
+        assert!(dry_logs.contains("would retain old copies"), "{dry_logs}");
+        assert_eq!(
+            fs::read_to_string(bak.join("helper.log")).unwrap(),
+            "nocow-scan\n"
+        );
+
+        // Live migration with keep_old = false runs scan, copy, swap.
+        let (live_res, live_logs) = crate::test_support::capture_logs(|| {
+            run_nocow(
+                cfg,
+                &NocowRequest {
+                    service: "plex".into(),
+                    dry_run: false,
+                    keep_old: false,
+                },
+            )
+        });
+        assert_eq!(live_res.unwrap(), ExitCode::SUCCESS);
+        assert!(live_logs.contains("migrated media/plex"), "{live_logs}");
+        let log = fs::read_to_string(bak.join("helper.log")).unwrap();
+        assert!(
+            log.contains("nocow-copy") && log.contains("nocow-swap"),
+            "{log}"
+        );
+        assert_recheck_writer_abort(cfg, bak);
+        assert_nocow_reporting_messages(cfg, data);
+    }
+
+    fn assert_recheck_writer_abort(cfg: &Config, bak: &Path) {
+        fs::write(bak.join("recheck-writer"), "").unwrap();
+        let err = run_nocow(
+            cfg,
+            &NocowRequest {
+                service: "plex".into(),
+                dry_run: false,
+                keep_old: false,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("intruder"), "{err}");
+        let log_after = fs::read_to_string(bak.join("helper.log")).unwrap();
+        assert!(log_after.lines().any(|l| l == "remove"), "{log_after}");
+    }
+
+    fn assert_nocow_reporting_messages(cfg: &Config, data: &Path) {
+        let ((), rep_logs) = crate::test_support::capture_logs(|| {
+            let retained = vec![
+                RetainedCopy {
+                    path: data.join("old1"),
+                    inside_app: false,
+                },
+                RetainedCopy {
+                    path: data.join("old2"),
+                    inside_app: true,
+                },
+            ];
+            report_retained(cfg, &retained);
+            report_partial_outcome(
+                cfg,
+                &[Migrated {
+                    host_path: data.join("plex/db"),
+                    swap: SwapResult {
+                        old_path: data.join("old1"),
+                        exdev_fallback: false,
+                    },
+                    stats: CopyStats {
+                        files: 1,
+                        unique_bytes: 10,
+                        fingerprint: String::new(),
+                    },
+                }],
+                Some(&FailedStep {
+                    target: Some(data.join("plex/db2")),
+                    error: anyhow::anyhow!("boom"),
+                }),
+                &retained,
+            );
+        });
+        assert!(rep_logs.contains("cross-filesystem rename"), "{rep_logs}");
+        assert!(
+            rep_logs.contains("already swapped and kept live"),
+            "{rep_logs}"
+        );
+        assert!(rep_logs.contains("failed target:"), "{rep_logs}");
+    }
 }

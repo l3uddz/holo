@@ -744,4 +744,279 @@ mod tests {
         );
         assert_eq!(old_schedule_note(daily, false, false), None);
     }
+
+    #[test]
+    fn schedule_display_read_timer_verify_days_and_read_managed_work() {
+        let daily = Schedule {
+            day: None,
+            time: "03:00".parse().unwrap(),
+        };
+        let weekly = Schedule {
+            day: Some(Day::Sat),
+            time: "02:30".parse().unwrap(),
+        };
+        assert_eq!(daily.to_string(), "daily 03:00");
+        assert_eq!(weekly.to_string(), "weekly sat 02:30");
+
+        let parsed = Schedule::read_timer(&render_timer("Sat *-*-* 02:30:00")).unwrap();
+        assert_eq!(parsed.to_string(), "weekly sat 02:30");
+        assert!(Schedule::read_timer("[Timer]\nPersistent=true\n").is_err());
+        assert!(Schedule::read_timer("OnCalendar=bogus\n").is_err());
+
+        let dir = crate::test_support::clean_tempdir();
+        for (val, expected) in [(None, true), (Some("0"), false), (Some("1"), true)] {
+            let cfg = Config::load_from(dir.path().join("cfg.toml"), |k| {
+                (k == "HOLO_BACKUP_VERIFY_DAYS")
+                    .then(|| val.map(str::to_owned))
+                    .flatten()
+            })
+            .unwrap();
+            assert_eq!(verify_days_enabled(&cfg), expected);
+        }
+    }
+
+    #[test]
+    fn unit_files_write_read_remove_and_reject_unmanaged() {
+        let dir = crate::test_support::clean_tempdir();
+        let units = UnitFiles {
+            folder: dir.path().join("systemd/user"),
+        };
+        assert_eq!(units.read_units().unwrap(), [false, false]);
+        assert!(units.installed().unwrap().is_none());
+
+        units
+            .write(
+                &format!("{HEADER}\n[Service]\n"),
+                &render_timer("*-*-* 03:00:00"),
+            )
+            .unwrap();
+        assert_eq!(units.read_units().unwrap(), [true, true]);
+        assert_eq!(
+            units.installed().unwrap().unwrap().to_string(),
+            "daily 03:00"
+        );
+        units.remove(TIMER).unwrap();
+        assert_eq!(units.read_units().unwrap(), [true, false]);
+
+        let foreign = dir.path().join("foreign.timer");
+        fs::write(&foreign, "[Timer]\n").unwrap();
+        assert!(read_managed(&foreign).is_err());
+        // Symlink pointing to a valid managed file must still be rejected.
+        let bad_link = dir.path().join("link.service");
+        std::os::unix::fs::symlink(units.folder.join(SERVICE), &bad_link).unwrap();
+        assert!(read_managed(&bad_link).is_err());
+    }
+
+    #[test]
+    fn run_install_show_status_off_and_linger_work_with_fake_systemd_tools() {
+        const PROBE_ENV: &str = "HOLO_TEST_SCHEDULE_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_schedule_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("systemctl"), FAKE_SYSTEMCTL);
+        crate::test_support::write_exec_script(
+            &bin_root.join("systemd-analyze"),
+            "#!/bin/sh\nif [ \"$1\" = \"calendar\" ] && [ \"$2\" != \"bad\" ]; then exit 0; fi\nexit 1\n",
+        );
+        crate::test_support::write_exec_script(&bin_root.join("loginctl"), FAKE_LOGINCTL);
+
+        let xdg_tmp = crate::test_support::clean_tempdir();
+        let xdg_root = xdg_tmp.path().canonicalize().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "schedule::tests::run_install_show_status_off_and_linger_work_with_fake_systemd_tools",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CONFIG_HOME", &xdg_root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("weekly sat 02:30"), "{stdout}");
+        assert!(stdout.contains("next run  Wed 2026-12-30"), "{stdout}");
+        assert!(stdout.contains("notify: off"), "{stdout}");
+    }
+
+    const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
+if [ "$1" != "--user" ]; then exit 2; fi
+shift
+printf '%s\n' "$*" >> "$XDG_CONFIG_HOME/systemctl.log"
+case "$1" in
+  show-environment|daemon-reload|stop|clean|enable|disable) exit 0 ;;
+  show)
+    case "$*" in
+      *ExecStart*)
+        if [ -f "$XDG_CONFIG_HOME/old-exec" ]; then
+          printf 'ExecStart=/usr/bin/holo backup create\n'
+        else
+          printf 'ExecStart=/usr/bin/holo backup create --scheduled\n'
+        fi
+        exit 0
+        ;;
+      *NextElapseUSecRealtime*)
+        printf 'NextElapseUSecRealtime=Wed 2026-12-30 03:00:00 UTC\n'
+        exit 0
+        ;;
+      *ExecMainStartTimestamp*)
+        printf 'ExecMainStartTimestamp=Tue 2026-12-29 03:00:00 UTC\nResult=success\nActiveState=inactive\nExecMainExitTimestamp=Tue 2026-12-29 03:01:00 UTC\n'
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exit 1
+"#;
+
+    const FAKE_LOGINCTL: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$XDG_CONFIG_HOME/loginctl.log"
+case "$1" in
+  show-user)
+    if [ -f "$XDG_CONFIG_HOME/linger-yes" ]; then
+      printf 'yes\n'
+    else
+      printf 'no\n'
+    fi
+    exit 0
+    ;;
+  enable-linger)
+    if [ -f "$XDG_CONFIG_HOME/linger-fail" ]; then exit 1; fi
+    exit 0
+    ;;
+esac
+exit 1
+"#;
+
+    fn run_schedule_probe(root: &Path) {
+        let xdg = PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap());
+        let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let verify_cfg = Config::load_from(root.join("verify.toml"), |k| {
+            (k == "HOLO_BACKUP_VERIFY_DAYS").then(|| "7".to_owned())
+        })
+        .unwrap();
+
+        assert!(matches!(status(None).unwrap(), ScheduleStatus::Off));
+        assert_eq!(
+            run(&cfg, &ScheduleCommand::Show).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(run(&cfg, &ScheduleCommand::Off).unwrap(), ExitCode::SUCCESS);
+
+        assert_eq!(
+            run(
+                &cfg,
+                &ScheduleCommand::Daily {
+                    at: "03:00".parse().unwrap(),
+                },
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(
+                &cfg,
+                &ScheduleCommand::Weekly {
+                    day: Day::Sat,
+                    at: "02:30".parse().unwrap(),
+                },
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        verify_schedule_show_and_status(&cfg, &verify_cfg, &xdg);
+        verify_schedule_off_and_linger(&cfg, &xdg);
+    }
+
+    fn verify_schedule_show_and_status(cfg: &Config, verify_cfg: &Config, xdg: &Path) {
+        let cancel = CancelHandle::new();
+        assert!(matches!(
+            status(Some(&cancel)).unwrap(),
+            ScheduleStatus::On { .. }
+        ));
+        assert_eq!(run(cfg, &ScheduleCommand::Show).unwrap(), ExitCode::SUCCESS);
+
+        fs::write(xdg.join("old-exec"), "").unwrap();
+        let (show_res, show_logs) =
+            crate::test_support::capture_logs(|| run(verify_cfg, &ScheduleCommand::Show));
+        assert_eq!(show_res.unwrap(), ExitCode::SUCCESS);
+        assert!(show_logs.contains("older holo"), "{show_logs}");
+    }
+
+    fn verify_schedule_off_and_linger(cfg: &Config, xdg: &Path) {
+        verify_linger_paths(xdg);
+
+        let before_off = fs::read_to_string(xdg.join("systemctl.log")).unwrap();
+        assert!(
+            before_off
+                .lines()
+                .any(|line| line == "enable --now holo-backup.timer"),
+            "missing enable before Off in:\n{before_off}"
+        );
+
+        // Off removes both unit files and logs disable, clean, and daemon-reload.
+        assert_eq!(run(cfg, &ScheduleCommand::Off).unwrap(), ExitCode::SUCCESS);
+        assert!(matches!(status(None).unwrap(), ScheduleStatus::Off));
+        let after_off = fs::read_to_string(xdg.join("systemctl.log")).unwrap();
+        let off_log = &after_off[before_off.len()..];
+        for expected in [
+            "disable --now holo-backup.timer",
+            "clean --what=state holo-backup.timer",
+            "daemon-reload",
+        ] {
+            assert!(
+                off_log.lines().any(|line| line == expected),
+                "missing {expected} from Off in:\n{off_log}"
+            );
+        }
+
+        // Single-unit remnants (only service or only timer) still run off().
+        verify_schedule_remnants();
+    }
+
+    fn verify_schedule_remnants() {
+        let units = UnitFiles::new().unwrap();
+        fs::write(units.folder.join(SERVICE), format!("{HEADER}\n[Service]\n")).unwrap();
+        units.off().unwrap();
+        assert!(!units.folder.join(SERVICE).exists());
+
+        fs::write(units.folder.join(TIMER), render_timer("*-*-* 03:00:00")).unwrap();
+        units.off().unwrap();
+        assert!(!units.folder.join(TIMER).exists());
+
+        assert!(check_calendar("bad").is_err());
+    }
+
+    fn verify_linger_paths(xdg: &Path) {
+        fs::write(xdg.join("linger-yes"), "").unwrap();
+        let before = fs::read_to_string(xdg.join("loginctl.log")).unwrap();
+        enable_linger();
+        let after = fs::read_to_string(xdg.join("loginctl.log")).unwrap();
+        let added: Vec<&str> = after[before.len()..].lines().collect();
+        assert_eq!(
+            added.len(),
+            1,
+            "already-lingering must not call enable-linger: {added:?}"
+        );
+
+        fs::remove_file(xdg.join("linger-yes")).unwrap();
+        fs::write(xdg.join("linger-fail"), "").unwrap();
+        let ((), warn_logs) = crate::test_support::capture_logs(enable_linger);
+        assert!(
+            warn_logs.contains("sudo loginctl enable-linger"),
+            "{warn_logs}"
+        );
+    }
 }

@@ -20,6 +20,19 @@ pub(crate) struct App {
     explicit: bool,
 }
 
+#[cfg(test)]
+impl App {
+    pub(crate) fn stub(name: &str, stack: &str, source: PathBuf) -> Self {
+        Self {
+            name: name.to_owned(),
+            stack: stack.to_owned(),
+            source,
+            rules: Rules::default(),
+            explicit: false,
+        }
+    }
+}
+
 pub(crate) struct Plan {
     pub data: PathBuf,
     apps: Vec<App>,

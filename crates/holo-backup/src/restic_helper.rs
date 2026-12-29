@@ -870,4 +870,351 @@ mod tests {
         let tight = check_delta_space_budget(20 * MIB - reserve + 1, space);
         assert!(!tight.fits);
     }
+
+    #[test]
+    fn write_private_file_read_dry_run_stdout_and_restore_signals_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = crate::test_support::clean_tempdir();
+        let pass = dir.path().join("pass");
+        write_private_file(&pass, "s3cr3t").unwrap();
+        assert_eq!(std::fs::read_to_string(&pass).unwrap(), "s3cr3t\n");
+        assert_eq!(
+            std::fs::metadata(&pass).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // read_dry_run_stdout parses summary and forwards status lines.
+        let sample = concat!(
+            "{\"message_type\":\"status\",\"percent_done\":0.5}\n",
+            "{\"message_type\":\"summary\",\"total_files\":2,\"files_restored\":2,\"total_bytes\":512,\"bytes_restored\":512}\n",
+        );
+        let summary = read_dry_run_stdout(sample.as_bytes()).unwrap().unwrap();
+        assert_eq!((summary.files_restored, summary.total_bytes), (2, 512));
+        assert!(read_dry_run_stdout(&b"not-json\n"[..]).unwrap().is_none());
+
+        // RestoreSignals spawns restic + dry-run restic and cleans up on Drop.
+        let signals = RestoreSignals::install().unwrap();
+        assert!(!signals.is_interrupted() && !signals.flag().load(Ordering::Acquire));
+
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 0"]);
+        assert!(signals.spawn_restic(&mut ok_cmd).unwrap().success());
+
+        let mut dry_cmd = Command::new("/bin/sh");
+        dry_cmd.args([
+            "-c",
+            "printf '%s\\n' '{\"message_type\":\"summary\",\"total_files\":1,\"files_restored\":1,\"total_bytes\":64,\"bytes_restored\":64}'",
+        ]);
+        let (dry_status, dry_summary) = signals.spawn_dry_run_restic(&mut dry_cmd).unwrap();
+        assert!(dry_status.success());
+        assert_eq!(dry_summary.unwrap().total_bytes, 64);
+        drop(signals);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn run_backup_and_run_restore_execute_end_to_end_with_fake_container() {
+        const BACKUP_ENV: &str = "HOLO_TEST_RH_BACKUP_PROBE";
+        const RESTORE_ENV: &str = "HOLO_TEST_RH_RESTORE_PROBE";
+        const SHORTFALL_ENV: &str = "HOLO_TEST_RH_SHORTFALL_PROBE";
+        if crate::test_support::is_probe_child(BACKUP_ENV) {
+            assert_eq!(run_backup().unwrap(), ExitCode::SUCCESS);
+            return;
+        }
+        if crate::test_support::is_probe_child(RESTORE_ENV) {
+            assert_eq!(run_restore().unwrap(), ExitCode::SUCCESS);
+            return;
+        }
+        if crate::test_support::is_probe_child(SHORTFALL_ENV) {
+            assert_eq!(run_restore().unwrap(), ExitCode::from(EXIT_SPACE_SHORTFALL));
+            return;
+        }
+
+        let bin_dir = crate::test_support::exec_tempdir();
+        let fake_restic = bin_dir.path().join("restic");
+        crate::test_support::write_exec_script(&fake_restic, FAKE_HELPER_RESTIC);
+        verify_run_backup_probe(&fake_restic, BACKUP_ENV);
+        verify_run_restore_probes(&fake_restic, RESTORE_ENV, SHORTFALL_ENV);
+    }
+
+    #[cfg(debug_assertions)]
+    const FAKE_HELPER_RESTIC: &str = r#"#!/bin/sh
+cmd=""
+target=""
+dry=0
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--target" ]; then target="$a"; fi
+  case "$a" in
+    backup|restore) cmd="$a" ;;
+    --dry-run) dry=1 ;;
+  esac
+  prev="$a"
+done
+if [ "$cmd" = "backup" ]; then
+  printf '{"message_type":"summary","snapshot_id":"snap1","total_bytes_processed":10}\n'
+  exit 0
+fi
+if [ "$cmd" = "restore" ] && [ "$dry" = "1" ]; then
+  printf '{"message_type":"status","percent_done":0.5}\n'
+  printf '{"message_type":"summary","total_files":1,"files_restored":1,"total_bytes":4096,"bytes_restored":4096}\n'
+  exit 0
+fi
+if [ "$cmd" = "restore" ]; then
+  /bin/mkdir -p "$target/apps/plex"
+  printf 'restored' > "$target/apps/plex/data.bin"
+  printf '{"message_type":"summary","total_files":1,"files_restored":1,"total_bytes":8,"bytes_restored":8}\n'
+  exit 0
+fi
+exit 1
+"#;
+
+    #[cfg(debug_assertions)]
+    fn verify_run_backup_probe(fake_restic: &Path, probe_env: &str) {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let app_dir = root.join("apps/plex");
+        let tmp_dir = root.join("tmp");
+        let pass_dir = root.join("pass");
+        let cache_dir = root.join("cache");
+        let repo_dir = root.join("repo");
+        for d in [&app_dir, &tmp_dir, &pass_dir, &cache_dir, &repo_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(app_dir.join("keep.txt"), b"ok").unwrap();
+        std::fs::write(app_dir.join("drop.tmp"), b"skip").unwrap();
+
+        let payload = BackupPayload {
+            password: "pw".into(),
+            excludes: vec!["*.tmp".into()],
+            host_uid: 1000,
+            host_gid: 1000,
+            app_root: "/apps/plex".into(),
+            snapshot_mode: false,
+            repo_arg: "/repo".into(),
+            use_bridge: false,
+            host: "nuc".into(),
+            tags: vec!["holo".into()],
+            parent: None,
+            no_cache: true,
+        };
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic_helper::tests::run_backup_and_run_restore_execute_end_to_end_with_fake_container",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_FAKE_CONTAINER", "1")
+            .env("HOLO_TEST_MOUNT_RESTIC", fake_restic)
+            .env("HOLO_TEST_MOUNT_PASS_DIR", &pass_dir)
+            .env("HOLO_TEST_MOUNT_TMP", &tmp_dir)
+            .env("HOLO_TEST_MOUNT_CACHE", &cache_dir)
+            .env("HOLO_TEST_MOUNT_REPO", &repo_dir)
+            .env("HOLO_TEST_MOUNT_APP_CWD", &root)
+            .env("HOLO_TEST_MOUNT_APP_REL", "apps/plex")
+            .env("HOLO_TEST_RACE_FILE", "raced/new.txt:hello")
+            .env(probe_env, crate::test_support::probe_token())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr:\n{stderr}");
+        assert!(stderr.contains(WALK_WARNINGS_PREFIX), "{stderr}");
+        assert!(
+            std::fs::read_to_string(tmp_dir.join("excludes"))
+                .unwrap()
+                .contains("drop.tmp")
+        );
+        assert_eq!(
+            std::fs::read_to_string(app_dir.join("raced/new.txt")).unwrap(),
+            "hello"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_run_restore_probes(fake_restic: &Path, ok_env: &str, shortfall_env: &str) {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("live");
+        let pass_dir = root.join("pass");
+        let seed_dir = root.join("seed");
+        let repo_dir = root.join("repo");
+        for d in [&live, &pass_dir, &seed_dir, &repo_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(live.join("seed.bin"), b"seeddata").unwrap();
+        std::fs::write(seed_dir.join(restore_seed::SEED_LIST_FILE), b"seed.bin\0").unwrap();
+        let state = root.join("btrfs-state");
+        std::fs::write(&state, format!("root {}\n", root.display())).unwrap();
+
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let wrap_ok = root.join("wrap-ok");
+        let ok_payload = RestorePayload {
+            password: "pw".into(),
+            repo_arg: "/repo".into(),
+            use_bridge: false,
+            no_lock: true,
+            snap_id: "snap1".into(),
+            wrap_dir: wrap_ok.clone(),
+            app_name: "plex".into(),
+            from_uid: uid,
+            from_gid: gid,
+            to_uid: uid,
+            to_gid: gid,
+            nocow_dirs: Vec::new(),
+            exclude_btrfs_xattrs: false,
+            seed: Some(SeedConfig {
+                live_dir: live.clone(),
+                check_delta_space: true,
+            }),
+        };
+        let out_ok = spawn_restore_helper_probe(
+            fake_restic,
+            &pass_dir,
+            &seed_dir,
+            &repo_dir,
+            &state,
+            Some("104857600"),
+            ok_env,
+            &ok_payload,
+        );
+        let ok_stdout = String::from_utf8_lossy(&out_ok.stdout);
+        assert!(
+            out_ok.status.success() && ok_stdout.contains("\"space_ok\""),
+            "stdout:\n{ok_stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(wrap_ok.join("apps/plex/data.bin")).unwrap(),
+            "restored"
+        );
+
+        let wrap_short = root.join("wrap-short");
+        let short_payload = RestorePayload {
+            wrap_dir: wrap_short,
+            ..ok_payload
+        };
+        let out_short = spawn_restore_helper_probe(
+            fake_restic,
+            &pass_dir,
+            &seed_dir,
+            &repo_dir,
+            &state,
+            Some("100"),
+            shortfall_env,
+            &short_payload,
+        );
+        let short_stdout = String::from_utf8_lossy(&out_short.stdout);
+        assert!(
+            out_short.status.success() && short_stdout.contains("\"space_shortfall\""),
+            "stdout:\n{short_stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_short.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_restore_helper_probe(
+        fake_restic: &Path,
+        pass_dir: &Path,
+        seed_dir: &Path,
+        repo_dir: &Path,
+        btrfs_state: &Path,
+        free_space: Option<&str>,
+        probe_env: &str,
+        payload: &RestorePayload,
+    ) -> std::process::Output {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "restic_helper::tests::run_backup_and_run_restore_execute_end_to_end_with_fake_container",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env("HOLO_TEST_FAKE_CONTAINER", "1")
+        .env("HOLO_TEST_BTRFS_NOCOW", btrfs_state)
+        .env("HOLO_TEST_MOUNT_RESTIC", fake_restic)
+        .env("HOLO_TEST_MOUNT_PASS_DIR", pass_dir)
+        .env("HOLO_TEST_MOUNT_SEED_DIR", seed_dir)
+        .env("HOLO_TEST_MOUNT_REPO", repo_dir)
+        .env("HOLO_TEST_CHMOD_SEEDED_FILE", "seed.bin")
+        .env(probe_env, crate::test_support::probe_token())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if let Some(bytes) = free_space {
+            cmd.env("HOLO_TEST_FREE_SPACE", bytes);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(payload).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_hooks_pause_and_fifo_race_injection_work() {
+        const PROBE_ENV: &str = "HOLO_TEST_RH_HOOKS_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            let root = dir.path().canonicalize().unwrap();
+            inject_test_race_entry(&root).unwrap();
+            {
+                use std::os::unix::fs::FileTypeExt as _;
+                assert!(
+                    std::fs::symlink_metadata(root.join("sub/p"))
+                        .unwrap()
+                        .file_type()
+                        .is_fifo()
+                );
+            }
+            let flag = AtomicBool::new(false);
+            test_pause_if_requested("other", &flag).unwrap();
+            flag.store(true, Ordering::Release);
+            test_pause_if_requested("seed", &flag).unwrap();
+            assert!(test_chmod_seeded_file(&root, "plex").is_err());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "restic_helper::tests::test_hooks_pause_and_fifo_race_injection_work",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_RACE_FILE", "fifo:sub/p")
+            .env("HOLO_TEST_RESTORE_PAUSE", "seed")
+            .env("HOLO_TEST_CHMOD_SEEDED_FILE", "missing.bin")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

@@ -653,4 +653,346 @@ remaining:            30 blobs / 40.1 MiB
 
         assert_eq!(format_prune_summary("done\n", true), None);
     }
+
+    #[test]
+    fn filter_readable_host_runs_drops_unreadable_and_other_hosts() {
+        let good = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:100","modes:live"]}"#,
+        )
+        .unwrap();
+        let app = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"a1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:plex","stack:media","mode:live"]}"#,
+        )
+        .unwrap();
+        let bad = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"c2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:failed:0"]}"#,
+        )
+        .unwrap();
+        let other = serde_json::from_str::<crate::restic::Snapshot>(
+            r#"{"id":"c3","hostname":"other","tags":["holo","run:20261218T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}"#,
+        )
+        .unwrap();
+        let groups = repo::group_snapshots(vec![good, app, bad, other]);
+        let filtered = filter_readable_host_runs(groups, "nuc");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].time, "20261220T030000Z");
+    }
+
+    #[test]
+    fn ensure_rclone_on_path_requires_executable_regular_file() {
+        const PROBE_ENV: &str = "HOLO_TEST_REMOTE_RCLONE_PATH";
+        const EXPECT_ENV: &str = "HOLO_TEST_REMOTE_RCLONE_OK";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let expect_ok = std::env::var(EXPECT_ENV).unwrap() == "1";
+            assert_eq!(ensure_rclone_on_path().is_ok(), expect_ok);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (kind, expect_ok) in [
+            ("missing", false),
+            ("dir", false),
+            ("nonexec", false),
+            ("exec", true),
+        ] {
+            let bin_dir = crate::test_support::exec_tempdir();
+            let rclone_path = bin_dir.path().join("rclone");
+            match kind {
+                "dir" => std::fs::create_dir(&rclone_path).unwrap(),
+                "nonexec" => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::write(&rclone_path, "#!/bin/sh\n").unwrap();
+                    std::fs::set_permissions(&rclone_path, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                }
+                "exec" => {
+                    crate::test_support::write_exec_script(&rclone_path, "#!/bin/sh\nexit 0\n");
+                }
+                _ => {}
+            }
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "remote::tests::ensure_rclone_on_path_requires_executable_regular_file",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env("PATH", bin_dir.path())
+                .env(EXPECT_ENV, if expect_ok { "1" } else { "0" })
+                .env(PROBE_ENV, crate::test_support::probe_token())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{kind} failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn upload_verify_prune_and_ls_work_end_to_end_with_fake_tools() {
+        const PROBE_ENV: &str = "HOLO_TEST_REMOTE_CMD_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_remote_cmds_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let cache_dir = bin_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_REMOTE_RESTIC);
+        crate::test_support::write_exec_script(
+            &bin_root.join("rclone"),
+            "#!/bin/sh\nprintf '[a]\\ntype = drive\\n'\n",
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "remote::tests::upload_verify_prune_and_ls_work_end_to_end_with_fake_tools",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("RESTIC_PASSWORD", "remote-pw")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ls_all_section = stdout
+            .split("---LS-ALL-START---\n")
+            .nth(1)
+            .and_then(|s| s.split("---LS-ALL-END---\n").next())
+            .unwrap();
+        assert!(
+            ls_all_section.lines().any(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.contains(&"20261220T030000Z")
+                    && words.contains(&"local+remote")
+                    && words.contains(&"complete")
+            }),
+            "expected synced local+remote run in ls --all:\n{ls_all_section}"
+        );
+        let fmt_section = stdout
+            .split("---WRITE-LS-START---\n")
+            .nth(1)
+            .and_then(|s| s.split("---WRITE-LS-END---\n").next())
+            .unwrap();
+        assert!(
+            fmt_section.contains(" 1 app ")
+                && fmt_section.contains("total  1 run  100 B (50 B stored)"),
+            "expected exact singular nouns in write_ls_output:\n{fmt_section}"
+        );
+        assert!(
+            fmt_section.contains(" 2 apps ") && fmt_section.contains("total  2 runs  300 B"),
+            "expected exact plural nouns in write_ls_output:\n{fmt_section}"
+        );
+        assert!(stdout.contains("\"total_bytes\""), "{stdout}");
+    }
+
+    const FAKE_REMOTE_RESTIC: &str = r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+cmd=""
+repo=""
+prev=""
+last=""
+for a in "$@"; do
+  if [ "$prev" = "-r" ]; then repo="$a"; fi
+  case "$a" in
+    cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
+  esac
+  prev="$a"
+  last="$a"
+done
+case "$repo" in
+  /*)
+    bak="${repo%/repo}"
+    if [ -d "$bak" ]; then
+      printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
+    fi
+    ;;
+  rclone:r2:bucket/*)
+    case "$XDG_CACHE_HOME" in
+      /*)
+        if [ -d "$XDG_CACHE_HOME" ]; then
+          if [ "$cmd" = "forget" ]; then
+            printf 'remote:forget:%s\n' "$last" >> "$XDG_CACHE_HOME/remote-ops.log"
+          else
+            printf 'remote:%s\n' "$cmd" >> "$XDG_CACHE_HOME/remote-ops.log"
+          fi
+        fi
+        ;;
+    esac
+    ;;
+esac
+case "$cmd" in
+  cat) printf '{"version":2,"id":"id-rem"}\n'; exit 0 ;;
+  check|unlock|cache|forget|copy|list) exit 0 ;;
+  prune)
+    printf 'to repack: 0 blobs / 0 B\ntotal prune: 1 blobs / 4.000 KiB\nremaining: 10 blobs / 1.000 MiB\n'
+    exit 0
+    ;;
+  stats) printf '{"total_size":2048}\n'; exit 0 ;;
+  dump)
+    t="20261220T030000Z"
+    is_manifest=0
+    for a in "$@"; do
+      if [ "$a" = "rc2" ]; then t="20261219T030000Z"; fi
+      if [ "$a" = "/manifest.toml" ]; then is_manifest=1; fi
+    done
+    if [ "$is_manifest" = "0" ]; then exit 1; fi
+    printf 'format = 2\nversion = "0.32.0"\ntime = "%s"\nhost = "nuc"\ndata_dir = "/data"\ndefault_stacks_dir = true\nuid = 1000\ngid = 1000\nstacks = []\n\n[[archives]]\nkind = "config"\nname = "holo"\nmode = "live"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = "complete"\n' "$t"
+    exit 0
+    ;;
+  snapshots)
+    case "$repo" in
+      rclone:*)
+        printf '[{"id":"rc1","original":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"rc2","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+      *)
+        printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exit 1
+"#;
+
+    fn run_remote_cmds_probe(root: &std::path::Path) {
+        let bak = root.join("bak");
+        let rem = std::path::PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
+        std::fs::create_dir_all(bak.join("repo")).unwrap();
+        std::fs::write(bak.join("repo/config"), "{}").unwrap();
+        let cfg = Config::load_from(root.join("config.toml"), |k| match k {
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_KEEP_LOCAL" | "HOLO_BACKUP_KEEP_REMOTE" => Some("1".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("nuc".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let direct_cfg = Config::load_from(root.join("direct.toml"), |k| match k {
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("0".to_owned()),
+            "HOLO_BACKUP_KEEP_REMOTE" => Some("1".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("nuc".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            verify_cmd(&cfg, false, None, false, None).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            verify_cmd(&cfg, true, Some("nuc"), true, None).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            prune_cmd(&cfg, false, "5%", true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!state::is_prune_pending(&cfg, false));
+        assert_eq!(
+            prune_cmd(&cfg, false, "5%", false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!state::is_prune_pending(&cfg, false));
+
+        verify_remote_ls_and_upload(&cfg, &direct_cfg, &rem);
+    }
+
+    fn verify_remote_ls_and_upload(cfg: &Config, direct_cfg: &Config, rem: &std::path::Path) {
+        assert_eq!(
+            ls_cmd(cfg, false, None, false, false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        println!("---LS-ALL-START---");
+        assert_eq!(
+            ls_cmd(cfg, false, None, true, false).unwrap(),
+            ExitCode::SUCCESS
+        );
+        println!("---LS-ALL-END---");
+        assert_eq!(
+            ls_cmd(cfg, false, None, true, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        println!("---WRITE-LS-START---");
+        let one_row = vec![LsRow {
+            name: "20261220T030000Z".into(),
+            place: "local",
+            state: "complete".into(),
+            apps: 1,
+            bytes: 100,
+            modes: vec!["live".into()],
+        }];
+        write_ls_output(&one_row, false, Some(50), false).unwrap();
+        let two_rows = vec![
+            LsRow {
+                name: "20261220T030000Z".into(),
+                place: "local+remote",
+                state: "complete".into(),
+                apps: 2,
+                bytes: 200,
+                modes: Vec::new(),
+            },
+            LsRow {
+                name: "20261219T030000Z".into(),
+                place: "local",
+                state: "complete".into(),
+                apps: 1,
+                bytes: 100,
+                modes: vec!["live".into()],
+            },
+        ];
+        write_ls_output(&two_rows, true, None, false).unwrap();
+        write_ls_output(&[], false, None, false).unwrap();
+        println!("---WRITE-LS-END---");
+
+        let ((), prune_logs) = crate::test_support::capture_logs(|| {
+            report_prune_result("done\n", true);
+            report_prune_result("done\n", false);
+        });
+        assert!(
+            prune_logs.contains("prune dry run finished"),
+            "{prune_logs}"
+        );
+        assert!(prune_logs.contains("pruned repository"), "{prune_logs}");
+
+        let before_direct = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap_or_default();
+        assert_eq!(upload(direct_cfg).unwrap(), ExitCode::SUCCESS);
+        let after_direct = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        assert_remote_ops_log(cfg, &after_direct[before_direct.len()..]);
+        assert_eq!(upload(cfg).unwrap(), ExitCode::SUCCESS);
+    }
+
+    fn assert_remote_ops_log(cfg: &Config, direct_remote_ops: &str) {
+        let local_ops = std::fs::read_to_string(cfg.backup_dir().unwrap().join("ops.log")).unwrap();
+        for expected in ["local:check", "local:prune"] {
+            assert!(
+                local_ops.lines().any(|line| line == expected),
+                "missing {expected} in:\n{local_ops}"
+            );
+        }
+        for expected in ["remote:forget:rc2", "remote:prune"] {
+            assert!(
+                direct_remote_ops.lines().any(|line| line == expected),
+                "missing {expected} in direct upload log:\n{direct_remote_ops}"
+            );
+        }
+    }
 }
