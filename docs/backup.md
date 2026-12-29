@@ -148,6 +148,8 @@ total  2 runs  3.3 GiB
 
 - When `backup_keep_local` is `0`, `holo backup ls` queries the remote
   repository automatically.
+- If a run name contains an invalid date or time, `holo backup ls` and
+  `holo backup show` display the name without an age.
 - `latest` selects the newest published run (which may contain failed apps).
 - An `incomplete` run has app snapshots without a promoted `kind:config`
   snapshot.

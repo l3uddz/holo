@@ -5,10 +5,9 @@ use std::collections::BTreeSet;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key};
 use jiff::Timestamp;
-use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
-use crate::manifest::is_timestamp;
+use crate::manifest::{is_timestamp, run_datetime};
 
 /// Maximum number of failed or incomplete runs kept newer than the healthy
 /// keep-last cutoff (or when zero healthy runs exist).
@@ -345,20 +344,8 @@ fn collect_gfs_buckets<'a>(
 }
 
 pub(crate) fn parse_run_timestamp(time: &str) -> Result<Timestamp> {
-    ensure!(
-        is_timestamp(time.as_bytes()),
-        "invalid backup run timestamp `{time}`"
-    );
-    let year: i16 = time[0..4].parse()?;
-    let month: i8 = time[4..6].parse()?;
-    let day: i8 = time[6..8].parse()?;
-    let hour: i8 = time[9..11].parse()?;
-    let minute: i8 = time[11..13].parse()?;
-    let second: i8 = time[13..15].parse()?;
-    let dt = DateTime::new(year, month, day, hour, minute, second, 0)
-        .with_context(|| format!("invalid calendar date in backup run `{time}`"))?;
     TimeZone::UTC
-        .to_timestamp(dt)
+        .to_timestamp(run_datetime(time)?)
         .map_err(|err| anyhow::anyhow!("cannot convert backup run `{time}` to UTC: {err}"))
 }
 

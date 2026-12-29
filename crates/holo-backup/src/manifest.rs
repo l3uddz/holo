@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key, Source};
+use jiff::civil::{DateTime, date};
 use serde::{Deserialize, Serialize};
 
 use crate::extract::Owner;
@@ -369,28 +370,27 @@ pub(crate) fn timestamp(seconds: u64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
-/// Seconds since the Unix epoch at the start of a run, from its name
-/// `YYYYMMDDTHHMMSSZ`, or `None` for another name.
-pub(crate) fn run_seconds(name: &str) -> Option<u64> {
-    if !is_timestamp(name.as_bytes()) {
-        return None;
-    }
-    let field = |from: usize, to: usize| name.get(from..to)?.parse::<u64>().ok();
-    let (month, day) = (field(4, 6)?, field(6, 8)?);
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let days = days_from_civil(field(0, 4)?, month, day)?;
-    Some(days * 86_400 + field(9, 11)? * 3_600 + field(11, 13)? * 60 + field(13, 15)?)
+/// Parse the UTC date and time in a run name before using it for age or retention.
+pub(crate) fn run_datetime(time: &str) -> Result<DateTime> {
+    ensure!(
+        is_timestamp(time.as_bytes()),
+        "invalid backup run timestamp `{time}`"
+    );
+    let year: i16 = time[0..4].parse()?;
+    let month: i8 = time[4..6].parse()?;
+    let day: i8 = time[6..8].parse()?;
+    let hour: i8 = time[9..11].parse()?;
+    let minute: i8 = time[11..13].parse()?;
+    let second: i8 = time[13..15].parse()?;
+    DateTime::new(year, month, day, hour, minute, second, 0)
+        .with_context(|| format!("invalid calendar date in backup run `{time}`"))
 }
 
-fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
-    let year = year.checked_sub(u64::from(month <= 2))?;
-    let (era, yoe) = (year / 400, year % 400);
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + doe).checked_sub(719_468)
+/// Seconds since the Unix epoch, or `None` for invalid or pre-epoch run names.
+pub(crate) fn run_seconds(name: &str) -> Option<u64> {
+    let epoch = date(1970, 1, 1).at(0, 0, 0, 0);
+    let elapsed = run_datetime(name).ok()?.duration_since(epoch);
+    u64::try_from(elapsed.as_secs()).ok()
 }
 
 fn civil_date(days: u64) -> (u64, u64, u64) {
@@ -444,6 +444,8 @@ mod tests {
         assert_eq!(timestamp(4_107_542_400), "21000301T000000Z");
         assert_eq!(timestamp(1_777_593_600), "20260501T000000Z");
         assert_eq!(run_seconds("20260501T000000Z"), Some(1_777_593_600));
+        assert_eq!(run_seconds("99991231T235959Z"), Some(253_402_300_799));
+        assert_eq!(run_seconds("19691231T235959Z"), None);
         assert_eq!(run_seconds("20261301T000000Z"), None);
         assert_eq!(run_seconds("20260100T000000Z"), None);
         assert_eq!(run_seconds("latest"), None);

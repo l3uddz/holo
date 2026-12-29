@@ -283,7 +283,7 @@ After uploads (or direct-to-remote backup when `backup_keep_local` is `0`), holo
 
 ### Requirement: List remote runs
 
-`holo backup ls --remote [--host <host>] [--json]` SHALL list runs of the requested host in `rclone:<backup_remote>/<host>/repo` with `--no-lock` on stdout, newest first, with run name and age, state (`complete`, `failed: <n>`, or `incomplete`), app count, logical size, and modes, followed by the total line (including repository raw size when available).
+`holo backup ls --remote [--host <host>] [--json]` SHALL list runs of the requested host in `rclone:<backup_remote>/<host>/repo` with `--no-lock` on stdout, newest first, with run name, state (`complete`, `failed: <n>`, or `incomplete`), app count, logical size, and modes, followed by the total line (including repository raw size when available). Plain text SHALL follow the same age rules as the local run list.
 
 #### Scenario: Remote runs listed
 
