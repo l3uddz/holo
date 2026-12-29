@@ -551,4 +551,194 @@ mod tests {
             local_plan.expire
         );
     }
+
+    #[test]
+    fn remote_policy_from_config_reads_all_keys_and_utc_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |name| match name {
+            "HOLO_BACKUP_KEEP_REMOTE" => Some("3".to_owned()),
+            "HOLO_BACKUP_KEEP_DAILY" => Some("5".to_owned()),
+            "HOLO_BACKUP_KEEP_WEEKLY" => Some("2".to_owned()),
+            "HOLO_BACKUP_KEEP_MONTHLY" => Some("4".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            RemotePolicy::from_config(&config).unwrap(),
+            RemotePolicy {
+                last: 3,
+                daily: 5,
+                weekly: 2,
+                monthly: 4,
+            }
+        );
+
+        let all_zero = Config::load_from(dir.path().join("z.toml"), |name| match name {
+            "HOLO_BACKUP_KEEP_REMOTE"
+            | "HOLO_BACKUP_KEEP_DAILY"
+            | "HOLO_BACKUP_KEEP_WEEKLY"
+            | "HOLO_BACKUP_KEEP_MONTHLY" => Some("0".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(RemotePolicy::from_config(&all_zero).is_err());
+
+        // `Etc/UTC` short-circuits directly to `TimeZone::UTC` (canonical name `"UTC"`).
+        assert_eq!(load_timezone(Some("UTC")).unwrap().iana_name(), Some("UTC"));
+        assert_eq!(
+            load_timezone(Some("Etc/UTC")).unwrap().iana_name(),
+            Some("UTC")
+        );
+        assert_eq!(
+            load_timezone(Some("etc/utc")).unwrap().iana_name(),
+            Some("UTC")
+        );
+    }
+
+    #[test]
+    fn gfs_boundaries_monthly_only_and_zero_keep_local_cutoff() {
+        let tz = TimeZone::UTC;
+
+        // Monthly-only policy keeps exactly `monthly` distinct months and expires the rest.
+        let months = vec![
+            repo_run("20260901T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261001T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261015T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261101T030000Z", "nuc", RunHealth::Healthy),
+        ];
+        let monthly_only = RemotePolicy {
+            last: 0,
+            daily: 0,
+            weekly: 0,
+            monthly: 2,
+        };
+        assert_eq!(
+            plan_remote_expiry(&months, "nuc", monthly_only, &tz).unwrap(),
+            ["20260901T030000Z", "20261001T030000Z"]
+        );
+
+        // Daily=2 and Weekly=2 must not keep an extra bucket (`<` vs `<=`).
+        let days = vec![
+            repo_run("20261101T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261102T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261103T030000Z", "nuc", RunHealth::Healthy),
+        ];
+        assert_eq!(
+            plan_remote_expiry(
+                &days,
+                "nuc",
+                RemotePolicy {
+                    last: 0,
+                    daily: 2,
+                    weekly: 0,
+                    monthly: 0,
+                },
+                &tz,
+            )
+            .unwrap(),
+            ["20261101T030000Z"]
+        );
+        let weeks = vec![
+            repo_run("20261102T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261109T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261116T030000Z", "nuc", RunHealth::Healthy),
+        ];
+        assert_eq!(
+            plan_remote_expiry(
+                &weeks,
+                "nuc",
+                RemotePolicy {
+                    last: 0,
+                    daily: 0,
+                    weekly: 2,
+                    monthly: 0,
+                },
+                &tz,
+            )
+            .unwrap(),
+            ["20261102T030000Z"]
+        );
+
+        // Last-only policy with zero GFS counts must not keep extra daily/weekly/monthly runs.
+        assert_eq!(
+            plan_remote_expiry(
+                &months,
+                "nuc",
+                RemotePolicy {
+                    last: 1,
+                    daily: 0,
+                    weekly: 0,
+                    monthly: 0,
+                },
+                &tz,
+            )
+            .unwrap(),
+            ["20260901T030000Z", "20261001T030000Z", "20261015T030000Z"]
+        );
+
+        // When keep_last == 0, unhealthy cutoff is the newest healthy run (so older failed expires).
+        let mixed = vec![
+            repo_run("20261101T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261102T030000Z", "nuc", RunHealth::Failed),
+            repo_run("20261103T030000Z", "nuc", RunHealth::Healthy),
+        ];
+        assert_eq!(
+            plan_remote_expiry(
+                &mixed,
+                "nuc",
+                RemotePolicy {
+                    last: 0,
+                    daily: 2,
+                    weekly: 0,
+                    monthly: 0,
+                },
+                &tz,
+            )
+            .unwrap(),
+            ["20261102T030000Z"]
+        );
+
+        // Strict `time > min` cutoff: with keep_local == 0, an unhealthy entry sharing
+        // the newest healthy timestamp does not stay pinned.
+        let same_ts = vec![
+            repo_run("20261103T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261103T030000Z", "nuc", RunHealth::Failed),
+        ];
+        let local = plan_local(&same_ts, "nuc", 0, &BTreeSet::new());
+        assert_eq!(local.expire, ["20261103T030000Z"]);
+    }
+
+    #[test]
+    fn remote_planning_ignores_other_hosts_bad_timestamps_and_already_remote_unverified() {
+        let tz = TimeZone::UTC;
+        let policy = RemotePolicy {
+            last: 2,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        let local = vec![
+            repo_run("20261201T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("20261202T030000Z", "nuc", RunHealth::Unverified),
+            repo_run("20261203T030000Z", "other", RunHealth::Unverified),
+            repo_run("not-a-timestamp", "nuc", RunHealth::Unverified),
+            repo_run("not-a-timestamp", "nuc", RunHealth::Healthy),
+        ];
+        let confirmed_remote = vec![
+            // Same timestamp on another host must NOT mark nuc's run as confirmed.
+            repo_run("20261201T030000Z", "other", RunHealth::Healthy),
+            // Already confirmed on remote for nuc -> unverified local copy need not be protected.
+            repo_run("20261202T030000Z", "nuc", RunHealth::Healthy),
+            repo_run("not-a-timestamp", "nuc", RunHealth::Healthy),
+        ];
+        let sync = plan_remote_uploads(&local, &confirmed_remote, "nuc", policy, &tz).unwrap();
+        assert_eq!(sync.uploads, ["20261201T030000Z"]);
+        assert_eq!(
+            sync.protected_local,
+            BTreeSet::from(["20261201T030000Z".to_owned()])
+        );
+
+        let expired = plan_remote_expiry(&confirmed_remote, "nuc", policy, &tz).unwrap();
+        assert!(expired.is_empty(), "{expired:?}");
+    }
 }

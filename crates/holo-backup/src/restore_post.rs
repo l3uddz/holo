@@ -73,9 +73,13 @@ pub(crate) fn prepare_nocow_dirs(
     Ok(())
 }
 
+const DIR_NOCOW_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
 fn set_dir_nocow(path: &Path) -> Result<()> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = at::openat(CWD, path, flags, Mode::empty())
+    let fd = at::openat(CWD, path, DIR_NOCOW_FLAGS, Mode::empty())
         .with_context(|| format!("open {} to set nodatacow", path.display()))?;
     holo_sys::btrfs::set_nocow(fd.as_fd())
         .with_context(|| format!("set nodatacow on {}", path.display()))?;
@@ -433,5 +437,204 @@ mod tests {
         );
         assert!(remap_owners(&app_root, remap, &AtomicBool::new(true)).unwrap());
         assert!(!remap_owners(&app_root, remap, &AtomicBool::new(false)).unwrap());
+    }
+
+    #[test]
+    fn remap_owners_noop_when_same_and_apply_times_sets_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_root = dir.path().join("app");
+        let file = app_root.join("data.bin");
+        fs::create_dir_all(&app_root).unwrap();
+        fs::write(&file, b"hello").unwrap();
+
+        let same = Remap {
+            from: Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            to: Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+        };
+        assert!(!remap_owners(&app_root, same, &AtomicBool::new(false)).unwrap());
+        assert!(remap_owners(&app_root, same, &AtomicBool::new(true)).unwrap());
+
+        let past = Timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 123_456_000,
+        };
+        apply_times(&file, past, past).unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(meta.mtime(), 1_700_000_000);
+        assert_eq!(meta.mtime_nsec(), 123_456_000);
+    }
+
+    #[test]
+    fn remap_owners_remaps_supplementary_gid_preserving_setgid_mode_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, b"p").unwrap();
+        let probe_meta = fs::symlink_metadata(&probe).unwrap();
+        let owner_uid = probe_meta.uid();
+        let initial_gid = probe_meta.gid();
+        if owner_uid == 0 || initial_gid == 0 {
+            return;
+        }
+        let Ok(groups) = rustix::process::getgroups() else {
+            return;
+        };
+        let Some(alt_gid) = groups
+            .into_iter()
+            .map(Gid::as_raw)
+            .find(|&g| g != 0 && g != initial_gid && can_chgrp(&probe, owner_uid, g))
+        else {
+            return;
+        };
+
+        let app_root = dir.path().join("app");
+        let file = app_root.join("bin");
+        let link = app_root.join("link");
+        fs::create_dir_all(&app_root).unwrap();
+        fs::write(&file, b"bin").unwrap();
+        // Set setgid bit (0o2750): chown clears S_ISGID unless chmodat restores mode & 0o7777.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o2750)).unwrap();
+        symlink("bin", &link).unwrap();
+
+        let remap = Remap {
+            from: Owner {
+                uid: owner_uid,
+                gid: initial_gid,
+            },
+            to: Owner {
+                uid: owner_uid,
+                gid: alt_gid,
+            },
+        };
+        assert!(!remap_owners(&app_root, remap, &AtomicBool::new(false)).unwrap());
+
+        let file_meta = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(file_meta.gid(), alt_gid);
+        assert_eq!(file_meta.mode() & 0o7777, 0o2750);
+        let link_meta = fs::symlink_metadata(&link).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(link_meta.gid(), alt_gid);
+    }
+
+    fn can_chgrp(path: &Path, uid: u32, gid: u32) -> bool {
+        at::chownat(
+            CWD,
+            path,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok()
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn prepare_and_propagate_nocow_dirs_enforce_btrfs_and_nofollow() {
+        use std::os::unix::fs::symlink;
+
+        const PROBE_ENV: &str = "HOLO_TEST_RESTORE_POST_NOCOW";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            run_propagate_nocow_probe();
+            return;
+        }
+
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let btrfs_wrap = root.join("btrfs-wrap");
+        let ext4_wrap = root.join("ext4-wrap");
+        let regular = root.join("file");
+        let link = root.join("link");
+        fs::create_dir_all(&btrfs_wrap).unwrap();
+        fs::create_dir_all(&ext4_wrap).unwrap();
+        fs::write(&regular, b"x").unwrap();
+        symlink(&btrfs_wrap, &link).unwrap();
+
+        let state = root.join("btrfs-state");
+        fs::write(
+            &state,
+            format!(
+                "root {}\nnonbtrfs {}\n",
+                root.display(),
+                ext4_wrap.display()
+            ),
+        )
+        .unwrap();
+
+        holo_sys::btrfs::with_test_state(&state, || {
+            prepare_nocow_dirs(&ext4_wrap, "plex", &[PathBuf::from("db")]).unwrap();
+            assert!(!ext4_wrap.join("apps").exists());
+            prepare_nocow_dirs(&btrfs_wrap, "plex", &[]).unwrap();
+            assert!(!btrfs_wrap.join("apps").exists());
+
+            prepare_nocow_dirs(
+                &btrfs_wrap,
+                "plex",
+                &[PathBuf::from("."), PathBuf::from("db")],
+            )
+            .unwrap();
+            let app_root = btrfs_wrap.join("apps/plex");
+            let db_dir = app_root.join("db");
+            let check_nocow = |p: &Path| {
+                let fd = at::openat(CWD, p, DIR_NOCOW_FLAGS, Mode::empty()).unwrap();
+                holo_sys::btrfs::has_nocow(fd.as_fd()).unwrap()
+            };
+            assert!(check_nocow(&app_root));
+            assert!(check_nocow(&db_dir));
+            assert!(set_dir_nocow(&link).is_err());
+            assert!(set_dir_nocow(&regular).is_err());
+        });
+
+        let tmp_root = fs::canonicalize("/tmp").unwrap();
+        let prop_state = root.join("prop-btrfs-state");
+        fs::write(&prop_state, format!("root {}\n", tmp_root.display())).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "restore_post::tests::prepare_and_propagate_nocow_dirs_enforce_btrfs_and_nofollow",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_BTRFS_NOCOW", &prop_state)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_propagate_nocow_probe() {
+        let dir = crate::test_support::clean_tempdir();
+        let prop_app = dir.path().canonicalize().unwrap().join("app");
+        fs::create_dir_all(prop_app.join("db/nested")).unwrap();
+        fs::write(prop_app.join("top.db"), b"top").unwrap();
+        fs::write(prop_app.join("db/nested/child.db"), b"child").unwrap();
+        set_dir_nocow(&prop_app).unwrap();
+        set_dir_nocow(&prop_app.join("db")).unwrap();
+
+        note_restored_nocow_children(&prop_app, &[]).unwrap();
+        note_restored_nocow_children(&prop_app, &[PathBuf::from("."), PathBuf::from("db")])
+            .unwrap();
+        for rel in ["top.db", "db/nested/child.db"] {
+            let f = fs::File::open(prop_app.join(rel)).unwrap();
+            assert!(
+                holo_sys::btrfs::has_nocow(f.as_fd()).unwrap(),
+                "{rel} should inherit +C"
+            );
+        }
     }
 }

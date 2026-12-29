@@ -484,4 +484,391 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn apply_labels_handles_single_label_and_unsupported_app_combinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let make_app = |name: &str| App {
+            name: name.to_owned(),
+            stack: "media".to_owned(),
+            source: data.join(name),
+            rules: Rules::default(),
+            explicit: false,
+        };
+        let make_svc = |name: &str, labels: Vec<(&str, &str)>, folders: &[&str]| ComposeService {
+            name: name.to_owned(),
+            backup_labels: labels
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            nocow_label: None,
+            binds: folders
+                .iter()
+                .map(|f| Bind {
+                    source: data.join(f),
+                })
+                .collect(),
+            volumes: Vec::new(),
+            mounts: Vec::new(),
+        };
+
+        let mut apps = vec![make_app("alpha")];
+        let exclude_only = make_svc("alpha", vec![("holo.backup.exclude", "cache/")], &["alpha"]);
+        rules::apply_labels(&exclude_only, "media", &data, &mut apps).unwrap();
+        assert_eq!(rules_of(&apps[0]), (false, vec!["cache/"]));
+
+        let mut apps = vec![make_app("alpha")];
+        let skip_only = make_svc("alpha", vec![("holo.backup.skip", "true")], &["alpha"]);
+        rules::apply_labels(&skip_only, "media", &data, &mut apps).unwrap();
+        assert_eq!(rules_of(&apps[0]), (true, vec![]));
+
+        let mut apps = vec![make_app(".hidden")];
+        let only_bad = make_svc("svc", vec![("holo.backup.skip", "true")], &[".hidden"]);
+        rules::apply_labels(&only_bad, "media", &data, &mut apps).unwrap();
+        assert!(!apps[0].rules.skip);
+
+        let mut apps = vec![make_app(".hidden"), make_app("alpha")];
+        let one_each = make_svc(
+            "alpha",
+            vec![("holo.backup.skip", "true")],
+            &[".hidden", "alpha"],
+        );
+        rules::apply_labels(&one_each, "media", &data, &mut apps).unwrap();
+        assert!(!apps[1].rules.skip);
+
+        let mut apps = vec![make_app(".hidden"), make_app("alpha"), make_app("beta")];
+        let two_good = make_svc(
+            "beta",
+            vec![("holo.backup.skip", "true")],
+            &[".hidden", "alpha", "beta"],
+        );
+        rules::apply_labels(&two_good, "media", &data, &mut apps).unwrap();
+        assert!(!apps[1].rules.skip);
+        assert!(apps[2].rules.skip);
+    }
+
+    #[test]
+    fn name_error_and_check_name_enforce_length_and_character_rules() {
+        let exact_228 = "a".repeat(228);
+        assert_eq!(name_error(&exact_228), None);
+        check_name(&exact_228).unwrap();
+
+        let over_228 = "a".repeat(229);
+        assert!(name_error(&over_228).is_some());
+        assert!(check_name(&over_228).is_err());
+
+        for bad in ["", ".dot", "lost+found", "a/b", "a:b", "a\tb", "a\nb"] {
+            assert!(name_error(bad).is_some(), "{bad:?}");
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn test_app(data: &Path, name: &str, skip: bool, explicit: bool) -> App {
+        App {
+            name: name.to_owned(),
+            stack: "media".to_owned(),
+            source: data.join(name),
+            rules: Rules {
+                skip,
+                exclude: Vec::new(),
+            },
+            explicit,
+        }
+    }
+
+    #[test]
+    fn selected_and_mask_handle_skip_address_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        fs::write(dir.path().join("env.toml"), "TOK = \"s3cr3t\"\n").unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        assert_eq!(
+            mask(&config, "pw9", "s3cr3t and pw9"),
+            "******** and ********"
+        );
+        for (name, skip, explicit, addressed, expected) in [
+            ("a", false, false, false, true),
+            ("a", false, false, true, false),
+            ("a", false, true, true, true),
+            ("a", true, false, false, false),
+            ("a", true, true, true, true),
+            (".bad", false, true, false, false),
+        ] {
+            assert_eq!(
+                selected(
+                    &config,
+                    "",
+                    &test_app(&data, name, skip, explicit),
+                    addressed
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn has_data_classifies_dirs_missing_links_files_and_errors() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        fs::create_dir(data.join("real")).unwrap();
+        fs::write(data.join("file"), "x").unwrap();
+        symlink(data.join("real"), data.join("link")).unwrap();
+        let mut manifest = Manifest::new(&config, "0.32.0", "20261220T030000Z".into()).unwrap();
+
+        assert!(matches!(
+            has_data(
+                &config,
+                "",
+                &test_app(&data, "real", false, false),
+                &mut manifest
+            ),
+            DataFolder::Present
+        ));
+        assert!(matches!(
+            has_data(
+                &config,
+                "",
+                &test_app(&data, "absent", false, false),
+                &mut manifest
+            ),
+            DataFolder::Missing
+        ));
+        for (name, expected_msg) in [
+            ("link", "is a link"),
+            ("file", "is not a data folder"),
+            ("file/child", "inspect"),
+        ] {
+            assert!(matches!(
+                has_data(
+                    &config,
+                    "",
+                    &test_app(&data, name, false, false),
+                    &mut manifest
+                ),
+                DataFolder::Failed
+            ));
+            let err = manifest.archives.last().unwrap().error.as_deref().unwrap();
+            assert!(err.contains(expected_msg), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn select_and_coverage_filter_apps_and_report_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let data = root.join("data");
+        fs::create_dir_all(data.join("alpha")).unwrap();
+        let config = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let mut map = BTreeMap::from([
+            ("alpha".to_owned(), test_app(&data, "alpha", false, false)),
+            (
+                "beta".to_owned(),
+                App {
+                    stack: "other".to_owned(),
+                    ..test_app(&data, "beta", false, false)
+                },
+            ),
+        ]);
+        select(&mut map, &["media/alpha".to_owned()]).unwrap();
+        assert!(map["alpha"].explicit);
+        assert!(!map["beta"].explicit);
+        assert!(select(&mut map, &["other/alpha".to_owned()]).is_err());
+
+        let apps_slice: Vec<App> = map.into_values().collect();
+        let mut cov = Coverage::default();
+        let mut svc = labelled("alpha", &data, &["alpha/cfg", "outside"]);
+        svc.volumes.push("named_vol".to_owned());
+        cov.inspect(&svc, &data, &apps_slice).unwrap();
+        assert_eq!(cov.volumes, BTreeSet::from(["named_vol".to_owned()]));
+        assert_eq!(cov.binds, BTreeSet::from([data.join("outside")]));
+        let logs = capture_apps_logs(|| cov.report(&config, ""));
+        assert!(
+            logs.contains("named volume named_vol is not backed up"),
+            "{logs}"
+        );
+        assert!(logs.contains("outside every app folder"), "{logs}");
+    }
+
+    #[test]
+    fn unregistered_lists_only_visible_unknown_dirs_and_handles_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let data = root.join("data");
+        fs::create_dir_all(data.join("alpha")).unwrap();
+        fs::create_dir_all(data.join(".hidden")).unwrap();
+        fs::create_dir_all(data.join("stray")).unwrap();
+        fs::write(data.join("plain-file"), "x").unwrap();
+
+        let config = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let apps_slice = vec![test_app(&data, "alpha", false, false)];
+        let logs = capture_apps_logs(|| unregistered(&config, "", &data, &apps_slice).unwrap());
+        assert!(logs.contains("stray"), "{logs}");
+        assert!(!logs.contains(".hidden"), "{logs}");
+        assert!(!logs.contains("plain-file"), "{logs}");
+        assert!(!logs.contains("alpha"), "{logs}");
+
+        unregistered(&config, "", &root.join("no-such-dir"), &apps_slice).unwrap();
+        assert!(unregistered(&config, "", &data.join("plain-file"), &apps_slice).is_err());
+    }
+
+    #[test]
+    fn plan_load_and_resolve_discover_stacks_apply_labels_and_handle_errors() {
+        const PROBE_ENV: &str = "HOLO_TEST_APPS_PLAN_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            let root = tmp.path().canonicalize().unwrap();
+            setup_apps_plan_fixture(&root);
+            run_apps_plan_probe(&root);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        crate::test_support::write_exec_script(
+            &bin_root.join("docker"),
+            "#!/bin/sh\ncase \"$PWD\" in\n  */broken) printf 'bad compose\\n' >&2; exit 1;;\n  *) printf '{\"services\":{\"alpha\":{\"image\":\"alpine\"}}}\\n';;\nesac\n",
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "apps::tests::plan_load_and_resolve_discover_stacks_apply_labels_and_handle_errors",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn setup_apps_plan_fixture(root: &Path) {
+        let data = root.join("data");
+        let media = root.join("stacks/media");
+        let broken = root.join("stacks/broken");
+        for d in [
+            data.join("alpha"),
+            media.join("alpha"),
+            media.join("gamma"),
+            media.join("disabledsvc"),
+            broken.join("badsvc"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(media.join(".holo-stack"), "").unwrap();
+        fs::write(broken.join(".holo-stack"), "").unwrap();
+        for (dir, svc) in [
+            (&media, "alpha"),
+            (&media, "gamma"),
+            (&media, "disabledsvc"),
+            (&broken, "badsvc"),
+        ] {
+            fs::write(
+                dir.join(format!("{svc}/compose.yml")),
+                format!("services:\n  {svc}:\n    image: alpine\n"),
+            )
+            .unwrap();
+        }
+        fs::write(media.join("disabledsvc/.disabled"), "").unwrap();
+    }
+
+    fn run_apps_plan_probe(root: &Path) {
+        let data = root.join("data");
+        let cfg_path = root.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "data_dir = {:?}\n[stacks]\nmedia = {:?}\nbroken = {:?}\n",
+                data.display().to_string(),
+                root.join("stacks/media").display().to_string(),
+                root.join("stacks/broken").display().to_string()
+            ),
+        )
+        .unwrap();
+        let config = Config::load_from(cfg_path, |_| None).unwrap();
+
+        let plan = Plan::load(&config, "", &data, &[], &["*.tmp".to_owned()]).unwrap();
+        assert!(!plan.addressed);
+        let mut manifest = Manifest::new(&config, "0.32.0", "20261220T030000Z".into()).unwrap();
+        let mut res = None;
+        let logs = capture_apps_logs(|| {
+            res = Some(plan.resolve(&config, "", &mut manifest).unwrap());
+        });
+        let resolved = res.unwrap();
+        let names: Vec<_> = resolved.apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["alpha"]);
+        assert_eq!(resolved.missing, ["badsvc", "disabledsvc", "gamma"]);
+        assert!(
+            manifest
+                .stacks
+                .iter()
+                .find(|s| s.name == "broken")
+                .unwrap()
+                .labels_unread
+        );
+        assert!(logs.contains("disabled service disabledsvc"), "{logs}");
+
+        let addressed = Plan::load(&config, "", &data, &["media/gamma".to_owned()], &[]).unwrap();
+        assert!(addressed.addressed);
+        let mut m2 = Manifest::new(&config, "0.32.0", "20261220T030000Z".into()).unwrap();
+        let r2 = addressed.resolve(&config, "", &mut m2).unwrap();
+        assert!(r2.apps.is_empty());
+        assert_eq!(r2.missing, ["gamma"]);
+    }
+
+    fn capture_apps_logs<T>(operation: impl FnOnce() -> T) -> String {
+        use std::fmt::{self, Write as _};
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Msg(String);
+        impl Visit for Msg {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if field.name() == "message" {
+                    let _ = write!(self.0, "{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "message" {
+                    self.0.push_str(value);
+                }
+            }
+        }
+        struct Collect(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for Collect {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut msg = Msg(String::new());
+                event.record(&mut msg);
+                self.0.lock().unwrap().push(msg.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sub = Collect(Arc::clone(&lines));
+        let _ = tracing::subscriber::with_default(sub, operation);
+        lines.lock().unwrap().join("\n")
+    }
 }

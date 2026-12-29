@@ -23,6 +23,10 @@ use crate::apps::Resolved;
 use crate::manifest::is_timestamp;
 
 const STATE_LIMIT: u64 = 1024 * 1024;
+const STATE_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
 pub(crate) const STATE_FILE: &str = "backup-state.toml";
 
 /// Path of `<config_dir>/backup-state.toml` beside `config.toml`.
@@ -321,11 +325,7 @@ fn load_lenient(config: &Config, path: &Path) -> Option<StateFile> {
 }
 
 fn load_state_file(path: &Path) -> Result<Option<StateFile>> {
-    let fd = match open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
+    let fd = match open(path, STATE_OPEN_FLAGS, Mode::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(rustix::io::Errno::LOOP) => anyhow::bail!("refusing to follow symbolic link"),
@@ -559,5 +559,128 @@ mod tests {
         assert_eq!(read_host(&config, "nuc").apps, vec!["plex"]);
         assert_eq!(read_verify(&config, "nuc", false), None);
         assert_eq!(read_verify(&config, "nuc", true), None);
+    }
+
+    #[test]
+    fn collides_with_config_detects_hardlinks_and_allows_distinct_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "backup_keep_local = \"1\"\n").unwrap();
+        let config = Config::load_from(cfg_path.clone(), |_| None).unwrap();
+        let sibling = state_path(&config);
+        fs::write(&sibling, "local_prune_pending = false\n").unwrap();
+        assert!(!collides_with_config(&config, &sibling));
+
+        fs::remove_file(&sibling).unwrap();
+        fs::hard_link(&cfg_path, &sibling).unwrap();
+        assert!(collides_with_config(&config, &sibling));
+        assert!(check_state_path(&config).is_err());
+
+        // Missing config file named `backup-state.toml` still collides by name.
+        let missing_cfg =
+            Config::load_from(dir.path().join("sub").join("backup-state.toml"), |_| None).unwrap();
+        assert!(collides_with_config(
+            &missing_cfg,
+            &state_path(&missing_cfg)
+        ));
+    }
+
+    #[test]
+    fn host_state_check_app_data_flags_only_missing_recorded_apps() {
+        let state = HostState {
+            run: Some("20261220T030000Z".to_owned()),
+            stacks: true,
+            apps: vec!["plex".to_owned()],
+            local_verify: None,
+            remote_verify: None,
+        };
+        let data = Path::new("/srv/data");
+        let missing_recorded = Resolved {
+            apps: Vec::new(),
+            missing: vec!["plex".to_owned()],
+        };
+        let err = state
+            .check_app_data(&missing_recorded, data)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("20261220T030000Z"), "{err}");
+
+        let missing_other = Resolved {
+            apps: Vec::new(),
+            missing: vec!["sonarr".to_owned()],
+        };
+        state.check_app_data(&missing_other, data).unwrap();
+    }
+
+    #[test]
+    fn mask_state_text_masks_env_secrets() {
+        const PROBE_ENV: &str = "HOLO_TEST_STATE_MASK_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            fs::write(dir.path().join("env.toml"), "TOKEN = \"s3cr3t-state\"\n").unwrap();
+            let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+            assert_eq!(
+                mask_state_text(&config, "failed at /cfg/s3cr3t-state/file"),
+                "failed at /cfg/********/file"
+            );
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "run::state::tests::mask_state_text_masks_env_secrets",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn load_state_file_enforces_exact_one_mib_limit_and_nonblocking_fifo_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+
+        // > 2 KiB valid TOML loads cleanly (rules out 1024 + 1024 mutation).
+        let medium = format!("local_prune_pending = true\n# {}\n", "x".repeat(4096));
+        fs::write(&path, &medium).unwrap();
+        let loaded = load_state_file(&path).unwrap().unwrap();
+        assert!(loaded.local_prune_pending);
+
+        // Exact 1 MiB file loads cleanly; 1 MiB + 1 byte is rejected.
+        let expected_one_mib: usize = 1024 * 1024;
+        let prefix = "local_prune_pending = true\n# ";
+        let pad_exact = expected_one_mib - prefix.len();
+        fs::write(&path, format!("{prefix}{}", "a".repeat(pad_exact))).unwrap();
+        assert!(load_state_file(&path).unwrap().unwrap().local_prune_pending);
+
+        fs::write(&path, format!("{prefix}{}", "a".repeat(pad_exact + 1))).unwrap();
+        let err = load_state_file(&path).unwrap_err().to_string();
+        assert!(err.contains("larger than 1 MiB"), "{err}");
+
+        // FIFO must fail immediately without blocking on a writer.
+        let fifo = dir.path().join("state.fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let worker = std::thread::spawn(move || {
+            let res = load_state_file(&fifo_clone).map(|_| ());
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("load_state_file blocked on FIFO");
+        worker.join().unwrap();
+        let fifo_err = res.unwrap_err().to_string();
+        assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
     }
 }

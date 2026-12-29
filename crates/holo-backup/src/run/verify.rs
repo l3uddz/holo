@@ -566,4 +566,245 @@ mod tests {
         .unwrap();
         assert!(validate_scheduled_policy(&enabled).is_err());
     }
+
+    #[test]
+    fn verify_data_and_fallback_mode_labels_map_all_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        for (raw, expected_mode, expected_label) in [
+            ("off", VerifyData::Off, "structure only"),
+            ("all", VerifyData::All, "all data"),
+            ("rotate/15", VerifyData::Rotate(15), "rotate/15"),
+            ("5%", VerifyData::Subset("5%".into()), "5% data"),
+        ] {
+            let cfg = Config::load_from(dir.path().join("c.toml"), |name| {
+                (name == "HOLO_BACKUP_VERIFY_DATA").then(|| raw.to_owned())
+            })
+            .unwrap();
+            let parsed = verify_data(&cfg).unwrap();
+            assert_eq!(parsed, expected_mode);
+            assert_eq!(fallback_mode_label(&parsed), expected_label);
+        }
+    }
+
+    #[test]
+    fn run_scheduled_verifies_repos_records_failures_and_respects_cancellation() {
+        const PROBE_ENV: &str = "HOLO_TEST_VERIFY_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_verify_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let fake_restic = bin_root.join("restic");
+        crate::test_support::write_exec_script(
+            &fake_restic,
+            r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+repo=""
+prev=""
+cmd=""
+for a in "$@"; do
+  if [ "$prev" = "-r" ]; then repo="$a"; fi
+  case "$a" in
+    cat|check) cmd="$a" ;;
+  esac
+  prev="$a"
+done
+base="${repo##*/}"
+base="${base##*:}"
+case "$cmd:$base" in
+  cat:ok-local|cat:ok-remote) printf '{"version":2,"id":"id-ok"}\n'; exit 0 ;;
+  cat:failcheck-local) printf '{"version":2,"id":"id-fail"}\n'; exit 0 ;;
+  cat:emptyid-repo) printf '{"version":2,"id":""}\n'; exit 0 ;;
+  cat:missing-repo) printf 'Is there a repository at the following location?\n' >&2; exit 10 ;;
+  cat:boom-repo) printf 'cat boom secret\n' >&2; exit 1 ;;
+  check:ok-local|check:ok-remote) exit 0 ;;
+  check:failcheck-local) printf 'check failed\n' >&2; exit 1 ;;
+esac
+exit 1
+"#,
+        );
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "run::verify::tests::run_scheduled_verifies_repos_records_failures_and_respects_cancellation",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("RESTIC_PASSWORD", "pw-secret")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_verify_probe(root: &std::path::Path) {
+        use crate::repo::RepoTarget;
+
+        let cfg = Config::load_from(root.join("config.toml"), |name| match name {
+            "HOLO_BACKUP_VERIFY_DAYS" => Some("7".to_owned()),
+            "HOLO_BACKUP_VERIFY_DATA" => Some("rotate/10".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let disabled = Config::load_from(root.join("off.toml"), |name| {
+            (name == "HOLO_BACKUP_VERIFY_DAYS").then(|| "0".to_owned())
+        })
+        .unwrap();
+        let restic = Restic::prepare(&cfg, root.join("cache"), None, None).unwrap();
+        let interrupt = Interrupt::new(&cfg).unwrap();
+
+        let ok_local = RepoTarget::Local(root.join("ok-local"));
+        let ok_remote = RepoTarget::Remote {
+            url: "rclone:r2:ok-remote".into(),
+            rclone_path: "r2:ok-remote".into(),
+        };
+        let fail_local = RepoTarget::Local(root.join("failcheck-local"));
+
+        assert!(!run_once(
+            &disabled,
+            &restic,
+            "box1",
+            "20261220T030000Z",
+            Some(&fail_local),
+            None,
+            &interrupt,
+        ));
+        assert!(!run_once(
+            &cfg,
+            &restic,
+            "box1",
+            "20261220T030000Z",
+            Some(&ok_local),
+            Some(&ok_remote),
+            &interrupt,
+        ));
+        assert_eq!(
+            state::read_verify(&cfg, "box1", false).unwrap().next_slice,
+            Some(2)
+        );
+        assert_eq!(
+            state::read_verify(&cfg, "box1", true).unwrap().next_slice,
+            Some(2)
+        );
+        assert!(!run_once(
+            &cfg,
+            &restic,
+            "box1",
+            "20261221T030000Z",
+            Some(&ok_local),
+            None,
+            &interrupt,
+        ));
+        assert_eq!(
+            state::read_verify(&cfg, "box1", false).unwrap().next_slice,
+            Some(2)
+        );
+        verify_failure_and_cancel_paths(
+            root,
+            &cfg,
+            &restic,
+            &ok_local,
+            &fail_local,
+            &ok_remote,
+            &interrupt,
+        );
+    }
+
+    fn run_once(
+        config: &Config,
+        restic: &Restic,
+        host: &str,
+        run_time: &str,
+        local_target: Option<&RepoTarget>,
+        remote_target: Option<&RepoTarget>,
+        interrupt: &Interrupt,
+    ) -> bool {
+        run_scheduled(
+            &VerifyParams {
+                config,
+                restic,
+                host,
+                run_time,
+                local_target,
+                remote_target,
+                interrupt,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    fn verify_failure_and_cancel_paths(
+        root: &std::path::Path,
+        cfg: &Config,
+        restic: &Restic,
+        ok_local: &RepoTarget,
+        fail_local: &RepoTarget,
+        ok_remote: &RepoTarget,
+        interrupt: &Interrupt,
+    ) {
+        assert!(run_once(
+            cfg,
+            restic,
+            "box2",
+            "20261220T030000Z",
+            Some(fail_local),
+            Some(ok_remote),
+            interrupt,
+        ));
+        for bad in ["emptyid-repo", "missing-repo", "boom-repo"] {
+            let target = RepoTarget::Local(root.join(bad));
+            assert!(
+                run_once(
+                    cfg,
+                    restic,
+                    "box3",
+                    "20261220T030000Z",
+                    Some(&target),
+                    None,
+                    interrupt
+                ),
+                "{bad} must report verification failure"
+            );
+        }
+
+        let runner = VerifyRun {
+            params: &VerifyParams {
+                config: cfg,
+                restic,
+                host: "box3",
+                run_time: "20261220T030000Z",
+                local_target: Some(ok_local),
+                remote_target: None,
+                interrupt,
+            },
+            run_date: "2026-12-20".parse().unwrap(),
+            days: 7,
+            mode: &VerifyData::Off,
+        };
+        let plan = plan_check(None, "id-ok", runner.run_date, runner.mode);
+        assert!(
+            runner
+                .record_check_outcome(VerifyScope::Local, &plan, Err(Cancelled.into()), None)
+                .unwrap_err()
+                .is::<Cancelled>()
+        );
+        assert!(
+            interrupt_verify(interrupt, None, Cancelled.into())
+                .unwrap_err()
+                .is::<Cancelled>()
+        );
+    }
 }

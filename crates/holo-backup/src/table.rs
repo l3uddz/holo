@@ -35,6 +35,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn now_reports_current_unix_timestamp() {
+        let expected = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(now().abs_diff(expected) <= 60);
+    }
+
+    #[test]
     fn the_age_follows_the_run_name() {
         let name = "20261202T155647Z";
         let start = run_seconds(name).unwrap();

@@ -349,3 +349,224 @@ fn run_nocow_swap(
         Err(nocow::SwapError::PostExchange(err)) => Err(err),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::ffi::OsStr;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Temporary directory beside the test binary, guaranteed executable even
+    /// when `TMPDIR` is mounted `noexec`.
+    pub(crate) fn exec_tempdir() -> tempfile::TempDir {
+        let exe = std::env::current_exe().unwrap();
+        tempfile::tempdir_in(exe.parent().unwrap()).unwrap()
+    }
+
+    /// Temporary directory under `/tmp` so paths never inherit whitespace from
+    /// a caller's `TMPDIR` (which `Config` validation rejects).
+    pub(crate) fn clean_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+
+    /// Token identifying a subprocess probe spawned by the current test binary.
+    pub(crate) fn probe_token() -> String {
+        std::process::id().to_string()
+    }
+
+    /// Returns `true` only when `env_name` matches this process's parent PID,
+    /// preventing an inherited environment variable from hijacking a test run.
+    pub(crate) fn is_probe_child(env_name: &str) -> bool {
+        let Some(ppid) = rustix::process::getppid() else {
+            return false;
+        };
+        let expected = ppid.as_raw_nonzero().get().to_string();
+        std::env::var_os(env_name).as_deref() == Some(OsStr::new(&expected))
+    }
+
+    /// Sets a shared stop flag on drop so background test listener threads
+    /// always exit even if the test child fails or panics early.
+    pub(crate) struct StopOnDrop(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Writes an executable shell script at `path` inside a short-lived child
+    /// process and reaps it before returning, so no sibling test thread can
+    /// inherit an open write descriptor and hit `ETXTBSY`.
+    pub(crate) fn write_exec_script(path: &Path, body: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 022 && cat > \"$1\" && chmod 0755 -- \"$1\"",
+                "--",
+            ])
+            .arg(path)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "write_exec_script({}) failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct TestBackupCli {
+        #[command(flatten)]
+        args: BackupArgs,
+    }
+
+    #[derive(clap::Parser)]
+    struct TestRestoreCli {
+        #[command(flatten)]
+        args: RestoreArgs,
+    }
+
+    #[test]
+    fn run_helper_executes_filesystem_commands_and_rejects_bad_bridge_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let live = dir.path().join("live");
+        let old = dir.path().join("old");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("f"), "hello").unwrap();
+
+        let code = run_helper(HelperArgs {
+            command: HelperCommand::Exchange {
+                stage: stage.clone(),
+                live: live.clone(),
+                old,
+            },
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(live.join("f")).unwrap(), "hello");
+
+        let wrap = dir.path().join("wrap");
+        fs::create_dir_all(wrap.join("apps")).unwrap();
+        assert_eq!(
+            run_helper(HelperArgs {
+                command: HelperCommand::RemoveEmpty { path: wrap.clone() },
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!wrap.exists());
+
+        assert_eq!(
+            run_helper(HelperArgs {
+                command: HelperCommand::Remove { path: live.clone() },
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!live.exists());
+
+        assert!(
+            run_helper(HelperArgs {
+                command: HelperCommand::ResticBridge {
+                    socket: dir.path().join("missing.sock"),
+                    sentinel: "wrong".into(),
+                },
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn run_backup_run_restore_and_register_log_secrets_work() {
+        const PROBE_ENV: &str = "HOLO_TEST_LIB_PROBE";
+        if test_support::is_probe_child(PROBE_ENV) {
+            let tmp = test_support::clean_tempdir();
+            let root = tmp.path().canonicalize().unwrap();
+            fs::write(root.join("env.toml"), "API_KEY = \"env-secret\"\n").unwrap();
+            let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+
+            // Non-empty RESTIC_PASSWORD is registered and masked; empty is not.
+            let guard = register_log_secrets(&cfg);
+            assert_eq!(
+                holo_log::mask_text("env-secret pw-lib"),
+                "******** ********"
+            );
+            drop(guard);
+
+            // write_helper_result emits RESULT_PREFIX + JSON to stderr.
+            write_helper_result(&serde_json::json!({"ok": true})).unwrap();
+
+            // run_backup dispatches `rm` and rejects invalid run name.
+            let cli = TestBackupCli::parse_from(["holo", "rm", "not-a-timestamp"]);
+            assert!(run_backup(&cli.args, &cfg, "0.32.0").is_err());
+
+            // run_restore rejects an invalid run name.
+            let restore_cli = TestRestoreCli::parse_from(["holo", "not-a-timestamp"]);
+            assert!(run_restore(&restore_cli.args, &cfg).is_err());
+
+            // run_nocow_swap writes PRE_EXCHANGE_PREFIX on pre-exchange error.
+            assert!(
+                run_nocow_swap(
+                    &root,
+                    &root.join("missing-live"),
+                    &root.join("missing-stage"),
+                    &root.join("old"),
+                    "20261220T030000Z",
+                    "fp",
+                )
+                .is_err()
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::run_backup_run_restore_and_register_log_secrets_work",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("RESTIC_PASSWORD", "pw-lib")
+            .env(PROBE_ENV, test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{}{{\"ok\":true}}", helper::RESULT_PREFIX)),
+            "{stderr}"
+        );
+        assert!(stderr.contains(helper::PRE_EXCHANGE_PREFIX), "{stderr}");
+    }
+}

@@ -153,4 +153,123 @@ mod tests {
         assert!(envs.contains_key("HOLO_DATA_DIR"), "{envs:?}");
         assert!(!envs.contains_key("TUNNEL_TOKEN"), "{envs:?}");
     }
+
+    #[test]
+    fn check_status_enforces_diagnostics_and_ignored_missing_predicate() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        let ok = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        check_status("inspect", &ok, |_| false).unwrap();
+
+        let fail_empty = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        // Empty stderr must NOT be ignored even if predicate returns true.
+        assert!(check_status("inspect", &fail_empty, |_| true).is_err());
+
+        let fail_msg = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"No such object: abc\n".to_vec(),
+        };
+        check_status("inspect", &fail_msg, |s| s.contains("No such")).unwrap();
+        let err = check_status("inspect", &fail_msg, |_| false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No such object: abc"), "{err}");
+    }
+
+    #[test]
+    fn docker_output_and_containers_handle_sync_cancellable_and_diagnostics() {
+        const PROBE_ENV: &str = "HOLO_TEST_PROC_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_proc_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let fake_docker = bin_dir.path().join("docker");
+        crate::test_support::write_exec_script(
+            &fake_docker,
+            "#!/bin/sh\nif [ \"$1\" = \"ok\" ]; then printf 'stdout-ok\\n'; exit 0; fi\nprintf 'secret-stderr\\n' >&2\nexit 1\n",
+        );
+
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "proc::tests::docker_output_and_containers_handle_sync_cancellable_and_diagnostics",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", bin_dir.path())
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_proc_probe(root: &std::path::Path) {
+        let config = Config::load_from(root.join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::new(&config).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        assert_eq!(docker_output(&config, ["ok"]).unwrap(), "stdout-ok\n");
+        assert_eq!(
+            docker_output_cancellable(&config, ["ok"], &interrupt, timeout).unwrap(),
+            "stdout-ok\n"
+        );
+        assert_eq!(
+            containers(&config, ["ok"], |_| false).unwrap(),
+            "stdout-ok\n"
+        );
+        assert_eq!(
+            containers_cancellable(&config, ["ok"], |_| false, &interrupt, timeout).unwrap(),
+            "stdout-ok\n"
+        );
+        assert_proc_failures(&config, &interrupt, timeout);
+    }
+
+    fn assert_proc_failures(config: &Config, interrupt: &Interrupt, timeout: Duration) {
+        let sync_err = docker_output(config, ["fail"]).unwrap_err().to_string();
+        assert!(!sync_err.contains("secret-stderr"), "{sync_err}");
+        let cancel_err = docker_output_cancellable(config, ["fail"], interrupt, timeout)
+            .unwrap_err()
+            .to_string();
+        assert!(!cancel_err.contains("secret-stderr"), "{cancel_err}");
+
+        let cont_err = containers(config, ["fail"], |_| false)
+            .unwrap_err()
+            .to_string();
+        assert!(cont_err.contains("secret-stderr"), "{cont_err}");
+        assert_eq!(
+            containers(config, ["fail"], |s| s.contains("secret-stderr")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            containers_cancellable(
+                config,
+                ["fail"],
+                |s| s.contains("secret-stderr"),
+                interrupt,
+                timeout,
+            )
+            .unwrap(),
+            ""
+        );
+    }
 }

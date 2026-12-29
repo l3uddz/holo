@@ -1048,4 +1048,252 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[cfg(debug_assertions)]
+    fn accept_tcp_bounded(
+        listener: &TcpListener,
+        stop: &std::sync::atomic::AtomicBool,
+        deadline: Instant,
+    ) -> Option<std::net::TcpStream> {
+        use std::sync::atomic::Ordering;
+
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn accept_and_reply(
+        listener: &TcpListener,
+        stop: &std::sync::atomic::AtomicBool,
+        deadline: Instant,
+        status: &str,
+        body: &str,
+    ) -> Option<String> {
+        let stream = accept_tcp_bounded(listener, stop, deadline)?;
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut length = 0u64;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut req_body = Vec::new();
+        reader
+            .by_ref()
+            .take(length)
+            .read_to_end(&mut req_body)
+            .unwrap();
+        write!(
+            reader.into_inner(),
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        Some(String::from_utf8(req_body).unwrap())
+    }
+
+    #[test]
+    fn summary_recorders_track_archives_removals_and_remote_sync() {
+        let mut s = summary();
+        s.apps.clear();
+        s.failures.clear();
+        s.bytes = 0;
+        s.total_bytes = 0;
+        s.removed_local = 0;
+        s.upload = Upload::Pending;
+
+        let mut ok_app = Archive::new(Kind::App, "plex".into(), Some("media".into()), "live");
+        ok_app.size = 100;
+        ok_app.bytes_read = 200;
+        let mut bad_app = Archive::new(Kind::App, "radarr".into(), Some("media".into()), "live");
+        bad_app.status = Status::Failed;
+        bad_app.failure_stage = Some("snapshot");
+        let cfg_arch = Archive::new(Kind::Config, "holo".into(), None, "live");
+        s.record_archives(&[ok_app, bad_app, cfg_arch]);
+        assert_eq!(s.apps, vec![("plex".to_owned(), 100, 200)]);
+        assert_eq!(s.failures, vec!["radarr (snapshot)".to_owned()]);
+        assert_eq!((s.bytes, s.total_bytes), (100, 200));
+
+        s.record_local_removal("old1");
+        s.record_local_removal("old2");
+        assert_eq!(s.removed_local, 2);
+
+        let uploaded =
+            BTreeSet::from(["20261203T060045Z".to_owned(), "20261201T060045Z".to_owned()]);
+        let planned = vec![
+            "20261201T060045Z".to_owned(),
+            "20261202T060045Z".to_owned(),
+            "20261203T060045Z".to_owned(),
+            "20261204T060045Z".to_owned(),
+        ];
+        s.record_remote_sync(&uploaded, &planned);
+        assert!(s.upload == Upload::Uploaded);
+        assert_eq!(s.older_pending, 1);
+    }
+
+    #[test]
+    fn cut_format_verify_mode_and_fit_enforce_exact_boundaries() {
+        assert_eq!(cut("abcdef", 5), "abcd…");
+        assert_eq!(cut("abcde", 5), "abcde");
+        let exact_32 = "x".repeat(MAX_VERIFY_MODE_CHARS);
+        assert_eq!(format_verify_mode(&exact_32), exact_32);
+        let over_32 = "x".repeat(MAX_VERIFY_MODE_CHARS + 1);
+        assert_eq!(
+            format_verify_mode(&over_32),
+            format!("{}…", "x".repeat(MAX_VERIFY_MODE_CHARS - 1))
+        );
+
+        let items = vec!["aa".to_owned(), "bb".to_owned(), "cc".to_owned()];
+        assert_eq!(fit(&items, ", ", 10, |n| format!("+{n}")), "aa, bb, cc");
+        assert_eq!(fit(&items, ", ", 8, |n| format!("+{n}")), "aa, +2");
+    }
+
+    #[test]
+    fn summary_body_and_interrupted_stay_within_exact_body_limit() {
+        let mut s = long_summary(40, 25);
+        s.published = false;
+        let intr = s.interrupted();
+        assert!(chars(&intr) <= BODY_LIMIT, "{} chars", chars(&intr));
+
+        // Construct a summary where `room` is tightly bounded so `+ 1` newline counts matter.
+        let mut tight = summary();
+        tight.apps = (1..=35)
+            .map(|i| (format!("app-{i:02}-xxxxxxxxx"), 1024, 2048))
+            .collect();
+        tight.failures = (1..=10).map(|i| format!("bad-{i:02} (backup)")).collect();
+        let body = tight.body(Some("uploaded"), 420);
+        assert!(chars(&body) <= 420, "{} chars:\n{body}", chars(&body));
+        let intr_tight = tight.interrupted();
+        assert!(
+            chars(&intr_tight) <= BODY_LIMIT,
+            "{} chars",
+            chars(&intr_tight)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn notifier_and_notification_send_over_http_and_respect_config() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        const PROBE_ENV: &str = "HOLO_TEST_NOTIFY_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let dir = crate::test_support::clean_tempdir();
+            run_notify_probe(&dir.path().canonicalize().unwrap());
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || serve_notify_requests(&listener, &server_stop));
+        let stop_guard = crate::test_support::StopOnDrop(stop);
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "notify::tests::notifier_and_notification_send_over_http_and_respect_config",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(API_VAR, format!("http://{addr}"))
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        drop(stop_guard);
+        let bodies = server.join().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(bodies.len(), 5, "expected 5 HTTP requests, got {bodies:?}");
+        for (idx, needles) in [
+            (0, vec!["Backup+started", "priority=0"]),
+            (1, vec!["Backup+finished", "priority=0"]),
+            (2, vec!["Backup+failed", "priority=1"]),
+            (3, vec!["holo+notifications+work"]),
+        ] {
+            for needle in needles {
+                assert!(bodies[idx].contains(needle), "{}", bodies[idx]);
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn serve_notify_requests(
+        listener: &TcpListener,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            let Some(req) = accept_and_reply(listener, stop, deadline, "200 OK", r#"{"status":1}"#)
+            else {
+                return bodies;
+            };
+            bodies.push(req);
+        }
+        let big_json = format!(r#"{{"status":1,"pad":"{}"}}"#, "p".repeat(2048));
+        if let Some(req) = accept_and_reply(listener, stop, deadline, "200 OK", &big_json) {
+            bodies.push(req);
+        }
+        bodies
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_notify_probe(root: &std::path::Path) {
+        let off_cfg = Config::load_from(root.join("off.toml"), |_| None).unwrap();
+        assert!(Notifier::from_config(&off_cfg).is_none());
+        assert!(Notification::scheduled(&off_cfg).is_none());
+
+        std::fs::write(
+            root.join("env.toml"),
+            format!("PUSHOVER_APP_TOKEN = \"{APP}\"\nPUSHOVER_USER_KEY = \"{USER}\"\n"),
+        )
+        .unwrap();
+        let cfg_on = Config::load_from(root.join("config.toml"), |name| match name {
+            "HOLO_BACKUP_NOTIFY" => Some("pushover".to_owned()),
+            "HOLO_BACKUP_KEEP_LOCAL" => Some("0".to_owned()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
+            "HOLO_HOSTNAME" => Some("box".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let mut notif = Notification::scheduled(&cfg_on).unwrap();
+        assert!(notif.summary.direct);
+        notif.start("20261203T060045Z", &[]);
+        notif.finish(&Ok(ExitCode::SUCCESS));
+        notif.finish(&Ok(ExitCode::FAILURE));
+        send_test(&cfg_on);
+
+        let notifier = Notifier::from_config(&cfg_on).unwrap();
+        notifier.send("big", "body", "0").unwrap();
+    }
 }

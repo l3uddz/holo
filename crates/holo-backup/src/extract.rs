@@ -125,4 +125,94 @@ mod tests {
         assert_eq!(fs::read_to_string(live.join("f")).unwrap(), "second");
         assert_eq!(fs::read_to_string(old.join("f")).unwrap(), "first");
     }
+
+    #[test]
+    fn clear_inherited_acl_sets_private_mode_and_errors_on_missing_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("private");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        clear_inherited_acl(&target).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(clear_inherited_acl(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn directory_reports_non_not_found_errors_and_remove_deletes_regular_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("regular");
+        fs::write(&file, "x").unwrap();
+        // ENOTDIR must surface as Err rather than Ok(false).
+        assert!(directory(&file.join("child")).is_err());
+        assert!(!directory(&dir.path().join("absent")).unwrap());
+
+        let removable = dir.path().join("old-copy");
+        fs::create_dir_all(removable.join("nested")).unwrap();
+        fs::write(removable.join("nested/f"), "bye").unwrap();
+        remove(&removable).unwrap();
+        assert!(!removable.exists());
+        // Removing an already-absent directory is a no-op.
+        remove(&removable).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn remove_refuses_to_delete_directory_containing_a_mount_point() {
+        const PROBE_ENV: &str = "HOLO_TEST_EXTRACT_MOUNT_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let token = std::env::var(PROBE_ENV).unwrap();
+            let target = std::path::PathBuf::from(std::env::var_os("HOLO_TEST_TARGET").unwrap());
+            assert_eq!(
+                fs::read_to_string(target.join(".holo-extract-probe")).unwrap(),
+                token
+            );
+            let err = remove(&target).unwrap_err().to_string();
+            assert!(err.contains("refuse to delete a mount point"), "{err}");
+            assert!(target.join("keep").exists());
+            return;
+        }
+
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("guarded");
+        let nested_mnt = target.join("submount");
+        let token = crate::test_support::probe_token();
+        fs::create_dir_all(&nested_mnt).unwrap();
+        fs::write(target.join("keep"), "safe").unwrap();
+        fs::write(target.join(".holo-extract-probe"), &token).unwrap();
+        let mountinfo = root.join("mountinfo");
+        let escaped_mnt = nested_mnt.display().to_string().replace(' ', "\\040");
+        fs::write(
+            &mountinfo,
+            format!("42 1 0:42 / {escaped_mnt} rw - tmpfs tmpfs rw\n"),
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "extract::tests::remove_refuses_to_delete_directory_containing_a_mount_point",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_MOUNTINFO", &mountinfo)
+            .env("HOLO_TEST_TARGET", &target)
+            .env(PROBE_ENV, &token)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(target.join("keep").exists());
+    }
 }
