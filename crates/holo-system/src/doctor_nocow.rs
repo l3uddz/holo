@@ -550,68 +550,85 @@ mod tests {
     }
 
     #[test]
-    fn leftover_scanners_count_directories_skip_files_and_record_io_errors() {
-        assert_eq!(prefixed_bytes(b"db", b".nocow-stage-"), b".db.nocow-stage-");
-
+    fn scan_old_leftovers_counts_matching_dirs_and_records_read_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("opt");
         let mut summary = Summary::default();
         scan_old_leftovers(&data_dir, &mut summary);
-        assert_eq!(summary.unreadable, 0);
-        assert_eq!(summary.leftover_olds, 0);
+        assert_eq!((summary.unreadable, summary.leftover_olds), (0, 0));
 
         let file_as_dir = tmp.path().join("file");
         fs::write(&file_as_dir, "").unwrap();
         scan_old_leftovers(&file_as_dir, &mut summary);
         assert_eq!(summary.unreadable, 1);
 
-        fs::create_dir_all(data_dir.join(".a.nocow-old-1")).unwrap();
-        fs::create_dir_all(data_dir.join(".b.nocow-old-2")).unwrap();
-        fs::create_dir_all(data_dir.join("nodot.nocow-old-3")).unwrap();
-        fs::create_dir_all(data_dir.join(".other")).unwrap();
-        fs::create_dir_all(data_dir.join(".unrelated-dir")).unwrap();
+        for name in [
+            ".a.nocow-old-1",
+            ".b.nocow-old-2",
+            "nodot.nocow-old-3",
+            ".other",
+            ".unrelated-dir",
+        ] {
+            fs::create_dir_all(data_dir.join(name)).unwrap();
+        }
         fs::write(data_dir.join(".file.nocow-old-4"), "").unwrap();
         let mut scan_summary = Summary::default();
         scan_old_leftovers(&data_dir, &mut scan_summary);
-        assert_eq!(scan_summary.leftover_olds, 2);
-        assert_eq!(scan_summary.unreadable, 0);
+        assert_eq!(
+            (scan_summary.leftover_olds, scan_summary.unreadable),
+            (2, 0)
+        );
+    }
 
-        // Sibling scanner skips `.nocow-old-*` when parent == data_dir, counts stages,
-        // and counts both stages and old directories when nested below data_dir.
+    #[test]
+    fn count_sibling_leftovers_scopes_old_dirs_below_data_dir() {
+        assert_eq!(prefixed_bytes(b"db", b".nocow-stage-"), b".db.nocow-stage-");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("opt");
         fs::create_dir_all(data_dir.join(".top.nocow-stage-1")).unwrap();
         fs::create_dir_all(data_dir.join(".top.nocow-old-1")).unwrap();
         let mut top_summary = Summary::default();
         count_sibling_leftovers(&data_dir.join("top"), &data_dir, &mut top_summary);
-        assert_eq!(top_summary.leftover_stages, 1);
-        assert_eq!(top_summary.leftover_olds, 0);
+        assert_eq!(
+            (top_summary.leftover_stages, top_summary.leftover_olds),
+            (1, 0)
+        );
 
         let nested = data_dir.join("app");
-        fs::create_dir_all(nested.join(".db.nocow-stage-1")).unwrap();
-        fs::create_dir_all(nested.join(".db.nocow-stage-2")).unwrap();
-        fs::create_dir_all(nested.join(".db.nocow-old-1")).unwrap();
-        fs::create_dir_all(nested.join(".db.nocow-old-2")).unwrap();
+        for name in [
+            ".db.nocow-stage-1",
+            ".db.nocow-stage-2",
+            ".db.nocow-old-1",
+            ".db.nocow-old-2",
+        ] {
+            fs::create_dir_all(nested.join(name)).unwrap();
+        }
         fs::write(nested.join(".db.nocow-old-file"), "").unwrap();
         let mut nested_summary = Summary::default();
         count_sibling_leftovers(&nested.join("db"), &data_dir, &mut nested_summary);
-        assert_eq!(nested_summary.leftover_stages, 2);
-        assert_eq!(nested_summary.leftover_olds, 2);
+        assert_eq!(
+            (nested_summary.leftover_stages, nested_summary.leftover_olds),
+            (2, 2)
+        );
 
         let mut missing_parent = Summary::default();
         count_sibling_leftovers(&tmp.path().join("nope/db"), &data_dir, &mut missing_parent);
         assert_eq!(missing_parent.unreadable, 1);
+    }
 
+    #[test]
+    fn error_and_scan_recorders_accumulate_summary_counts() {
         let mut err_summary = Summary::default();
         assert_eq!(take_entry(Ok(7_u8), &mut err_summary), Some(7));
         assert_eq!(
             take_entry::<u8>(Err(io::Error::other("io")), &mut err_summary),
             None
         );
-        assert_eq!(err_summary.unreadable, 1);
         record_old_leftover(&Ok(true), &mut err_summary);
         record_old_leftover(&Ok(false), &mut err_summary);
         record_old_leftover(&Err(io::Error::other("stat")), &mut err_summary);
-        assert_eq!(err_summary.leftover_olds, 1);
-        assert_eq!(err_summary.unreadable, 2);
+        assert_eq!((err_summary.leftover_olds, err_summary.unreadable), (1, 2));
 
         let mut scan_rec = Summary::default();
         record_scan_result(
@@ -629,7 +646,7 @@ mod tests {
                 scan_rec.cow_files,
                 scan_rec.dirs_missing_nocow,
                 scan_rec.unreadable,
-                scan_rec.capped
+                scan_rec.capped,
             ),
             (2, 3, 4, 1)
         );

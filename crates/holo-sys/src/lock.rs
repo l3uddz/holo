@@ -91,6 +91,17 @@ impl FileLock {
     }
 }
 
+const OPEN_EXISTING_FLAGS: OFlags = OFlags::RDWR
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+const CREATE_TEMP_FLAGS: OFlags = OFlags::RDWR
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
 /// Opens or creates a private (`0600`) regular lock file at `path` without
 /// following a symbolic link, creating missing parent directories first.
 ///
@@ -103,17 +114,6 @@ impl FileLock {
 ///
 /// Fails when parent directories cannot be created or `path` cannot be opened
 /// as a regular, non-symlink file.
-const OPEN_EXISTING_FLAGS: OFlags = OFlags::RDWR
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NONBLOCK);
-
-const CREATE_TEMP_FLAGS: OFlags = OFlags::RDWR
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-
 fn open_lock(path: &Path) -> Result<File> {
     const ATTEMPTS: u32 = 8;
     if let Some(dir) = parent(path) {

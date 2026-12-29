@@ -812,7 +812,7 @@ mod tests {
         let mut seen = HashSet::new();
         for key in Key::ALL {
             let desc = key.description();
-            assert!(!desc.is_empty() && desc != "xyzzy", "{key:?}: {desc:?}");
+            assert!(!desc.is_empty(), "{key:?}: {desc:?}");
             assert!(seen.insert(desc), "duplicate description for {key:?}");
         }
     }

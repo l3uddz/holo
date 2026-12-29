@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn subvolume_ino_mount_scope_and_relative_components_enforce_boundaries() {
+    fn subvolume_ino_and_relative_components_enforce_boundaries() {
         assert!(is_subvolume_ino(256));
         assert!(!is_subvolume_ino(257));
 
@@ -1230,29 +1230,35 @@ mod tests {
             Some(99)
         );
 
+        assert_eq!(
+            relative_components(Path::new("./a/b"), Path::new("./a/b")).unwrap(),
+            [OsString::from("a"), OsString::from("b")]
+        );
+        assert!(relative_components(Path::new("../escape"), Path::new("../escape")).is_err());
+    }
+
+    #[test]
+    fn mount_scope_distinguishes_devices_and_mount_ids_when_supported() {
         let tmp = TempDir::new().unwrap();
         let a = fs::File::open(tmp.path()).unwrap();
         let b = fs::File::open(tmp.path()).unwrap();
         let proc_dir = fs::File::open("/proc").unwrap();
         assert!(same_mount_fd(a.as_fd(), b.as_fd()).unwrap());
         assert!(!same_mount_fd(a.as_fd(), proc_dir.as_fd()).unwrap());
-        let id_a = mount_id(a.as_fd());
-        let id_proc = mount_id(proc_dir.as_fd());
-        assert!(id_a.is_some());
-        assert_ne!(id_a, id_proc);
 
-        let scope = MountScope::of(a.as_fd()).unwrap();
-        let mismatched = MountScope {
-            dev: scope.dev,
-            mnt_id: id_a.map(|id| id.wrapping_add(1)),
-        };
-        assert!(!mismatched.contains(b.as_fd()).unwrap());
+        let kernel_has_mnt_id = sys::statx(a.as_fd(), "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .is_ok_and(|stx| (stx.stx_mask & StatxFlags::MNT_ID.bits()) != 0);
+        if kernel_has_mnt_id {
+            let id_a = mount_id(a.as_fd()).expect("kernel reported STATX_MNT_ID");
+            assert_ne!(Some(id_a), mount_id(proc_dir.as_fd()));
 
-        assert_eq!(
-            relative_components(Path::new("./a/b"), Path::new("./a/b")).unwrap(),
-            [OsString::from("a"), OsString::from("b")]
-        );
-        assert!(relative_components(Path::new("../escape"), Path::new("../escape")).is_err());
+            let scope = MountScope::of(a.as_fd()).unwrap();
+            let mismatched = MountScope {
+                dev: scope.dev,
+                mnt_id: Some(id_a.wrapping_add(1)),
+            };
+            assert!(!mismatched.contains(b.as_fd()).unwrap());
+        }
     }
 
     #[test]
@@ -1387,7 +1393,7 @@ mod tests {
             assert_eq!(same_mount.scan.total_files, 0);
 
             let foreign = MountScope {
-                dev: scope.dev,
+                dev: scope.dev.wrapping_add(1),
                 mnt_id: scope.mnt_id.map(|id| id.wrapping_add(1)),
             };
             let mut foreign_state = ScanState {

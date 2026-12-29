@@ -672,6 +672,18 @@ mod tests {
         );
         assert!(!ok.detail.contains("s3cret"));
 
+        fs::set_permissions(config.env_path(), fs::Permissions::from_mode(0o644)).unwrap();
+        let warn = check_env(&config);
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("mode 0644"), "{}", warn.detail);
+        assert!(warn.detail.contains("chmod 600"), "{}", warn.detail);
+    }
+
+    #[test]
+    fn env_check_pluralizes_variables_and_warns_on_inspect_error() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.set_variable("TUNNEL_TOKEN", "s3cret-value").unwrap();
         config.set_variable("GHCR_TOKEN", "s3cret-two").unwrap();
         let plural = check_env(&config);
         assert_eq!(plural.status, Status::Ok);
@@ -681,16 +693,10 @@ mod tests {
             plural.detail
         );
 
-        fs::set_permissions(config.env_path(), fs::Permissions::from_mode(0o644)).unwrap();
-        let warn = check_env(&config);
-        assert_eq!(warn.status, Status::Warn);
-        assert!(warn.detail.contains("mode 0644"), "{}", warn.detail);
-        assert!(warn.detail.contains("chmod 600"), "{}", warn.detail);
-
         // Non-NotFound inspect error (parent is a file -> ENOTDIR) warns instead of skipping.
         let bad_cfg_dir = TempDir::new().unwrap();
-        let bad_cfg_path = bad_cfg_dir.path().join("sub/config.toml");
-        let bad_cfg = Config::load_from(bad_cfg_path, |_| None).unwrap();
+        let bad_cfg =
+            Config::load_from(bad_cfg_dir.path().join("sub/config.toml"), |_| None).unwrap();
         fs::write(bad_cfg_dir.path().join("sub"), "file").unwrap();
         let inspect_err = check_env(&bad_cfg);
         assert_eq!(inspect_err.status, Status::Warn);

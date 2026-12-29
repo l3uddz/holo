@@ -153,26 +153,87 @@ fn read_pipes(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
+
+    use rustix::process::kill_process;
 
     use super::*;
 
+    struct ReapChild(Option<Child>);
+
+    impl Drop for ReapChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    struct ProbeGuard {
+        pid_file: PathBuf,
+        pids: Option<(Pid, Pid)>,
+        worker: Option<JoinHandle<io::Result<Output>>>,
+    }
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                let pids = self.pids.or_else(|| read_pids(&self.pid_file));
+                if let Some((leader, descendant)) = pids {
+                    let _ = kill_process_group(leader, Signal::KILL);
+                    let _ = kill_process(descendant, Signal::KILL);
+                }
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn read_pids(pid_file: &Path) -> Option<(Pid, Pid)> {
+        let text = std::fs::read_to_string(pid_file).ok()?;
+        let mut parts = text.split_whitespace();
+        let leader = Pid::from_raw(parts.next()?.parse().ok()?)?;
+        let descendant = Pid::from_raw(parts.next()?.parse().ok()?)?;
+        Some((leader, descendant))
+    }
+
+    fn wait_for_pids(pid_file: &Path) -> (Pid, Pid) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pids) = read_pids(pid_file) {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "probe did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_proc_gone(pid: Pid, label: &str) {
+        let path = format!("/proc/{}", pid.as_raw_nonzero());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&path).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{label} {pid:?} stayed alive or zombie"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn wait_exited_nowait_keeps_child_reapable() {
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 0.15"])
-            .spawn()
-            .unwrap();
-        wait_exited_nowait(&child).unwrap();
-        let status = child.try_wait().unwrap();
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("wait_exited_nowait returned before the child exited");
-        }
-        assert!(status.unwrap().success());
+        let mut guard = ReapChild(Some(Command::new("sleep").arg("0.15").spawn().unwrap()));
+        let child = guard.0.as_mut().unwrap();
+        wait_exited_nowait(child).unwrap();
+        let status = child
+            .try_wait()
+            .unwrap()
+            .expect("wait_exited_nowait returned before the child exited");
+        guard.0 = None;
+        assert!(status.success());
     }
 
     #[test]
@@ -186,40 +247,35 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", r#"printf '%s\n' "$$" > "$1"; exec sleep 15"#, "sh"])
-                .arg(&worker_pid_file);
+            cmd.args([
+                "-c",
+                r#"sleep 15 & child=$!; printf '%s %s\n' "$$" "$child" > "$1.tmp" && mv "$1.tmp" "$1"; wait "$child""#,
+                "sh",
+            ])
+            .arg(&worker_pid_file);
             let res = worker_cancel.output(&mut cmd);
             let _ = done_tx.send(());
             res
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let child_pid = loop {
-            let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
-            if !text.trim().is_empty() {
-                break text.trim().to_owned();
-            }
-            assert!(Instant::now() < deadline, "probe did not start");
-            std::thread::sleep(Duration::from_millis(10));
+        let mut guard = ProbeGuard {
+            pid_file: pid_file.clone(),
+            pids: None,
+            worker: Some(worker),
         };
+        let (leader, descendant) = wait_for_pids(&pid_file);
+        guard.pids = Some((leader, descendant));
 
         cancel.cancel();
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancel did not stop running probe group");
+        let output = guard.worker.take().unwrap().join().unwrap().unwrap();
         assert!(cancel.is_cancelled());
-        if done_rx.recv_timeout(Duration::from_secs(3)).is_err() {
-            if let Ok(raw) = child_pid.parse::<i32>()
-                && let Some(pgid) = Pid::from_raw(raw)
-            {
-                let _ = kill_process_group(pgid, Signal::KILL);
-            }
-            let _ = worker.join();
-            panic!("cancel did not stop running probe group {child_pid}");
-        }
-        let output = worker.join().unwrap().unwrap();
         assert!(!output.status.success());
-        assert!(
-            !Path::new(&format!("/proc/{child_pid}")).exists(),
-            "probe {child_pid} stayed alive or zombie"
-        );
+        assert_proc_gone(leader, "probe leader");
+        assert_proc_gone(descendant, "probe descendant");
+
         // Subsequent probes do not even spawn once cancelled.
         let err = cancel.output(&mut Command::new("true")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Interrupted);

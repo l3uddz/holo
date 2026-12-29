@@ -1485,6 +1485,7 @@ fn system_btrfs_nocow_sweeps_stale_helpers_before_restarting_stop_journal() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn doctor_btrfs_nocow_reports_ok_warn_skip_and_timeout_fail() {
     use std::io::Write as _;

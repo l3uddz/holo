@@ -436,8 +436,8 @@ needs no Docker:
   `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
   `holo system doctor`. `HOLO_TEST_BTRFS_NOCOW` points to a debug-only state
   file simulating btrfs detection, `FICLONE` reflinks, and per-inode flags
-  (`nocow`, `compr`, `nocomp`, `immut`, `append`, `subvol`, `fail_set`,
-  `fail_nocow`, `fail_reflink`) on non-btrfs runners.
+  (`nocow`, `compr`, `nocomp`, `immut`, `append`, `subvol`, `fail_get`,
+  `fail_set`, `fail_nocow`, `fail_reflink`) on non-btrfs runners.
   In `.github/workflows/docker.yml`, `HOLO_TEST_REAL_BTRFS_DIR` points to a
   loop-mounted btrfs image, `HOLO_TEST_STATIC_BIN` points to the static musl
   binary, and `HOLO_TEST_RESTIC_BIN`/`HOLO_TEST_RCLONE_BIN` point to the

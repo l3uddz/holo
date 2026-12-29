@@ -940,8 +940,6 @@ mod tests {
         let mut config = Config::load_from(path.clone(), no_env).unwrap();
 
         config.add_stack("edge", Path::new("/srv/edge")).unwrap();
-        assert!(config.check_stack_name_free("edge").is_err());
-        assert!(config.check_stack_name_free("fresh").is_ok());
         assert!(config.add_stack("edge", Path::new("/srv/other")).is_err());
         assert!(config.add_stack("rel", Path::new("relative")).is_err());
         assert!(config.add_stack("same", Path::new("/srv/edge")).is_err());
@@ -951,6 +949,15 @@ mod tests {
         assert_eq!(reloaded.stacks()["edge"], PathBuf::from("/srv/edge"));
         assert!(reloaded.remove_stack("edge").unwrap());
         assert!(!reloaded.remove_stack("edge").unwrap());
+    }
+
+    #[test]
+    fn check_stack_name_free_distinguishes_free_and_taken_names() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("c.toml"), no_env).unwrap();
+        config.add_stack("edge", Path::new("/srv/edge")).unwrap();
+        assert!(config.check_stack_name_free("edge").is_err());
+        assert!(config.check_stack_name_free("fresh").is_ok());
     }
 
     #[test]

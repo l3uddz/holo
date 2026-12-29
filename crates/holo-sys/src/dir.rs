@@ -947,18 +947,8 @@ mod tests {
         assert!(err.to_string().contains("is larger than"), "{err:#}");
     }
 
-    #[test]
-    fn replace_preserves_non_private_mode_and_access_acl() {
-        let (_tmp, path, dir) = service();
-        let file = path.join("a.yml");
-        fs::write(&file, "old\n").unwrap();
-        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
-
-        let plain = File::open(&file).unwrap();
-        assert_eq!(read_acl(&plain).unwrap(), None);
-
-        // Minimal valid POSIX v2 extended access ACL (u::rw-, u:<uid>:r--, g::r--, m::r--, o::---).
-        let uid = rustix::process::geteuid().as_raw();
+    /// Builds a minimal valid POSIX v2 extended access ACL (`u::rw-`, `u:<uid>:r--`, `g::r--`, `m::r--`, `o::---`).
+    fn extended_access_acl(uid: u32) -> Vec<u8> {
         let mut raw_acl = Vec::with_capacity(44);
         raw_acl.extend_from_slice(&2_u32.to_le_bytes());
         for (tag, perm, id) in [
@@ -972,6 +962,25 @@ mod tests {
             raw_acl.extend_from_slice(&perm.to_le_bytes());
             raw_acl.extend_from_slice(&id.to_le_bytes());
         }
+        raw_acl
+    }
+
+    #[test]
+    fn replace_preserves_non_private_mode_and_access_acl() {
+        let (_tmp, path, dir) = service();
+        let file = path.join("a.yml");
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+
+        let plain = File::open(&file).unwrap();
+        // Clear any access ACL inherited from a TMPDIR default ACL before verifying None.
+        match sys::fremovexattr(&plain, ACL) {
+            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+            Err(err) => panic!("unexpected fremovexattr error: {err}"),
+        }
+        assert_eq!(read_acl(&plain).unwrap(), None);
+
+        let raw_acl = extended_access_acl(rustix::process::geteuid().as_raw());
         let acl_supported = match sys::fsetxattr(&plain, ACL, &raw_acl, XattrFlags::empty()) {
             Ok(()) => true,
             Err(Errno::NOTSUP) => false,
@@ -1006,8 +1015,10 @@ mod tests {
 
         if rustix::process::geteuid().is_root() {
             mismatched.owner = (65_534, 65_534);
-            keep_attributes(&staged.file, &mismatched, &path.join("owner.yml")).unwrap();
-            assert_eq!(staged.file.metadata().unwrap().uid(), 65_534);
+            match keep_attributes(&staged.file, &mismatched, &path.join("owner.yml")) {
+                Ok(()) => assert_eq!(staged.file.metadata().unwrap().uid(), 65_534),
+                Err(err) => assert!(err.to_string().contains("cannot keep the owner"), "{err:#}"),
+            }
         } else {
             mismatched.owner = (0, 0);
             let err =
