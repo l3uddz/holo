@@ -177,6 +177,11 @@ impl Interrupt {
         self.state.cancelled.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn cancel_for_test(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         if self.cancelled() {
             return Err(Cancelled.into());
