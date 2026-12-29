@@ -95,9 +95,7 @@ pub(crate) fn note_restored_nocow_children(
 ) -> Result<()> {
     #[cfg(debug_assertions)]
     {
-        if verified_rel_dirs.is_empty()
-            || std::env::var_os("HOLO_TEST_BTRFS_NOCOW").is_none_or(|v| v.is_empty())
-        {
+        if std::env::var_os("HOLO_TEST_BTRFS_NOCOW").is_none_or(|v| v.is_empty()) {
             return Ok(());
         }
         for rel in verified_rel_dirs {
@@ -201,34 +199,9 @@ fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Resu
         tv_nsec: meta.mtime_nsec(),
     };
     let owner = map_owner_ids(meta.uid(), meta.gid(), remap);
-    if (owner.uid, owner.gid) != (meta.uid(), meta.gid()) {
-        let cap = if is_symlink {
-            None
-        } else {
-            xattr::read_xattr_value(path, "security.capability")?
-        };
-        at::chownat(
-            CWD,
-            path,
-            Some(Uid::from_raw(owner.uid)),
-            Some(Gid::from_raw(owner.gid)),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .with_context(|| format!("remap owner of {}", path.display()))?;
-        if !is_symlink {
-            let mode = Mode::from_raw_mode(meta.mode() & 0o7777);
-            at::chmodat(CWD, path, mode, AtFlags::empty())
-                .with_context(|| format!("restore mode of {}", path.display()))?;
-            if let Some(cap_bytes) = cap {
-                at::lsetxattr(path, "security.capability", &cap_bytes, XattrFlags::empty())
-                    .with_context(|| {
-                        format!("restore security.capability of {}", path.display())
-                    })?;
-            }
-        }
-        if !is_dir {
-            apply_times(path, atime, mtime)?;
-        }
+    let remapped = (owner.uid, owner.gid) != (meta.uid(), meta.gid());
+    if remapped {
+        remap_owner_preserving_metadata(path, &meta, owner, is_symlink)?;
     }
     if is_dir {
         dirs.push(SavedDirTimes {
@@ -236,8 +209,41 @@ fn remap_entry(path: &Path, remap: Remap, dirs: &mut Vec<SavedDirTimes>) -> Resu
             atime,
             mtime,
         });
+    } else if remapped {
+        apply_times(path, atime, mtime)?;
     }
     Ok(is_dir)
+}
+
+fn remap_owner_preserving_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    owner: Owner,
+    is_symlink: bool,
+) -> Result<()> {
+    let cap = if is_symlink {
+        None
+    } else {
+        xattr::read_xattr_value(path, "security.capability")?
+    };
+    at::chownat(
+        CWD,
+        path,
+        Some(Uid::from_raw(owner.uid)),
+        Some(Gid::from_raw(owner.gid)),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .with_context(|| format!("remap owner of {}", path.display()))?;
+    if !is_symlink {
+        let mode = Mode::from_raw_mode(meta.mode() & 0o7777);
+        at::chmodat(CWD, path, mode, AtFlags::empty())
+            .with_context(|| format!("restore mode of {}", path.display()))?;
+        if let Some(cap_bytes) = cap {
+            at::lsetxattr(path, "security.capability", &cap_bytes, XattrFlags::empty())
+                .with_context(|| format!("restore security.capability of {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn map_owner_ids(uid: u32, gid: u32, remap: Remap) -> Owner {
@@ -627,14 +633,15 @@ mod tests {
         set_dir_nocow(&prop_app.join("db")).unwrap();
 
         note_restored_nocow_children(&prop_app, &[]).unwrap();
-        note_restored_nocow_children(&prop_app, &[PathBuf::from("."), PathBuf::from("db")])
-            .unwrap();
-        for rel in ["top.db", "db/nested/child.db"] {
-            let f = fs::File::open(prop_app.join(rel)).unwrap();
-            assert!(
-                holo_sys::btrfs::has_nocow(f.as_fd()).unwrap(),
-                "{rel} should inherit +C"
-            );
-        }
+        // Passing only `db` must propagate under `db` without touching `top.db` at app_root.
+        note_restored_nocow_children(&prop_app, &[PathBuf::from("db")]).unwrap();
+        let top_before = fs::File::open(prop_app.join("top.db")).unwrap();
+        let child_after = fs::File::open(prop_app.join("db/nested/child.db")).unwrap();
+        assert!(!holo_sys::btrfs::has_nocow(top_before.as_fd()).unwrap());
+        assert!(holo_sys::btrfs::has_nocow(child_after.as_fd()).unwrap());
+
+        note_restored_nocow_children(&prop_app, &[PathBuf::from(".")]).unwrap();
+        let top_after = fs::File::open(prop_app.join("top.db")).unwrap();
+        assert!(holo_sys::btrfs::has_nocow(top_after.as_fd()).unwrap());
     }
 }

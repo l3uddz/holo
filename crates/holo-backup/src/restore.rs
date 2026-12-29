@@ -527,7 +527,7 @@ fn print_hint(config: &Config, hint: Option<Hint>) {
         }
         Some(Hint::Start(apps)) => {
             let (stacks, startable) = startable_stacks_and_apps(config, &apps);
-            if !stacks.is_empty() && !startable.is_empty() {
+            if !stacks.is_empty() {
                 note!(
                     "run `holo docker up {}` to start {}",
                     stacks.join(" "),
@@ -2195,17 +2195,25 @@ mod tests {
             ["a1".to_owned()].into_iter().collect()
         );
 
-        // Non-NotFound parent error in add_config_path.
+        // Non-NotFound parent error fails; NotFound parent continues to existing ancestors.
         let reg = root.join("reg-file");
         fs::write(&reg, "").unwrap();
         let mut paths = Vec::new();
         assert!(add_config_path(&mut paths, &reg.join("sub/config.toml")).is_err());
+        add_config_path(&mut paths, &root.join("missing-dir/sub/config.toml")).unwrap();
+        assert!(paths.contains(&root.join("missing-dir")), "{paths:?}");
 
+        assert_plan_space_boundaries(&cfg, &data, &other_data);
+        assert_plan_space_and_status_methods(&data);
+        assert_print_hints(&cfg);
+    }
+
+    fn assert_plan_space_boundaries(cfg: &Config, data: &Path, other_data: &Path) {
         let mk_app = |name: &str, bytes: u64| AppRestore {
             name: name.into(),
             snap_id: "s1".into(),
             bytes,
-            paths: Paths::new(&data, name, "20261220T030000Z"),
+            paths: Paths::new(data, name, "20261220T030000Z"),
             seed_eligible: false,
             nodes: None,
         };
@@ -2213,8 +2221,8 @@ mod tests {
             plan_space(
                 &[mk_app("a1", 100)],
                 SpaceCheckScope {
-                    data: &data,
-                    current: &cfg,
+                    data,
+                    current: cfg,
                     with_config: false,
                     on_btrfs: false,
                     free: 100,
@@ -2223,34 +2231,75 @@ mod tests {
             .unwrap(),
             SpacePlan::Fits
         );
-        // Boundary: a1 has live & bytes == free (not oversized), a2 has no live & bytes == free + 1 (oversized).
-        let sf = plan_space(
-            &[mk_app("a1", 100), mk_app("a2", 101)],
-            SpaceCheckScope {
-                data: &other_data,
-                current: &cfg,
-                with_config: false,
-                on_btrfs: false,
-                free: 100,
-            },
-        )
-        .unwrap();
-        match sf {
-            SpacePlan::Shortfall(s) => {
-                assert_eq!(
-                    (
-                        s.any_live,
-                        s.needs_config_first,
-                        s.oversized.len(),
-                        s.oversized[0].name.as_str()
-                    ),
-                    (true, true, 1, "a2")
-                );
+        for (target_data, apps, expect_cfg_first, expect_oversized) in [
+            (data, vec![mk_app("a1", 101)], false, &["a1"][..]),
+            (other_data, vec![mk_app("a1", 101)], true, &["a1"][..]),
+            (
+                data,
+                vec![mk_app("a1", 100), mk_app("a2", 101)],
+                true,
+                &["a2"][..],
+            ),
+        ] {
+            let sf = plan_space(
+                &apps,
+                SpaceCheckScope {
+                    data: target_data,
+                    current: cfg,
+                    with_config: false,
+                    on_btrfs: false,
+                    free: 100,
+                },
+            )
+            .unwrap();
+            match sf {
+                SpacePlan::Shortfall(s) => {
+                    let oversized_names: Vec<&str> =
+                        s.oversized.iter().map(|o| o.name.as_str()).collect();
+                    assert_eq!(
+                        (s.any_live, s.needs_config_first, oversized_names.as_slice()),
+                        (true, expect_cfg_first, expect_oversized)
+                    );
+                }
+                other => panic!("expected shortfall, got {other:?}"),
             }
-            other => panic!("expected shortfall, got {other:?}"),
         }
+    }
 
-        assert_print_hints(&cfg);
+    fn assert_plan_space_and_status_methods(data: &Path) {
+        let shortfall_plan = Plan {
+            config: None,
+            data: data.to_path_buf(),
+            apps: Vec::new(),
+            space: SpacePlan::Shortfall(SpaceShortfall {
+                needed: 200,
+                free: 50,
+                total_apps: 1,
+                any_live: false,
+                needs_config_first: false,
+                on_btrfs: false,
+                oversized: Vec::new(),
+            }),
+            skipped_failed: true,
+        };
+        assert!(shortfall_plan.check_space_apply().is_err());
+        assert!(shortfall_plan.check_space_dry_run().is_err());
+        assert_eq!(shortfall_plan.status(), ExitCode::FAILURE);
+
+        let deferred_plan = Plan {
+            space: SpacePlan::DeferredSingleApp {
+                app: "plex".into(),
+                needed: 200,
+                free: 50,
+            },
+            skipped_failed: false,
+            ..shortfall_plan
+        };
+        deferred_plan.check_space_apply().unwrap();
+        let (res, logs) = crate::test_support::capture_logs(|| deferred_plan.check_space_dry_run());
+        res.unwrap();
+        assert!(logs.contains("space unconfirmed for plex"), "{logs}");
+        assert_eq!(deferred_plan.status(), ExitCode::SUCCESS);
     }
 
     fn assert_print_hints(cfg: &Config) {
@@ -2284,9 +2333,23 @@ mod tests {
         let work_dir = crate::test_support::clean_tempdir();
         let root = work_dir.path().canonicalize().unwrap();
         let data = root.join("data");
+        let btrfs_root = root.join("btrfs-root");
         fs::create_dir_all(data.join("mounted")).unwrap();
         fs::create_dir_all(data.join("parent/child")).unwrap();
         fs::create_dir_all(data.join("btrfs-child")).unwrap();
+        fs::create_dir_all(data.join("ext4-only/sub")).unwrap();
+        fs::create_dir_all(&btrfs_root).unwrap();
+        fs::write(btrfs_root.join("reg"), b"x").unwrap();
+        let btrfs_state = root.join("btrfs-state");
+        fs::write(
+            &btrfs_state,
+            format!(
+                "root {}\nnonbtrfs {}\n",
+                btrfs_root.display(),
+                data.display()
+            ),
+        )
+        .unwrap();
         let mi = root.join("mountinfo");
         fs::write(
             &mi,
@@ -2294,10 +2357,12 @@ mod tests {
                 "10 1 0:40 / / rw - ext4 /dev/sda1 rw\n\
                  11 10 0:41 / {} rw - ext4 /dev/sda2 rw\n\
                  12 10 0:42 / {} rw - ext4 /dev/sda3 rw\n\
-                 13 10 0:43 / {} rw - btrfs /dev/sda4 rw\n",
+                 13 10 0:43 / {} rw - btrfs /dev/sda4 rw\n\
+                 14 10 0:44 / {} rw - ext4 /dev/sda5 rw\n",
                 data.join("mounted").display(),
                 data.join("parent/child").display(),
                 data.join("btrfs-child").display(),
+                data.join("ext4-only/sub").display(),
             ),
         )
         .unwrap();
@@ -2320,6 +2385,7 @@ mod tests {
             .env("PATH", &bin_root)
             .env("HOLO_TEST_ROOT", &root)
             .env("HOLO_TEST_MOUNTINFO", &mi)
+            .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
             .unwrap();
@@ -2343,8 +2409,7 @@ mod tests {
         fs::create_dir(&existing_wrap.wrap).unwrap();
         assert!(existing_wrap.check(&host).is_err());
 
-        assert!(has_btrfs_for_restore(&data));
-        assert!(!has_btrfs_for_restore(&root.join("other/missing")));
+        assert_has_btrfs_for_restore(&root, &data);
 
         let stack = root.join("stacks/media");
         fs::create_dir_all(stack.join("plex")).unwrap();
@@ -2377,6 +2442,19 @@ mod tests {
         };
         let resolved = resolve_restore_nocow(&cfg, &data, &[app], &interrupt).unwrap();
         assert_eq!(resolved.get("plex"), Some(&vec![PathBuf::from("db")]));
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_has_btrfs_for_restore(root: &Path, data: &Path) {
+        for (path, expected) in [
+            (data.to_path_buf(), true),
+            (root.join("btrfs-root/deep/missing"), true),
+            (root.join("btrfs-root/reg/child"), false),
+            (data.join("ext4-only"), false),
+            (root.join("other/missing"), false),
+        ] {
+            assert_eq!(has_btrfs_for_restore(&path), expected, "{}", path.display());
+        }
     }
 
     const FAKE_RESTORE_RESTIC: &str = r#"#!/bin/sh
@@ -2611,6 +2689,25 @@ exit 1
             run(&mk_args(true, true, Some(bak.join("repo"))), cfg).unwrap(),
             ExitCode::SUCCESS
         );
+        // Command errors returned by `run` must redact RESTIC_PASSWORD via `_archived_mask`.
+        let bad_data = bak.parent().unwrap().join("res-pw-file");
+        fs::write(&bad_data, "").unwrap();
+        let saved_archived = fs::read_to_string(cache.join("archived-config.toml")).unwrap();
+        fs::write(
+            cache.join("archived-config.toml"),
+            format!(
+                "hostname = \"nuc\"\ndata_dir = {:?}\nbackup_dir = {:?}\nuid = \"1000\"\ngid = \"1000\"\n",
+                bad_data.display().to_string(),
+                bak.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let secret_err = format!("{:#}", run(&mk_args(true, true, None), cfg).unwrap_err());
+        fs::write(cache.join("archived-config.toml"), saved_archived).unwrap();
+        assert!(
+            secret_err.contains("********-file") && !secret_err.contains("res-pw"),
+            "{secret_err}"
+        );
 
         let restic = Restic::prepare(cfg, cache, None, None).unwrap();
         let interrupt = Interrupt::new(cfg).unwrap();
@@ -2653,8 +2750,13 @@ exit 1
             from: Owner { uid: 999, gid: 999 },
             to: Owner::current(reloaded),
         };
+        assert_plan_build_config_and_remap_modes(
+            reloaded, restic, loaded, args_apps, remap, interrupt,
+        );
+
         let mut plan =
             Plan::build(args_apps, reloaded, restic, loaded, remap, Some(interrupt)).unwrap();
+        assert!(plan.config.is_none() && !plan.apps[0].seed_eligible);
         plan.check_space_apply().unwrap();
         plan.check_space_dry_run().unwrap();
         assert_eq!(plan.status(), ExitCode::SUCCESS);
@@ -2703,6 +2805,68 @@ exit 1
             load_verified_app_nodes(restic, reloaded, &loaded.target, "plex", "a1", None).is_err()
         );
         fs::remove_file(cache.join("bad-root")).unwrap();
+    }
+
+    fn assert_plan_build_config_and_remap_modes(
+        reloaded: &Config,
+        restic: &Restic,
+        loaded: &LoadedRun,
+        args_apps: &RestoreArgs,
+        remap: Remap,
+        interrupt: &Interrupt,
+    ) {
+        let full_args = RestoreArgs {
+            run: args_apps.run.clone(),
+            addresses: Vec::new(),
+            scope: Scope {
+                apps: false,
+                config: false,
+            },
+            source: Source {
+                remote: false,
+                host: None,
+                repo: None,
+            },
+            overwrite_config: true,
+            discard_old: false,
+            dry_run: true,
+        };
+        let (full_plan, remap_logs) = crate::test_support::capture_logs(|| {
+            Plan::build(&full_args, reloaded, restic, loaded, remap, Some(interrupt)).unwrap()
+        });
+        assert!(
+            full_plan.config.is_some()
+                && full_plan.apps.len() == 1
+                && !full_plan.apps[0].seed_eligible
+                && remap_logs.contains("remap UID 999 to "),
+            "{remap_logs}"
+        );
+
+        let same_owner = Remap {
+            from: remap.to,
+            to: remap.to,
+        };
+        let addr_args = RestoreArgs {
+            addresses: vec!["plex".into()],
+            ..full_args
+        };
+        let (addr_plan, same_logs) = crate::test_support::capture_logs(|| {
+            Plan::build(
+                &addr_args,
+                reloaded,
+                restic,
+                loaded,
+                same_owner,
+                Some(interrupt),
+            )
+            .unwrap()
+        });
+        assert!(
+            addr_plan.config.is_none()
+                && addr_plan.apps.len() == 1
+                && !same_logs.contains("remap UID "),
+            "{same_logs}"
+        );
     }
 
     fn verify_restore_context_execute(cfg: &Config, bak: &Path, data: &Path, cache: &Path) {
@@ -2783,6 +2947,52 @@ exit 1
                 && ops.contains(".plex.restore-T3")
                 && ops.contains(".plex.restore-T4"),
             "{ops}"
+        );
+
+        assert_resolve_app_nodes_and_no_delta_space(&ctx, data, cache);
+    }
+
+    fn assert_resolve_app_nodes_and_no_delta_space(
+        ctx: &RestoreContext<'_>,
+        data: &Path,
+        cache: &Path,
+    ) {
+        let mk_app = |time: &str, seed: bool| AppRestore {
+            name: "plex".into(),
+            snap_id: "a1".into(),
+            bytes: 100,
+            paths: Paths::new(data, "plex", time),
+            seed_eligible: seed,
+            nodes: None,
+        };
+        assert!(
+            ctx.resolve_app_nodes(&mut mk_app("R1", false), &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ctx.resolve_app_nodes(&mut mk_app("R2", true), &[])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            ctx.resolve_app_nodes(&mut mk_app("R3", false), &[PathBuf::from("db")])
+                .unwrap()
+                .is_some()
+        );
+
+        let no_delta_ctx = RestoreContext {
+            check_delta_space: false,
+            ..*ctx
+        };
+        assert_eq!(
+            no_delta_ctx.execute(vec![mk_app("T5", true)]).unwrap(),
+            vec!["plex".to_owned()]
+        );
+        let no_delta_payload = fs::read_to_string(cache.join("restore-payload.json")).unwrap();
+        assert!(
+            no_delta_payload.contains("\"check_delta_space\":false"),
+            "{no_delta_payload}"
         );
     }
 }

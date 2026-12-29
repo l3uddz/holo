@@ -219,4 +219,57 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn apply_labels_warns_only_when_supported_and_unsupported_apps_are_both_bound() {
+        let dir = crate::test_support::clean_tempdir();
+        let data = dir.path().canonicalize().unwrap();
+        let good_dir = data.join("plex");
+        let bad_dir = data.join(".bad");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::create_dir_all(&bad_dir).unwrap();
+
+        let make_svc = |binds: Vec<PathBuf>| ComposeService {
+            name: "svc".into(),
+            backup_labels: std::collections::BTreeMap::from([(
+                "holo.backup.skip".into(),
+                "true".into(),
+            )]),
+            nocow_label: None,
+            binds: binds
+                .into_iter()
+                .map(|source| holo_docker_core::view::Bind { source })
+                .collect(),
+            volumes: Vec::new(),
+            mounts: Vec::new(),
+        };
+
+        let mut both_apps = vec![
+            App::stub("plex", "media", good_dir.clone()),
+            App::stub(".bad", "media", bad_dir.clone()),
+        ];
+        let (res_both, logs_both) = crate::test_support::capture_logs(|| {
+            apply_labels(
+                &make_svc(vec![good_dir, bad_dir.clone()]),
+                "media",
+                &data,
+                &mut both_apps,
+            )
+        });
+        res_both.unwrap();
+        assert!(
+            logs_both.contains("ignoring backup labels of Compose service `svc`"),
+            "{logs_both}"
+        );
+
+        let mut bad_only = vec![App::stub(".bad", "media", bad_dir.clone())];
+        let (res_bad, logs_bad) = crate::test_support::capture_logs(|| {
+            apply_labels(&make_svc(vec![bad_dir]), "media", &data, &mut bad_only)
+        });
+        res_bad.unwrap();
+        assert!(
+            !logs_bad.contains("ignoring backup labels of Compose service `svc`"),
+            "must not warn when no supported app is bound: {logs_bad}"
+        );
+    }
 }

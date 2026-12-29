@@ -1216,7 +1216,7 @@ case "$cmd" in
       exit 0
     fi
     if [ -f "$XDG_CACHE_HOME/rewrote" ]; then
-      printf '[{"id":"snap-clean","original":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":12,"total_bytes_processed":34,"total_files_processed":2}},{"id":"stray-1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:alpha","stack:media","mode:stopped"]}]\n'
+      printf '[{"id":"decoy-time","hostname":"nuc","tags":["holo","run:20261221T030000Z","kind:app","app:beta","stack:media","mode:live"]},{"id":"decoy-host","hostname":"a-other","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"]},{"id":"decoy-app","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:other","stack:media","mode:live"]},{"id":"decoy-stack","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:other","mode:live"]},{"id":"snap-clean","original":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":12,"total_bytes_processed":34,"total_files_processed":2}},{"id":"stray-1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:alpha","stack:media","mode:stopped"]}]\n'
     else
       printf '[{"id":"snap-raced","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:beta","stack:media","mode:live"],"summary":{"data_added_packed":30,"total_bytes_processed":60,"total_files_processed":3}},{"id":"stray-1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:app","app:alpha","stack:media","mode:stopped"]}]\n'
     fi
@@ -1297,8 +1297,9 @@ exit 0
         let exe = std::env::current_exe().unwrap();
         let bin_dir = crate::test_support::exec_tempdir();
         let bin_root = bin_dir.path().canonicalize().unwrap();
-        let cache = bin_root.join("cache");
-        fs::create_dir_all(&cache).unwrap();
+        let cache_dir = crate::test_support::clean_tempdir();
+        let cache = cache_dir.path().canonicalize().unwrap();
+        let rt_dir = crate::test_support::clean_tempdir();
         crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_RUN_RESTIC);
         crate::test_support::write_exec_script(&bin_root.join("docker"), FAKE_RUN_DOCKER);
         crate::test_support::write_exec_script(&bin_root.join("btrfs"), FAKE_RUN_BTRFS);
@@ -1317,7 +1318,7 @@ exit 0
             .env_clear()
             .env("PATH", &bin_root)
             .env("XDG_CACHE_HOME", &cache)
-            .env("XDG_RUNTIME_DIR", bin_root.join("rt"))
+            .env("XDG_RUNTIME_DIR", rt_dir.path())
             .env("RESTIC_PASSWORD", "run-pw")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
@@ -1651,35 +1652,106 @@ exit 0
         );
         fs::remove_file(cache.join("forget-fail")).unwrap();
 
+        let helper_req = fs::read_to_string(cache.join("helper-req.json")).unwrap();
+        assert!(
+            helper_req.contains("\"snapshot_mode\":false"),
+            "{helper_req}"
+        );
+
+        let helper = Helper::prepare(runner.config, runner.interrupt).unwrap();
+        runner
+            .run_app_helper(
+                &helper,
+                alpha,
+                &alpha.source,
+                BackupMode::Snapshot,
+                "nuc",
+                &["holo".into()],
+                None,
+            )
+            .unwrap();
+        let snap_req = fs::read_to_string(cache.join("helper-req.json")).unwrap();
+        assert!(snap_req.contains("\"snapshot_mode\":true"), "{snap_req}");
+
         let log_path = cache.join("restic.log");
         let before_restart = fs::read_to_string(&log_path).unwrap_or_default();
         fs::write(cache.join("start-fail"), "").unwrap();
-        let helper = Helper::prepare(runner.config, runner.interrupt).unwrap();
         let stopped_runner = BackupRun {
             live: false,
             ..*runner
         };
-        let mut a2 = Archive::new(Kind::App, "alpha".into(), Some("media".into()), "stopped");
-        let mut warned = BTreeSet::new();
-        let restart_res = stopped_runner.backup_one_app(
-            &helper,
-            alpha,
-            BackupMode::Stopped,
-            None,
-            "20261220T030000Z",
-            "nuc",
-            &mut warned,
-            &mut a2,
-        );
+        let mut fail_manifest = make_manifest(runner.host.data());
+        let restart_res = stopped_runner.run_apps(std::slice::from_ref(alpha), &mut fail_manifest);
         fs::remove_file(cache.join("start-fail")).unwrap();
         fs::remove_file(cache.join("has-container")).unwrap();
         let after_restart = fs::read_to_string(&log_path).unwrap();
         let restart_ops = &after_restart[before_restart.len()..];
         assert!(
             restart_res.is_err()
+                && fail_manifest.archives.len() == 1
+                && fail_manifest.archives[0].status == Status::Failed
                 && restart_ops.contains("forget|snap-ok\n")
                 && restart_ops.contains("forget|stray-1\n"),
             "{restart_ops}"
         );
+
+        verify_cancelled_backup_one_app(runner, alpha);
+    }
+
+    fn verify_cancelled_backup_one_app(runner: &BackupRun<'_>, alpha: &App) {
+        let cancel_intr = Interrupt::new(runner.config).unwrap();
+        cancel_intr.cancel_for_test();
+        let cancel_helper = Helper::prepare(runner.config, &cancel_intr).unwrap();
+        let cancel_runner = BackupRun {
+            interrupt: &cancel_intr,
+            ..*runner
+        };
+
+        // Cancelled error in run_apps omits the archive from manifest; directly calling
+        // backup_one_app with a Cancelled error must leave archive.status unfailed (not Failed).
+        let mut cancel_manifest = make_manifest(runner.host.data());
+        assert!(
+            cancel_runner
+                .run_apps(std::slice::from_ref(alpha), &mut cancel_manifest)
+                .is_err()
+        );
+        assert!(cancel_manifest.archives.is_empty());
+
+        let mut warned = BTreeSet::new();
+        let mut cancelled_arch =
+            Archive::new(Kind::App, "alpha".into(), Some("media".into()), "live");
+        let cancelled_err = cancel_runner
+            .backup_one_app(
+                &cancel_helper,
+                alpha,
+                BackupMode::Live,
+                None,
+                "20261220T030000Z",
+                "nuc",
+                &mut warned,
+                &mut cancelled_arch,
+            )
+            .unwrap_err();
+        assert!(cancelled_err.is::<crate::signals::Cancelled>());
+        assert_eq!(cancelled_arch.status, Status::Complete);
+
+        // Non-Cancelled error while interrupted still records archive failure.
+        let bad_path_app = App::stub("bad:app", "media", runner.host.data().join("bad:app"));
+        let mut bad_arch = Archive::new(Kind::App, "bad:app".into(), Some("media".into()), "live");
+        assert!(
+            cancel_runner
+                .backup_one_app(
+                    &cancel_helper,
+                    &bad_path_app,
+                    BackupMode::Live,
+                    None,
+                    "20261220T030000Z",
+                    "nuc",
+                    &mut warned,
+                    &mut bad_arch,
+                )
+                .is_err()
+        );
+        assert_eq!(bad_arch.status, Status::Failed);
     }
 }

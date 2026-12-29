@@ -399,11 +399,11 @@ impl Interrupt {
                     if let Ok(guard) = lock.lock()
                         && !*guard
                     {
-                        let (guard, wait) = match cond.wait_timeout_while(guard, timeout, |d| !*d) {
+                        let (guard, _) = match cond.wait_timeout_while(guard, timeout, |d| !*d) {
                             Ok(res) => res,
                             Err(err) => err.into_inner(),
                         };
-                        if !*guard && wait.timed_out() {
+                        if !*guard {
                             timed_out.store(true, Ordering::Release);
                             cancel.cancel();
                         }
@@ -569,18 +569,15 @@ fn wait_for_restic_exit_with(
             break;
         }
         if last_retry.elapsed() >= retry_step && has_unsignaled_graceful(state, signaled) {
-            let before = signaled.len();
             cancel_helpers_with(
                 state,
                 HelperCancel::GracefulInt,
                 Some(signaled),
                 &mut send_sigint,
             );
-            if signaled.len() > before {
-                let now = Instant::now();
-                for name in signaled.iter() {
-                    tracked.entry(name.clone()).or_insert((now, false));
-                }
+            let now = Instant::now();
+            for name in signaled.iter() {
+                tracked.entry(name.clone()).or_insert((now, false));
             }
             last_retry = Instant::now();
         }
@@ -739,7 +736,7 @@ fn stopped_at_once(signal: i32, journal: &Path) {
     let stderr = std::io::stderr();
     let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
     let ready = poll(&mut fds, Some(&Timespec::default()))
-        .is_ok_and(|count| count > 0 && fds[0].revents().contains(PollFlags::OUT));
+        .is_ok_and(|_| fds[0].revents().contains(PollFlags::OUT));
     if ready {
         let _ = rustix::io::write(&stderr, line.as_bytes());
     }
@@ -1127,8 +1124,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
         let interrupt = Interrupt::with_signals(&config, &[SIGUSR1]).unwrap();
+        let handle = interrupt.signals.clone();
+        let state = Arc::clone(&interrupt.state);
         assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(false));
+        assert!(!state.dropping.load(Ordering::Acquire) && !handle.is_closed());
         drop(interrupt);
+        assert!(state.dropping.load(Ordering::Acquire) && handle.is_closed());
         assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(true));
     }
 
@@ -1158,38 +1159,87 @@ mod tests {
         assert_eq!(line.trim(), "ready");
     }
 
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn graceful_shutdown_signals_restic_before_terminating_bridges() {
-        use std::os::unix::process::ExitStatusExt as _;
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        use std::process::Stdio;
 
-        let mut restic = ready_sleeper_command("INT").spawn().unwrap();
-        wait_ready(&mut restic);
-        let mut bridge = ready_sleeper_command("TERM").spawn().unwrap();
-        wait_ready(&mut bridge);
+        let dir = crate::test_support::clean_tempdir();
+        let events_log = dir.path().join("shutdown-events.log");
+
+        // Trap SIGINT, log receipt, delay briefly (simulating lock release), log
+        // completion, and exit 0 so skipping `wait_for_restic_exit` SIGKILLs it
+        // and premature bridge termination shows up out of order in the event log.
+        let mut restic = ChildGuard(
+            Command::new("env")
+                .args([
+                    "--default-signal=INT",
+                    "sh",
+                    "-c",
+                    "trap 'printf \"restic-int\\n\" >> \"$EVENT_LOG\"; sleep 0.15; printf \"restic-done\\n\" >> \"$EVENT_LOG\"; exit 0' INT; echo ready; i=0; while [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done",
+                ])
+                .env("EVENT_LOG", &events_log)
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        wait_ready(&mut restic.0);
+        let mut bridge = ChildGuard(
+            Command::new("env")
+                .args([
+                    "--default-signal=TERM",
+                    "sh",
+                    "-c",
+                    "trap 'printf \"bridge-term\\n\" >> \"$EVENT_LOG\"; trap - TERM; kill -TERM $$' TERM; echo ready; i=0; while [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done",
+                ])
+                .env("EVENT_LOG", &events_log)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        wait_ready(&mut bridge.0);
         let state = Arc::new(State::default());
         state
             .host_restic
             .lock()
             .unwrap()
-            .insert(1, Pid::from_child(&restic));
+            .insert(1, Pid::from_child(&restic.0));
         state
             .bridges
             .lock()
             .unwrap()
-            .insert(1, Pid::from_child(&bridge));
+            .insert(1, Pid::from_child(&bridge.0));
 
         let wait_state = Arc::clone(&state);
         let reaper = std::thread::spawn(move || {
-            let status = wait_child_bounded(&mut restic, Duration::from_secs(3));
+            let status = wait_child_bounded(&mut restic.0, Duration::from_secs(3));
             wait_state.host_restic.lock().unwrap().remove(&1);
             status
         });
 
         graceful_shutdown(&[], &state, Duration::from_secs(2));
-        let bridge_status = wait_child_bounded(&mut bridge, Duration::from_secs(2));
+        let bridge_status = wait_child_bounded(&mut bridge.0, Duration::from_secs(2));
         let restic_status = reaper.join().unwrap();
-        assert_eq!(restic_status.signal(), Some(Signal::INT.as_raw()));
+        assert_eq!(restic_status.code(), Some(0));
         assert_eq!(bridge_status.signal(), Some(Signal::TERM.as_raw()));
+        let events: Vec<String> = std::fs::read_to_string(&events_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events, ["restic-int", "restic-done", "bridge-term"]);
     }
 
     #[test]
@@ -1200,24 +1250,45 @@ mod tests {
         let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
         let env = vec![("PATH".to_owned(), path_env)];
         let state = Arc::new(State::default());
+        let started = Instant::now();
         let trigger_state = Arc::clone(&state);
         let trigger = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
             trigger_state.dropping.store(true, Ordering::Release);
         });
-        let started = Instant::now();
         let ok = run_docker_kill(
             &env,
             &["--signal", "SIGINT", "holo-helper-stalled"],
             Some(&state),
             Duration::from_secs(5),
         );
+        let elapsed = started.elapsed();
         trigger.join().unwrap();
         assert!(!ok);
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "stalled docker kill waited {:?}",
-            started.elapsed()
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_secs(1),
+            "stalled docker kill waited {elapsed:?}"
+        );
+
+        // With an active helper present, `dropping` alone must NOT abort early.
+        state.children.lock().unwrap().insert(
+            "active-helper".to_owned(),
+            TrackedHelper {
+                pid: 1,
+                graceful: true,
+            },
+        );
+        let started_active = Instant::now();
+        assert!(!run_docker_kill(
+            &env,
+            &["--signal", "SIGINT", "holo-helper-stalled"],
+            Some(&state),
+            Duration::from_millis(140),
+        ));
+        assert!(
+            started_active.elapsed() >= Duration::from_millis(110),
+            "aborted despite active helper after {:?}",
+            started_active.elapsed()
         );
     }
 
@@ -1247,21 +1318,29 @@ mod tests {
         assert_eq!(calls, 1);
 
         // Keep helper alive past multiple `resignal_after` intervals to prove
-        // the follow-up SIGINT is sent exactly once (not repeated every tick).
+        // the follow-up SIGINT waits for `resignal_after` and fires exactly once.
+        let resignal_start = Instant::now();
+        let mut resignal_at = None;
         wait_for_restic_exit_with(
             &state,
             Duration::from_millis(220),
             Duration::from_millis(20),
-            Duration::from_millis(60),
+            Duration::from_millis(80),
             &mut signaled,
             |name| {
                 assert_eq!(name, "holo-helper-exec-race");
+                resignal_at = Some(resignal_start.elapsed());
                 calls += 1;
                 true
             },
         );
         assert_eq!(calls, 2);
+        assert!(
+            resignal_at.unwrap() >= Duration::from_millis(75),
+            "resignal fired early at {resignal_at:?}"
+        );
         assert!(has_active_graceful_restic(&state));
+        assert_graceful_int_helper_filtering();
 
         // Also confirm that when the follow-up SIGINT terminates the helper,
         // `wait_for_restic_exit_with` exits promptly (well before the 5 s grace deadline).
@@ -1289,6 +1368,47 @@ mod tests {
             "expected prompt exit after follow-up SIGINT cleared helper, took {:?}",
             started.elapsed()
         );
+    }
+
+    fn assert_graceful_int_helper_filtering() {
+        let filter_state = State::default();
+        {
+            let mut map = filter_state.children.lock().unwrap();
+            map.insert(
+                "non-graceful".into(),
+                TrackedHelper {
+                    pid: 1,
+                    graceful: false,
+                },
+            );
+            map.insert(
+                "already-signaled".into(),
+                TrackedHelper {
+                    pid: 2,
+                    graceful: true,
+                },
+            );
+            map.insert(
+                "fresh-graceful".into(),
+                TrackedHelper {
+                    pid: 3,
+                    graceful: true,
+                },
+            );
+        }
+        let mut filter_signaled = BTreeSet::from(["already-signaled".to_owned()]);
+        let mut picked = Vec::new();
+        cancel_helpers_with(
+            &filter_state,
+            HelperCancel::GracefulInt,
+            Some(&mut filter_signaled),
+            |name| {
+                picked.push(name.to_owned());
+                true
+            },
+        );
+        assert_eq!(picked, ["fresh-graceful"]);
+        assert!(!has_unsignaled_graceful(&filter_state, &filter_signaled));
     }
 
     #[test]
@@ -1501,10 +1621,11 @@ mod tests {
         assert!(gticket.wait(gchild).unwrap().success());
         assert!(!has_active_graceful_restic(&interrupt.state));
 
-        let mut bcmd = Command::new("true");
+        let mut bcmd = Command::new("/bin/sh");
+        bcmd.args(["-c", "exit 7"]);
         let (bchild, bticket) = interrupt.spawn_bridge(&mut bcmd).unwrap();
         assert_eq!(interrupt.state.bridges.lock().unwrap().len(), 1);
-        assert!(bticket.wait(bchild).unwrap().success());
+        assert_eq!(bticket.wait(bchild).unwrap().code(), Some(7));
         assert!(interrupt.state.bridges.lock().unwrap().is_empty());
     }
 
@@ -1569,10 +1690,17 @@ mod tests {
 
     #[test]
     fn wait_for_restic_exit_retries_unsignaled_and_docker_kill_reports_success() {
-        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-
-        // Late-arriving unsignaled graceful helper gets signaled on retry_step and cleared.
+        // Late-arriving unsignaled graceful helper waits for retry_step before being signaled.
         let state = Arc::new(State::default());
+        state.children.lock().unwrap().insert(
+            "non-graceful-only".to_owned(),
+            TrackedHelper {
+                pid: 111_110,
+                graceful: false,
+            },
+        );
+        let mut signaled = BTreeSet::new();
+        assert!(!has_unsignaled_graceful(&state, &signaled));
         state.children.lock().unwrap().insert(
             "late-helper".to_owned(),
             TrackedHelper {
@@ -1580,17 +1708,21 @@ mod tests {
                 graceful: true,
             },
         );
-        let mut signaled = BTreeSet::new();
         assert!(has_unsignaled_graceful(&state, &signaled));
         let clear = Arc::clone(&state);
+        let retry_start = Instant::now();
+        let mut first_elapsed = None;
         let mut seen = Vec::new();
         wait_for_restic_exit_with(
             &state,
             Duration::from_secs(2),
-            Duration::from_millis(25),
+            Duration::from_millis(80),
             Duration::from_millis(80),
             &mut signaled,
             |name| {
+                if first_elapsed.is_none() {
+                    first_elapsed = Some(retry_start.elapsed());
+                }
                 seen.push(name.to_owned());
                 if seen.len() == 2 {
                     clear.children.lock().unwrap().remove(name);
@@ -1599,9 +1731,18 @@ mod tests {
             },
         );
         assert_eq!(seen, ["late-helper", "late-helper"]);
+        assert!(
+            first_elapsed.unwrap() >= Duration::from_millis(75),
+            "retry fired early at {first_elapsed:?}"
+        );
         assert!(!has_unsignaled_graceful(&state, &signaled));
+        state.children.lock().unwrap().remove("non-graceful-only");
+        assert_fake_docker_cancel_and_force_kill(&state);
+    }
 
-        // Fake docker binary verifies run_docker_kill, cancel_helpers, and force_kill_helpers.
+    fn assert_fake_docker_cancel_and_force_kill(state: &State) {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
         let bin_dir = crate::test_support::exec_tempdir();
         let log_path = bin_dir.path().join("docker.log");
         let fake_docker = bin_dir.path().join("docker");
@@ -1620,25 +1761,31 @@ mod tests {
             None,
             Duration::from_secs(2)
         ));
-        let mut victim = Command::new("sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut victim = ChildGuard(
+            Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         state.children.lock().unwrap().insert(
             "c2".to_owned(),
             TrackedHelper {
-                pid: victim.id(),
+                pid: victim.0.id(),
                 graceful: false,
             },
         );
-        cancel_helpers(&env, &state, HelperCancel::ImmediateNonGraceful, None);
-        force_kill_helpers(&env, &state);
-        let killed = wait_child_bounded(&mut victim, Duration::from_secs(2));
+        cancel_helpers(&env, state, HelperCancel::ImmediateNonGraceful, None);
+        let after_cancel = std::fs::read_to_string(&log_path).unwrap();
+        assert!(after_cancel.contains("kill c2"), "{after_cancel}");
+        force_kill_helpers(&env, state);
+        let killed = wait_child_bounded(&mut victim.0, Duration::from_secs(2));
         assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()));
         let log = std::fs::read_to_string(&log_path).unwrap();
-        assert!(log.contains("kill --signal SIGINT c1"), "{log}");
-        assert!(log.contains("kill c2"), "{log}");
+        assert!(
+            log.contains("kill --signal SIGINT c1") && log.contains("kill c2"),
+            "{log}"
+        );
     }
 
     #[test]

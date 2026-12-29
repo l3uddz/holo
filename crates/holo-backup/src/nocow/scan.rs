@@ -517,8 +517,43 @@ mod tests {
             assert_eq!(report.status, ScanStatus::Ok);
             assert_eq!(report.boundary, Boundary::None);
             assert_eq!(report.leftover_stages, Vec::<String>::new());
-            assert_eq!(report.total_files, 1);
-            assert_eq!(report.total_bytes, 4);
+            assert_eq!((report.total_files, report.total_bytes), (1, 4));
+            assert_exec_parent_fallback_and_walk_short_circuit(&root, &db);
         });
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_exec_parent_fallback_and_walk_short_circuit(root: &Path, db: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let exec_parent = root.join("exec-only");
+        let exec_db = exec_parent.join("db");
+        fs::create_dir_all(&exec_db).unwrap();
+        let exec_meta = fs::symlink_metadata(&exec_db).unwrap();
+        let exec_fd = at::openat(rustix::fs::CWD, &exec_db, WALK_DIR_FLAGS, Mode::empty()).unwrap();
+        fs::set_permissions(&exec_parent, fs::Permissions::from_mode(0o111)).unwrap();
+        let parent_unreadable = fs::File::open(&exec_parent).is_err();
+        let fallback_res =
+            classify_boundary(exec_fd.as_fd(), &exec_db, &exec_parent, exec_meta.dev());
+        fs::set_permissions(&exec_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(parent_unreadable);
+        }
+        if parent_unreadable {
+            assert_eq!(fallback_res.unwrap(), Boundary::None);
+        }
+
+        let db_fd = at::openat(rustix::fs::CWD, db, WALK_DIR_FLAGS, Mode::empty()).unwrap();
+        let mut nested_mount = false;
+        let mut nested_subvol = true;
+        walk_boundaries(
+            db_fd.as_fd(),
+            db,
+            u64::MAX,
+            &mut nested_mount,
+            &mut nested_subvol,
+        )
+        .unwrap();
+        assert!(nested_mount);
     }
 }

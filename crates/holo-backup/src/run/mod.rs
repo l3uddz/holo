@@ -908,7 +908,7 @@ fn preview_local_space(config: &Config, password: &str, base: &Path) -> Result<b
         size(free),
         crate::restic::sanitize(config, None, password, &base.display().to_string())
     );
-    if minimum > 0 && free < minimum {
+    if free < minimum {
         warn!(
             "the run would be skipped: backup_dir has {} free, less than backup_min_free {}",
             size(free),
@@ -1162,24 +1162,38 @@ mod tests {
 if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
 cmd=""
 repo=""
+from_repo=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = "-r" ]; then repo="$a"; fi
+  if [ "$prev" = "--from-repo" ]; then from_repo="$a"; fi
   case "$a" in
     snapshots|dump|backup|tag|forget|prune|unlock|check|cache|cat|init|copy|list|ls) cmd="$a" ;;
   esac
   prev="$a"
 done
 case "$XDG_CACHE_HOME" in
-  /*) [ -d "$XDG_CACHE_HOME" ] && printf '%s|%s\n' "$cmd" "$repo" >> "$XDG_CACHE_HOME/restic.log" ;;
+  /*) [ -d "$XDG_CACHE_HOME" ] && printf '%s|%s|%s\n' "$cmd" "$repo" "$from_repo" >> "$XDG_CACHE_HOME/restic.log" ;;
 esac
 case "$cmd" in
-  cat) printf '{"version":2,"id":"repo-id-1"}\n'; exit 0 ;;
+  cat)
+    if [ -f "$XDG_CACHE_HOME/cat-missing" ]; then exit 10; fi
+    printf '{"version":2,"id":"repo-id-1"}\n'
+    exit 0
+    ;;
   ls)
     printf '{"message_type":"node","path":"/apps/plex","type":"dir"}\n{"message_type":"node","path":"/apps/plex/db","type":"file","size":10}\n'
     exit 0
     ;;
-  init|unlock|forget|prune|check|cache|copy|list) exit 0 ;;
+  init|unlock|forget|prune|cache|list) exit 0 ;;
+  check)
+    if [ -f "$XDG_CACHE_HOME/fail-check" ]; then printf 'check boom\n' >&2; exit 1; fi
+    exit 0
+    ;;
+  copy)
+    if [ -f "$XDG_CACHE_HOME/fail-copy" ]; then printf 'copy boom\n' >&2; exit 1; fi
+    exit 0
+    ;;
   backup)
     printf '{"message_type":"summary","snapshot_id":"cfg-p","data_added_packed":10,"total_bytes_processed":20}\n'
     exit 0
@@ -1190,10 +1204,24 @@ case "$cmd" in
     ;;
   snapshots)
     if [ -f "$XDG_CACHE_HOME/empty-snaps" ]; then printf '[]\n'; exit 0; fi
-    printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:10","modes:live"]},{"id":"a1","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:app","app:plex","stack:media","mode:live"]},{"id":"o1","hostname":"other","tags":["holo","run:20261218T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
+    if [ -f "$XDG_CACHE_HOME/fail-copy" ]; then
+      case "$repo" in rclone:*) printf '[]\n'; exit 0 ;; esac
+    fi
+    printf '[{"id":"c1","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:10","modes:live"]},{"id":"a1","hostname":"nuc","tags":["holo","run:20261219T030000Z","kind:app","app:plex","stack:media","mode:live"]},{"id":"o1","hostname":"other","tags":["holo","run:20261218T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]},{"id":"o2","hostname":"other","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:0","complete_apps:0","bytes:0","modes:none"]}]\n'
     exit 0
     ;;
   dump)
+    if [ -f "$XDG_CACHE_HOME/fail-dump" ]; then printf 'dump boom\n' >&2; exit 1; fi
+    case " $* " in
+      *" o1 "*)
+        printf 'format = 2\nversion = "0.32.0"\ntime = "20261218T030000Z"\nhost = "other"\ndata_dir = "/opt"\ndefault_stacks_dir = false\nuid = 1000\ngid = 1000\n[[archives]]\nkind = "config"\nname = "holo"\nmode = "live"\nsnapshot_id = "o1"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = "complete"\n'
+        exit 0
+        ;;
+      *" o2 "*)
+        printf 'format = 2\nversion = "0.32.0"\ntime = "20261220T030000Z"\nhost = "other"\ndata_dir = "/opt"\ndefault_stacks_dir = false\nuid = 1000\ngid = 1000\n[[archives]]\nkind = "config"\nname = "holo"\nmode = "live"\nsnapshot_id = "o2"\nsize = 0\nbytes_read = 0\nfiles = 0\nrules = []\nskipped = []\nstatus = "complete"\n'
+        exit 0
+        ;;
+    esac
     /bin/cat "$XDG_CACHE_HOME/prior-manifest.toml"
     exit 0
     ;;
@@ -1296,6 +1324,7 @@ exit 1
         let cfg = Config::load_from(cfg_path, |_| None).unwrap();
 
         verify_dry_run_and_missing_config(&cfg, &bak, &cache);
+        verify_run_mod_edge_paths(root, &cfg, &bak, &data, &stack, &cache);
         verify_create_backup_and_scheduled_verify(&cfg, &bak, &cache);
     }
 
@@ -1321,12 +1350,30 @@ exit 1
         let restic = Restic::prepare(cfg, cache, None, None).unwrap();
         let target = RepoTarget::Local(bak.join("repo"));
         let groups = read_local_groups_if_present(&restic, cfg, &target, None).unwrap();
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), 3);
 
         let prior = prior_host_state(&restic, cfg, &target, &groups, "nuc", None).unwrap();
         assert_eq!(
             (prior.run.as_deref(), prior.stacks, prior.apps),
             (Some("20261219T030000Z"), true, vec!["plex".to_owned()])
+        );
+
+        // verified_newest_complete_run skips other hosts and incomplete runs.
+        let other_complete = groups.iter().find(|g| g.host == "other").unwrap().clone();
+        let nuc_complete = groups.iter().find(|g| g.host == "nuc").unwrap().clone();
+        let nuc_incomplete = GroupedRun {
+            config: None,
+            config_tags: None,
+            ..nuc_complete.clone()
+        };
+        let ordered = [other_complete, nuc_incomplete, nuc_complete];
+        let (picked, _) =
+            verified_newest_complete_run(&restic, cfg, &target, &ordered, "nuc", None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            (picked.host.as_str(), picked.time.as_str()),
+            ("nuc", "20261219T030000Z")
         );
 
         // Missing config file triggers missing_config_message on both local and remote cached state.
@@ -1364,6 +1411,302 @@ exit 1
     }
 
     #[cfg(debug_assertions)]
+    fn verify_run_mod_edge_paths(
+        root: &Path,
+        cfg: &Config,
+        bak: &Path,
+        data: &Path,
+        stack: &Path,
+        cache: &Path,
+    ) {
+        let restic = Restic::prepare(cfg, cache, None, None).unwrap();
+        let interrupt = Interrupt::new(cfg).unwrap();
+        let target = RepoTarget::Local(bak.join("repo"));
+        let args = CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: true,
+            dry_run: false,
+            scheduled: false,
+        };
+        let req = Create {
+            config: cfg,
+            version: "0.32.0",
+            args: &args,
+        };
+
+        // prepare skips recovery on dry_run and recovers on live; recover_pending_stops matches.
+        let journal = stops::journal(cfg);
+        let valid_journal = "app = \"plex\"\nids = [\"0123456789ab\"]\n";
+        assert!(req.recover_pending_stops(&interrupt).unwrap().is_none());
+        fs::write(&journal, valid_journal).unwrap();
+        prepare(cfg, "mod-pw", true).unwrap();
+        assert!(
+            journal.exists(),
+            "dry-run prepare must leave backup-stopped"
+        );
+        let lock = req.recover_pending_stops(&interrupt).unwrap();
+        assert!(lock.is_some() && !journal.exists());
+        drop(lock);
+        fs::write(&journal, valid_journal).unwrap();
+        prepare(cfg, "mod-pw", false).unwrap();
+        assert!(
+            !journal.exists(),
+            "live prepare must recover backup-stopped"
+        );
+
+        // check_missing_config returns local groups when config exists and errors when missing.
+        let groups = req
+            .check_missing_config(&restic, &target, "nuc", &interrupt)
+            .unwrap();
+        assert_eq!(groups.len(), 3);
+        let missing_cfg = Config::load_from(bak.join("no-such-config.toml"), |_| None).unwrap();
+        let missing_req = Create {
+            config: &missing_cfg,
+            version: "0.32.0",
+            args: &args,
+        };
+        assert!(
+            missing_req
+                .check_missing_config(&restic, &target, "nuc", &interrupt)
+                .is_err()
+        );
+
+        // preview_apps with empty slice must not emit snapshot/live mode notes.
+        let host = Host::read(data).unwrap();
+        let ((), empty_app_logs) = crate::test_support::capture_logs(|| {
+            preview_apps(cfg, "mod-pw", &[], &host, false).unwrap();
+        });
+        assert!(empty_app_logs.is_empty(), "{empty_app_logs}");
+
+        verify_load_plan_and_preview_missing_guards(
+            root, cfg, &restic, &target, &groups, data, stack, cache, &interrupt,
+        );
+        verify_prepare_target_repo_alignment(root, cfg, &restic, &target, cache, &interrupt);
+    }
+
+    #[cfg(debug_assertions)]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_load_plan_and_preview_missing_guards(
+        root: &Path,
+        cfg: &Config,
+        restic: &Restic,
+        target: &RepoTarget,
+        groups: &[GroupedRun],
+        data: &Path,
+        stack: &Path,
+        cache: &Path,
+        interrupt: &Interrupt,
+    ) {
+        let fresh_bak = root.join("fresh-bak");
+        let fresh_cfg_dir = root.join("fresh-cfg");
+        fs::create_dir_all(&fresh_cfg_dir).unwrap();
+        let fresh_cfg_path = fresh_cfg_dir.join("config.toml");
+        fs::write(
+            &fresh_cfg_path,
+            format!(
+                "hostname = \"nuc\"\ndata_dir = {:?}\nbackup_dir = {:?}\nbackup_keep_local = 1\n[stacks]\nmedia = {:?}\n",
+                data.display().to_string(),
+                fresh_bak.display().to_string(),
+                stack.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let fresh_cfg = Config::load_from(fresh_cfg_path, |_| None).unwrap();
+        let args = CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: true,
+            dry_run: false,
+            scheduled: false,
+        };
+        let req = Create {
+            config: &fresh_cfg,
+            version: "0.32.0",
+            args: &args,
+        };
+
+        // Partial missing (`apps=[plex], missing=[ghost]`) with failing dump must skip prior_host_state
+        // and create absent `fresh_bak`.
+        fs::create_dir_all(stack.join("ghost")).unwrap();
+        fs::write(stack.join("ghost/compose.yml"), "services: {}\n").unwrap();
+        fs::write(
+            cache.join("compose.json"),
+            format!(
+                "{{\"services\":{{\"plex\":{{\"volumes\":[{{\"type\":\"bind\",\"source\":\"{}\",\"target\":\"/config\"}}]}},\"ghost\":{{\"volumes\":[{{\"type\":\"bind\",\"source\":\"{}\",\"target\":\"/config\"}}]}}}}}}\n",
+                data.join("plex").display(),
+                data.join("ghost").display(),
+            ),
+        )
+        .unwrap();
+        fs::write(cache.join("fail-dump"), "").unwrap();
+        let (host, _, _, _, resolved) = req
+            .load_and_verify_plan(restic, target, groups, interrupt)
+            .unwrap();
+        assert!(fresh_bak.is_dir() && resolved.apps.len() == 1 && resolved.missing.len() == 1);
+
+        let plan = Plan::load(cfg, "mod-pw", host.data(), &[], &[]).unwrap();
+        let (pcode, plogs) = crate::test_support::capture_logs(|| {
+            preview(
+                restic,
+                cfg,
+                "0.32.0",
+                "mod-pw",
+                target,
+                Some(&fresh_bak),
+                groups,
+                plan,
+                &host,
+                true,
+            )
+            .unwrap()
+        });
+        assert!(
+            pcode == ExitCode::SUCCESS
+                && plogs.contains("plex (live):")
+                && !plogs.contains("the run would fail:"),
+            "{plogs}"
+        );
+        fs::remove_file(cache.join("fail-dump")).unwrap();
+        fs::remove_dir_all(stack.join("ghost")).unwrap();
+        fs::write(
+            cache.join("compose.json"),
+            format!(
+                "{{\"services\":{{\"plex\":{{\"volumes\":[{{\"type\":\"bind\",\"source\":\"{}\",\"target\":\"/config\"}}]}}}}}}\n",
+                data.join("plex").display(),
+            ),
+        )
+        .unwrap();
+
+        assert_all_missing_rejects_in_plan_and_preview(
+            root, cfg, &req, restic, target, &fresh_bak, groups, &host, data, interrupt,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[allow(clippy::too_many_arguments)]
+    fn assert_all_missing_rejects_in_plan_and_preview(
+        root: &Path,
+        cfg: &Config,
+        req: &Create<'_>,
+        restic: &Restic,
+        target: &RepoTarget,
+        fresh_bak: &Path,
+        groups: &[GroupedRun],
+        host: &Host,
+        data: &Path,
+        interrupt: &Interrupt,
+    ) {
+        let moved = root.join("plex-moved");
+        fs::rename(data.join("plex"), &moved).unwrap();
+        let err = req
+            .load_and_verify_plan(restic, target, groups, interrupt)
+            .err()
+            .expect("empty data_dir with prior app data must fail");
+        assert!(
+            err.to_string().contains("no app has a data folder"),
+            "{err:#}"
+        );
+        let empty_plan = Plan::load(cfg, "mod-pw", host.data(), &[], &[]).unwrap();
+        let (_, empty_logs) = crate::test_support::capture_logs(|| {
+            preview(
+                restic,
+                cfg,
+                "0.32.0",
+                "mod-pw",
+                target,
+                Some(fresh_bak),
+                groups,
+                empty_plan,
+                host,
+                true,
+            )
+            .unwrap()
+        });
+        fs::rename(&moved, data.join("plex")).unwrap();
+        assert!(
+            empty_logs.contains("the run would fail:") && !empty_logs.contains("would remove run"),
+            "{empty_logs}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_prepare_target_repo_alignment(
+        root: &Path,
+        cfg: &Config,
+        restic: &Restic,
+        existing_local: &RepoTarget,
+        cache: &Path,
+        interrupt: &Interrupt,
+    ) {
+        let args = CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: true,
+            dry_run: false,
+            scheduled: false,
+        };
+        let req = Create {
+            config: cfg,
+            version: "0.32.0",
+            args: &args,
+        };
+        let existing = req
+            .prepare_target_repo(restic, existing_local, "nuc", "20261221T030000Z", interrupt)
+            .unwrap();
+        assert_eq!(existing.len(), 3);
+
+        let with_remote_cfg = Config::load_from(root.join("align.toml"), |k| match k {
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".into()),
+            "HOLO_HOSTNAME" => Some("nuc".into()),
+            _ => None,
+        })
+        .unwrap();
+        let align_req = Create {
+            config: &with_remote_cfg,
+            version: "0.32.0",
+            args: &args,
+        };
+        let log_path = cache.join("restic.log");
+
+        // Fresh local repo with backup_remote aligns chunker params from remote.
+        let new_local = RepoTarget::Local(root.join("uninit-local/repo"));
+        let before_local = fs::read_to_string(&log_path).unwrap_or_default();
+        align_req
+            .prepare_target_repo(restic, &new_local, "nuc", "20261221T030000Z", interrupt)
+            .unwrap();
+        let local_log = &fs::read_to_string(&log_path).unwrap()[before_local.len()..];
+        assert!(
+            local_log.contains(&format!(
+                "init|{}|rclone:r2:bucket/nuc/repo",
+                new_local.restic_arg()
+            )),
+            "{local_log}"
+        );
+
+        // Fresh remote repo does NOT pass --from-repository to init.
+        let remote = RepoTarget::Remote {
+            url: "rclone:r2:bucket/nuc/repo".into(),
+            rclone_path: "r2:bucket/nuc/repo".into(),
+        };
+        let before_remote = fs::read_to_string(&log_path).unwrap_or_default();
+        fs::write(cache.join("cat-missing"), "").unwrap();
+        align_req
+            .prepare_target_repo(restic, &remote, "nuc", "20261221T030000Z", interrupt)
+            .unwrap();
+        fs::remove_file(cache.join("cat-missing")).unwrap();
+        let remote_log = &fs::read_to_string(&log_path).unwrap()[before_remote.len()..];
+        let remote_cats = remote_log
+            .lines()
+            .filter(|line| line.starts_with("cat|"))
+            .count();
+        assert!(
+            remote_log.contains("init|rclone:r2:bucket/nuc/repo|\n") && remote_cats == 1,
+            "{remote_log}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
     fn verify_create_backup_and_scheduled_verify(cfg: &Config, bak: &Path, cache: &Path) {
         let log_path = cache.join("restic.log");
         let before = fs::read_to_string(&log_path).unwrap_or_default();
@@ -1391,7 +1734,7 @@ exit 1
             "{added}"
         );
 
-        // Remote-only backup completion saves host healthy state.
+        // Remote-only backup completion saves host healthy state including stacks flag.
         let remote_cfg = Config::load_from(bak.join("rem.toml"), |k| match k {
             "HOLO_DATA_DIR" => Some(cfg.data_dir().display().to_string()),
             "HOLO_BACKUP_KEEP_LOCAL" => Some("0".into()),
@@ -1412,6 +1755,12 @@ exit 1
             args: &sched_args,
         };
         let mut manifest = Manifest::new(&remote_cfg, "0.32.0", "20261221T030000Z".into()).unwrap();
+        manifest.stacks.push(manifest::Stack {
+            name: "media".into(),
+            path: PathBuf::from("/stacks/media"),
+            relative: None,
+            labels_unread: false,
+        });
         manifest.archives.push(Archive::new(
             Kind::App,
             "plex".into(),
@@ -1430,8 +1779,207 @@ exit 1
         );
         let saved = state::read_host(&remote_cfg, "nuc");
         assert_eq!(
-            (saved.run.as_deref(), saved.apps),
-            (Some("20261221T030000Z"), vec!["plex".to_owned()])
+            (saved.run.as_deref(), saved.stacks, saved.apps),
+            (Some("20261221T030000Z"), true, vec!["plex".to_owned()])
+        );
+
+        verify_finish_backup_outcome_matrix(cfg, bak, cache, &restic, &sched_args);
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_finish_backup_outcome_matrix(
+        cfg: &Config,
+        bak: &Path,
+        cache: &Path,
+        restic: &Restic,
+        sched_args: &CreateArgs,
+    ) {
+        let log_path = cache.join("restic.log");
+        let local_target = RepoTarget::Local(bak.join("repo"));
+        let mk_outcome = |time: &str, app_failed: bool| {
+            let mut m = Manifest::new(cfg, "0.32.0", time.into()).unwrap();
+            m.archives.push(Archive::new(
+                Kind::App,
+                "plex".into(),
+                Some("media".into()),
+                "live",
+            ));
+            Ok(backup_run::RunOutcome {
+                manifest: m,
+                app_failed,
+                had_failed_or_rewritten: app_failed,
+            })
+        };
+
+        // 1. Local healthy outcome does NOT save remote host state and skips check when unscheduled.
+        let unsched_args = CreateArgs {
+            addresses: Vec::new(),
+            exclude: Vec::new(),
+            live: true,
+            dry_run: false,
+            scheduled: false,
+        };
+        let local_cfg_dir = bak.join("local-only-cfg");
+        fs::create_dir_all(&local_cfg_dir).unwrap();
+        let local_cfg = Config::load_from(local_cfg_dir.join("config.toml"), |k| match k {
+            "HOLO_DATA_DIR" => Some(cfg.data_dir().display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_VERIFY_DAYS" => Some("1".into()),
+            "HOLO_HOSTNAME" => Some("nuc".into()),
+            _ => None,
+        })
+        .unwrap();
+        let interrupt = Interrupt::new(&local_cfg).unwrap();
+        let before_unsched = fs::read_to_string(&log_path).unwrap_or_default();
+        assert_eq!(
+            Create {
+                config: &local_cfg,
+                version: "0.32.0",
+                args: &unsched_args,
+            }
+            .finish_backup_outcome(
+                &local_target,
+                restic,
+                Some(bak),
+                false,
+                mk_outcome("20261222T030000Z", false),
+                &interrupt,
+                None,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(state::read_host(&local_cfg, "nuc").run.is_none());
+        let unsched_added = &fs::read_to_string(&log_path).unwrap()[before_unsched.len()..];
+        assert!(!unsched_added.contains("check|"), "{unsched_added}");
+
+        // 2. Scheduled verify failure flips `failed` from false to true (`|=`).
+        fs::write(cache.join("fail-check"), "").unwrap();
+        let sched_code = Create {
+            config: &local_cfg,
+            version: "0.32.0",
+            args: sched_args,
+        }
+        .finish_backup_outcome(
+            &local_target,
+            restic,
+            Some(bak),
+            false,
+            mk_outcome("20261223T030000Z", false),
+            &interrupt,
+            None,
+        )
+        .unwrap();
+        fs::remove_file(cache.join("fail-check")).unwrap();
+        assert_eq!(sched_code, ExitCode::FAILURE);
+
+        assert_finish_backup_failure_and_cancel_paths(
+            cfg,
+            &local_cfg,
+            bak,
+            cache,
+            restic,
+            &local_target,
+            &unsched_args,
+            &interrupt,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[allow(clippy::too_many_arguments)]
+    fn assert_finish_backup_failure_and_cancel_paths(
+        cfg: &Config,
+        local_cfg: &Config,
+        bak: &Path,
+        cache: &Path,
+        restic: &Restic,
+        local_target: &RepoTarget,
+        unsched_args: &CreateArgs,
+        interrupt: &Interrupt,
+    ) {
+        let mk_outcome = |time: &str, app_failed: bool| {
+            let mut m = Manifest::new(cfg, "0.32.0", time.into()).unwrap();
+            m.archives.push(Archive::new(
+                Kind::App,
+                "plex".into(),
+                Some("media".into()),
+                "live",
+            ));
+            Ok(backup_run::RunOutcome {
+                manifest: m,
+                app_failed,
+                had_failed_or_rewritten: app_failed,
+            })
+        };
+
+        assert_eq!(
+            Create {
+                config: local_cfg,
+                version: "0.32.0",
+                args: unsched_args,
+            }
+            .finish_backup_outcome(
+                local_target,
+                restic,
+                Some(bak),
+                false,
+                mk_outcome("20261224T030000Z", true),
+                interrupt,
+                None,
+            )
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+
+        let local_with_remote = Config::load_from(bak.join("local-remote.toml"), |k| match k {
+            "HOLO_DATA_DIR" => Some(cfg.data_dir().display().to_string()),
+            "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
+            "HOLO_BACKUP_REMOTE" => Some("r2:bucket".into()),
+            "HOLO_HOSTNAME" => Some("nuc".into()),
+            _ => None,
+        })
+        .unwrap();
+        fs::write(cache.join("fail-copy"), "").unwrap();
+        let maint_code = Create {
+            config: &local_with_remote,
+            version: "0.32.0",
+            args: unsched_args,
+        }
+        .finish_backup_outcome(
+            local_target,
+            restic,
+            Some(bak),
+            false,
+            mk_outcome("20261225T030000Z", false),
+            interrupt,
+            None,
+        )
+        .unwrap();
+        fs::remove_file(cache.join("fail-copy")).unwrap();
+        assert_eq!(maint_code, ExitCode::FAILURE);
+
+        let cancelled = Interrupt::new(&local_with_remote).unwrap();
+        cancelled.cancel_for_test();
+        let cancel_err = Create {
+            config: &local_with_remote,
+            version: "0.32.0",
+            args: unsched_args,
+        }
+        .finish_backup_outcome(
+            local_target,
+            restic,
+            Some(bak),
+            false,
+            mk_outcome("20261226T030000Z", false),
+            &cancelled,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            cancel_err
+                .downcast_ref::<crate::signals::Interrupted>()
+                .unwrap()
+                .after_backup()
         );
     }
 }

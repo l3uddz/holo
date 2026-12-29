@@ -1002,6 +1002,65 @@ mod tests {
         let bad_root = root.join("not-a-dir");
         fs::write(&bad_root, b"x").unwrap();
         assert!(ensure_private_old_root(&bad_root).is_err());
+        let enotdir_err = ensure_private_old_root(&bad_root.join("child"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            enotdir_err.contains("inspect") && !enotdir_err.contains("create"),
+            "{enotdir_err}"
+        );
+
+        assert_apply_entry_meta_and_parent_fallback(root);
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_apply_entry_meta_and_parent_fallback(root: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Test open_validated_live fallback when parent dir is execute-only (0o111).
+        let exec_parent = root.join("exec-only");
+        let exec_live = exec_parent.join("live");
+        fs::create_dir_all(&exec_live).unwrap();
+        fs::set_permissions(&exec_parent, fs::Permissions::from_mode(0o111)).unwrap();
+        let parent_unreadable = File::open(&exec_parent).is_err();
+        let validated = open_validated_live(&exec_live, &exec_live);
+        fs::set_permissions(&exec_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        if parent_unreadable {
+            assert!(
+                validated.is_ok(),
+                "fallback st_dev check should succeed: {validated:?}"
+            );
+        }
+
+        // Test apply_entry_meta chownat and non-symlink xattr error paths when non-root.
+        let file = root.join("meta-file");
+        fs::write(&file, b"m").unwrap();
+        let cur = fs::symlink_metadata(&file).unwrap();
+        let now_ts = timespec_of(cur.mtime(), cur.mtime_nsec());
+        if rustix::process::geteuid().as_raw() != 0 {
+            let wrong_uid = EntryMeta {
+                uid: cur.uid().saturating_add(1),
+                gid: cur.gid(),
+                mode: Mode::from_raw_mode(0o600),
+                is_symlink: false,
+                atime: now_ts,
+                mtime: now_ts,
+                xattrs: &[],
+            };
+            assert!(apply_entry_meta(&file, &wrong_uid).is_err());
+
+            let priv_xattr = [(OsString::from("trusted.holo_test"), b"v".to_vec())];
+            let with_xattr = EntryMeta {
+                uid: cur.uid(),
+                gid: cur.gid(),
+                mode: Mode::from_raw_mode(0o600),
+                is_symlink: false,
+                atime: now_ts,
+                mtime: now_ts,
+                xattrs: &priv_xattr,
+            };
+            assert!(apply_entry_meta(&file, &with_xattr).is_err());
+        }
     }
 
     #[cfg(debug_assertions)]

@@ -335,14 +335,17 @@ fn load_state_file(path: &Path) -> Result<Option<StateFile>> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "not a regular file");
     ensure!(meta.len() <= STATE_LIMIT, "file is larger than 1 MiB");
+    Ok(Some(read_bounded_state(file)?))
+}
+
+fn read_bounded_state(reader: impl std::io::Read) -> Result<StateFile> {
     let mut text = String::new();
-    file.take(STATE_LIMIT + 1).read_to_string(&mut text)?;
+    reader.take(STATE_LIMIT + 1).read_to_string(&mut text)?;
     ensure!(
         text.len() as u64 <= STATE_LIMIT,
         "file is larger than 1 MiB"
     );
-    let parsed: StateFile = toml::from_str(&text).context("invalid TOML")?;
-    Ok(Some(parsed))
+    toml::from_str(&text).context("invalid TOML")
 }
 
 fn write_state(path: &Path, state: &StateFile) -> Result<()> {
@@ -576,12 +579,20 @@ mod tests {
         assert!(collides_with_config(&config, &sibling));
         assert!(check_state_path(&config).is_err());
 
-        // Missing config file named `backup-state.toml` still collides by name.
+        // Missing config file named `backup-state.toml` collides even against a different target path.
         let missing_cfg =
             Config::load_from(dir.path().join("sub").join("backup-state.toml"), |_| None).unwrap();
         assert!(collides_with_config(
             &missing_cfg,
-            &state_path(&missing_cfg)
+            &dir.path().join("other.toml")
+        ));
+        // A regular config.toml collides when target points at the exact config path itself.
+        let missing_regular =
+            Config::load_from(dir.path().join("missing-dir").join("config.toml"), |_| None)
+                .unwrap();
+        assert!(collides_with_config(
+            &missing_regular,
+            missing_regular.path()
         ));
     }
 
@@ -656,14 +667,25 @@ mod tests {
         let loaded = load_state_file(&path).unwrap().unwrap();
         assert!(loaded.local_prune_pending);
 
-        // Exact 1 MiB file loads cleanly; 1 MiB + 1 byte is rejected.
+        // Exact 1 MiB TOML whose final byte closes a string catches `STATE_LIMIT - 1` truncation;
+        // 1 MiB + 1 byte fed via read_bounded_state catches `STATE_LIMIT * 1` over-read suppression.
         let expected_one_mib: usize = 1024 * 1024;
+        let tail = "\n[hosts.nuc]\nrun = \"20261220T030000Z\"";
         let prefix = "local_prune_pending = true\n# ";
-        let pad_exact = expected_one_mib - prefix.len();
-        fs::write(&path, format!("{prefix}{}", "a".repeat(pad_exact))).unwrap();
+        let pad_exact = expected_one_mib - prefix.len() - tail.len();
+        let exact_toml = format!("{prefix}{}{tail}", "a".repeat(pad_exact));
+        assert_eq!(exact_toml.len(), expected_one_mib);
+        fs::write(&path, &exact_toml).unwrap();
         assert!(load_state_file(&path).unwrap().unwrap().local_prune_pending);
 
-        fs::write(&path, format!("{prefix}{}", "a".repeat(pad_exact + 1))).unwrap();
+        let over_toml = format!("{prefix}a{}{tail}", "a".repeat(pad_exact));
+        assert_eq!(over_toml.len(), expected_one_mib + 1);
+        let bounded_err = read_bounded_state(over_toml.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(bounded_err.contains("larger than 1 MiB"), "{bounded_err}");
+
+        fs::write(&path, &over_toml).unwrap();
         let err = load_state_file(&path).unwrap_err().to_string();
         assert!(err.contains("larger than 1 MiB"), "{err}");
 
