@@ -48,7 +48,7 @@ percent-encoding = "2.3.2"
 predicates = "3.1.4"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-rpassword = "7.5.5"
+rpassword = "8.0.0"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 # Directory-relative file calls for managed template files (tempfile uses it
