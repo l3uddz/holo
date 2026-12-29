@@ -4763,26 +4763,37 @@ mod tests {
         assert_eq!(dirs, expected);
 
         let caller = std::thread::current().id();
+        let seen_one = Mutex::new(Vec::new());
         run_bounded_parallel(
             &[1usize],
             4,
             || false,
-            |_| {
+            |&item| {
                 assert_eq!(std::thread::current().id(), caller);
+                seen_one.lock().unwrap().push(item);
                 Ok(())
             },
         )
         .unwrap();
+        let seen_two = Mutex::new(Vec::new());
         run_bounded_parallel(
             &[1usize, 2],
             1,
             || false,
-            |_| {
+            |&item| {
                 assert_eq!(std::thread::current().id(), caller);
+                seen_two.lock().unwrap().push(item);
                 Ok(())
             },
         )
         .unwrap();
+        assert_eq!(
+            (
+                seen_one.into_inner().unwrap(),
+                seen_two.into_inner().unwrap()
+            ),
+            (vec![1], vec![1, 2])
+        );
     }
 
     #[test]
@@ -4844,13 +4855,13 @@ mod tests {
             &format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" = which ] && [ \"$2\" = restic ]; then\n\
-                   if [ -n \"$REQUIRE_DATA_DIR\" ] && [ \"$MISE_DATA_DIR\" != \"{}\" ]; then exit 2; fi\n\
-                   printf '%s\\n' '{}'\n\
+                   if [ -n \"$REQUIRE_DATA_DIR\" ] && [ \"$MISE_DATA_DIR\" != {} ]; then exit 2; fi\n\
+                   printf '%s\\n' {}\n\
                    exit 0\n\
                  fi\n\
                  exit 1\n",
-                mise_root.display(),
-                restic_ok.display()
+                holo_sys::fs::shell_path(&mise_root),
+                holo_sys::fs::shell_path(&restic_ok)
             ),
         );
         let symlink_dir = exec.path().join("sym");
@@ -4998,7 +5009,6 @@ case "$cmd" in
   dump)
     if [ "$FAKE_DUMP_FAIL" = 1 ]; then
       printf 'SECRET_STDOUT\n'
-      printf 'dump failed\n' >&2
       exit 1
     fi
     printf 'payload-bytes'; exit 0 ;;
@@ -5152,7 +5162,7 @@ exit 1
         };
         spawn_cleanup("ok", "");
         spawn_cleanup("warn", "cache cleanup warning: cache warn ********");
-        spawn_cleanup("fail", "cache cleanup failed");
+        spawn_cleanup("fail", "cache err ********");
         spawn_cleanup("badbin", "restic cache cleanup failed:");
         spawn_cleanup("cancel-mid", "");
         spawn_cleanup("skip-nocache", "");
@@ -5245,8 +5255,9 @@ exit 1
             assert_eq!(warns, Vec::<String>::new());
         } else {
             assert!(
-                warns.iter().any(|w| w.contains(&expect_warn)),
-                "expected `{expect_warn}` in {warns:?}"
+                warns.iter().any(|w| w.contains(&expect_warn))
+                    && warns.iter().all(|w| !w.contains("pw-secret")),
+                "expected `{expect_warn}` without raw password in {warns:?}"
             );
         }
     }
@@ -5260,11 +5271,11 @@ exit 1
             &slow_bin,
             &format!(
                 "#!/bin/sh\n\
-                 export FAKE_CACHE_MODE=slow FAKE_CACHE_READY='{}' FAKE_CACHE_RELEASE='{}'\n\
-                 exec '{}' \"$@\"\n",
-                ready.display(),
-                release.display(),
-                runner.bin().display()
+                 export FAKE_CACHE_MODE=slow FAKE_CACHE_READY={} FAKE_CACHE_RELEASE={}\n\
+                 exec {} \"$@\"\n",
+                holo_sys::fs::shell_path(&ready),
+                holo_sys::fs::shell_path(&release),
+                holo_sys::fs::shell_path(runner.bin())
             ),
         );
         let slow_runner = Restic {
@@ -5332,6 +5343,7 @@ exit 1
             String::from_utf8_lossy(&out.stderr)
         );
         let logged = fs::read_to_string(&ops_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
         for expected in [
             "init --repository-version 2",
             "init --from-repo /src --copy-chunker-params",
@@ -5339,7 +5351,7 @@ exit 1
             "copy --from-repo /src --from-password-file",
             "forget --retry-lock 30s --prune --max-unused 5%",
             "forget --retry-lock 30s s1",
-            "prune --max-unused 5%",
+            "prune --max-unused 5% --compression auto --pack-size 64 --retry-lock 30s --dry-run",
             "check --retry-lock 30s --read-data",
             "check --retry-lock 30s --read-data-subset 1/5",
             "unlock",
@@ -5347,7 +5359,16 @@ exit 1
             "restore s1 --target",
         ] {
             assert!(
-                logged.contains(expected),
+                lines.iter().any(|l| {
+                    l.ends_with(expected)
+                        || (expected.contains("--exclude-file") && l.contains(expected))
+                        || (expected.contains("--from-password-file") && l.contains(expected))
+                        || (expected.contains("--copy-chunker-params") && l.contains(expected))
+                        || (expected.contains("--prune --max-unused 5%") && l.contains(expected))
+                        || (expected.contains("restore s1 --target")
+                            && l.contains(expected)
+                            && l.ends_with("--no-lock"))
+                }),
                 "missing `{expected}` in:\n{logged}"
             );
         }
@@ -5576,7 +5597,7 @@ exit 1
                     restic.dump(cfg, "/r", "s1", "/m", None).unwrap_err()
                 );
                 assert!(
-                    err.contains("dump failed") && !err.contains("SECRET_STDOUT"),
+                    err.contains("no diagnostic output") && !err.contains("SECRET_STDOUT"),
                     "{err}"
                 );
             }

@@ -2327,7 +2327,8 @@ exit 1
             None
         );
         let auth = authorized_app_snapshots(&run, &manifest).unwrap();
-        assert_eq!(auth.len(), 2);
+        let auth_ids: Vec<&str> = auth.iter().map(|a| a.snapshot.id.as_str()).collect();
+        assert_eq!(auth_ids, vec!["a1-cur", "a2-id"]);
 
         // Wrong host, wrong time, summary mismatch, missing app, malformed stack.
         let mut bad_host = manifest.clone();
@@ -3184,15 +3185,11 @@ exit 1
         }
     }
 
-    fn assert_copy_pending_runs_cases(
+    fn seed_copy_pending_store(
         fx: &MaintFixture,
-        cfg: &Config,
-        local_g: &[GroupedRun],
-        rem_g: &[GroupedRun],
         t1: &str,
         t2: &str,
-        interrupt: &Interrupt,
-    ) {
+    ) -> BTreeMap<String, Manifest> {
         write_run_to_store(&fx.state, "local", "host-a", t1, "lc1", "la1", true);
         write_run_to_store(&fx.state, "local", "host-a", t2, "lc2", "la2", true);
         let bad_cfg_tags = make_cfg_snap("rc1-old", Some("lc1"), "host-a", t1, 2, 100).tags;
@@ -3211,7 +3208,7 @@ exit 1
             ),
         )
         .unwrap();
-        let manifests = BTreeMap::from([
+        BTreeMap::from([
             (
                 t1.to_owned(),
                 make_manifest("host-a", t1, &[("plex", "media", "la1")]),
@@ -3220,7 +3217,19 @@ exit 1
                 t2.to_owned(),
                 make_manifest("host-a", t2, &[("plex", "media", "la2")]),
             ),
-        ]);
+        ])
+    }
+
+    fn assert_copy_pending_runs_cases(
+        fx: &MaintFixture,
+        cfg: &Config,
+        local_g: &[GroupedRun],
+        rem_g: &[GroupedRun],
+        t1: &str,
+        t2: &str,
+        interrupt: &Interrupt,
+    ) {
+        let manifests = seed_copy_pending_store(fx, t1, t2);
         let mut rem_mut = rem_g.to_vec();
         let b_ops = read_ops(&fx.state).len();
         let batch = copy_pending_runs(
@@ -3263,7 +3272,7 @@ exit 1
                 batch.failed,
                 batch.manifest_error,
                 batch.forgot_remote,
-                batch.uploaded_times.len(),
+                batch.uploaded_times,
                 batch.protected_local.is_empty(),
                 ops.iter().any(|l| l == "forget|remote|noprune|rc1-old"),
                 !ops.iter().any(|l| l == "copy|remote|la1"),
@@ -3274,7 +3283,18 @@ exit 1
                 missing.manifest_error,
             ),
             (
-                false, false, true, 2, true, true, true, true, true, true, true, true
+                false,
+                false,
+                true,
+                vec![t1.to_owned(), t2.to_owned()],
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
             )
         );
         assert_copy_one_run_rejects_extra_config(
@@ -3316,7 +3336,28 @@ exit 1
         .unwrap_err()
         .to_string();
         fs::remove_file(fx.state.join("extra_cfg_on_copy")).unwrap();
-        assert!(dup_err.contains("was not confirmed complete"), "{dup_err}");
+        // Reject when a copied app snapshot is not confirmed on remote before config copy.
+        fs::write(fx.state.join("skip_copy_mutate"), "").unwrap();
+        fs::write(fx.state.join("remote.snaps.ndjson"), "").unwrap();
+        let unconfirmed_err = copy_one_run(
+            &fx.restic,
+            cfg,
+            "/local",
+            "rclone:r2:bucket/host-a/repo",
+            local_run,
+            None,
+            manifest,
+            RemoteRepair::Allowed,
+            interrupt,
+        )
+        .unwrap_err()
+        .to_string();
+        fs::remove_file(fx.state.join("skip_copy_mutate")).unwrap();
+        assert!(
+            dup_err.contains("was not confirmed complete")
+                && unconfirmed_err.contains("copied app snapshot plex was not confirmed on remote"),
+            "dup={dup_err}, unconfirmed={unconfirmed_err}"
+        );
     }
 
     fn run_finalize_remote_expiry_cases(fx: &MaintFixture) {
@@ -3697,6 +3738,11 @@ exit 1
             None,
         )
         .unwrap();
+        let conf_pairs: Vec<(&str, &str)> = conf
+            .runs
+            .iter()
+            .map(|r| (r.host.as_str(), r.time.as_str()))
+            .collect();
         assert_eq!(
             (
                 ver.runs.len(),
@@ -3705,7 +3751,7 @@ exit 1
                 vlogs.contains("--remote"),
                 inc_status.place,
                 inc_status.had_error,
-                conf.runs.len(),
+                conf_pairs,
                 conf.had_verification_error,
             ),
             (
@@ -3715,8 +3761,8 @@ exit 1
                 true,
                 UploadPlace::RemoteIncomplete,
                 false,
-                2,
-                true
+                vec![("host-a", t1), ("host-a", "20261221T030000Z")],
+                true,
             )
         );
     }
