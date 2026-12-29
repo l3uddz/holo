@@ -517,6 +517,52 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_backup_list_shows_each_run_once_newest_first_and_prefers_local_reads(
+            local_days in proptest::collection::btree_set(1..=28u8, 1..12),
+            remote_days in proptest::collection::btree_set(1..=28u8, 1..12),
+        ) {
+            let name = |day: &u8| format!("202601{day:02}T030000Z");
+            let local: Vec<_> = local_days
+                .iter()
+                .map(|day| LocalRun {
+                    name: name(day),
+                    state: LocalRunState::Complete,
+                    apps: 2,
+                    bytes: 1024,
+                    modes: "snapshot".into(),
+                })
+                .collect();
+            let remote: Vec<_> = remote_days
+                .iter()
+                .map(|day| RemoteRun {
+                    name: name(day),
+                    state: LocalRunState::Complete,
+                    apps: 3,
+                    bytes: 2048,
+                })
+                .collect();
+
+            let rows = merge(Some(&local), &remote);
+            let days = &local_days | &remote_days;
+            assert_eq!(rows.len(), days.len());
+            for (row, day) in rows.iter().zip(days.iter().rev()) {
+                assert_eq!(row.name, name(day));
+                let place = if !local_days.contains(day) {
+                    "remote"
+                } else if remote_days.contains(day) {
+                    "both"
+                } else {
+                    "local"
+                };
+                assert_eq!(row.place.label(), place);
+                assert_eq!(row.read_remote, place == "remote");
+                assert_eq!(row.apps, Some(if place == "remote" { 3 } else { 2 }));
+            }
+        }
+    }
+
     #[test]
     fn merges_local_and_remote_runs_preserving_states_and_app_counts() {
         let local = [

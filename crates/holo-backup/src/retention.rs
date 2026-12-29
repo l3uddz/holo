@@ -391,6 +391,59 @@ mod tests {
         assert!(tz_err.contains("Mars/Olympus"), "{tz_err}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_pending_uploads_survive_zero_local_retention_until_confirmed(
+            days in proptest::collection::btree_set(1..=28u8, 1..12),
+        ) {
+            let pending: Vec<_> = days
+                .iter()
+                .map(|day| repo_run(&format!("202602{day:02}T030000Z"), "host", RunHealth::Healthy))
+                .collect();
+            let expected: Vec<_> = pending.iter().map(|run| run.time.clone()).collect();
+            let mut local = pending.clone();
+            let old = "20260101T030000Z";
+            local.push(repo_run(old, "host", RunHealth::Healthy));
+            local.push(repo_run("20260301T030000Z", "host", RunHealth::Unverified));
+            local.reverse();
+            let policy = RemotePolicy { last: days.len(), daily: 0, weekly: 0, monthly: 0 };
+            let plan = |remote: &[RepoRun]| {
+                plan_remote_uploads(&local, remote, "host", policy, &TimeZone::UTC).unwrap()
+            };
+
+            let before = plan(&[]);
+            assert_eq!(before.uploads, expected);
+            let retained = plan_local(&local, "host", 0, &before.protected_local);
+            assert_eq!(retained.expire, [old]);
+            assert_eq!(retained.kept_not_uploaded, days.len());
+
+            let after = plan(&pending);
+            assert_eq!(after.uploads, Vec::<String>::new());
+            let cleared = plan_local(&local, "host", 0, &after.protected_local);
+            assert_eq!(cleared.expire, [vec![old.to_owned()], expected].concat());
+        }
+
+        #[test]
+        fn proptest_daily_retention_keeps_the_latest_healthy_run_per_day(
+            days in proptest::collection::btree_set(1..=28u8, 1..12),
+            reverse in proptest::bool::ANY,
+        ) {
+            let mut runs = Vec::new();
+            let mut expired = Vec::new();
+            for day in &days {
+                let early = format!("202602{day:02}T000000Z");
+                runs.push(repo_run(&early, "host", RunHealth::Healthy));
+                runs.push(repo_run(&format!("202602{day:02}T235959Z"), "host", RunHealth::Healthy));
+                expired.push(early);
+            }
+            if reverse {
+                runs.reverse();
+            }
+            let policy = RemotePolicy { last: 0, daily: days.len(), weekly: 0, monthly: 0 };
+            assert_eq!(plan_remote_expiry(&runs, "host", policy, &TimeZone::UTC).unwrap(), expired);
+        }
+    }
+
     #[test]
     fn local_retention_uses_keep_last_only_while_remote_applies_gfs() {
         let runs: Vec<RepoRun> = (1..=7)

@@ -781,6 +781,38 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_exports_only_stored_variables_without_host_overrides(
+            stored in proptest::collection::btree_map("APP_[A-Z]{1,8}", "[a-z]{1,12}", 1..6),
+            overridden in proptest::collection::btree_map("HOST_[A-Z]{1,8}", "[a-z]{1,12}", 1..6),
+        ) {
+            let (_tmp, path) = config_file("");
+            let mut variables = stored.clone();
+            variables.extend(overridden.clone());
+            fs::write(path.with_file_name("env.toml"), toml::to_string(&variables).unwrap())
+                .unwrap();
+            let config = Config::load_from(path, |name| {
+                overridden.contains_key(name).then(|| "from-host".into())
+            })
+            .unwrap();
+
+            assert_eq!(
+                config.variable_names().collect::<Vec<_>>(),
+                variables.keys().collect::<Vec<_>>()
+            );
+            for name in overridden.keys() {
+                assert_eq!(config.variable(name), Some(("from-host", Source::Env)));
+            }
+            let exported: Vec<_> = config
+                .exports()
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with("HOLO_"))
+                .collect();
+            assert_eq!(exported, stored.into_iter().collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn exports_stored_variables_after_preferences() {
         let (_tmp, path) = config_file("");

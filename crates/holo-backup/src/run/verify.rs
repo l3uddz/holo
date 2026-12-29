@@ -435,6 +435,21 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_rotating_verification_checks_every_slice_before_wrapping(total in 2u16..=256) {
+            let date = "2026-01-01".parse::<Date>().unwrap();
+            let mode = VerifyData::Rotate(total);
+            let mut previous = None;
+            for slice in (1..=total).chain([1]) {
+                let check = plan_check(previous.as_ref(), "repo", date, &mode);
+                assert_eq!(check.subset, Some(format!("{slice}/{total}")));
+                assert!(!check.read_data);
+                previous = Some(check.next_state);
+            }
+        }
+    }
+
     #[test]
     fn rotating_plan_advances_wraps_and_resets_on_total_invalid_or_repo_change() {
         let run_date = "2026-12-26".parse::<Date>().unwrap();

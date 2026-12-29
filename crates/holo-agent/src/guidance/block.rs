@@ -274,6 +274,28 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_refresh_preserves_surrounding_text_and_is_idempotent(
+            before in "[^<]{0,64}", after in "[^<]{0,64}", version in 0..=u32::MAX,
+            newline in "\\r?\\n",
+        ) {
+            let old_block = format!("{START} version={version} -->{newline}old{newline}{END}");
+            let original = format!("{before}{newline}{old_block}{newline}{after}");
+            let Found::Block { version: found, range } = find(&original) else {
+                panic!("missing guidance block");
+            };
+            assert_eq!(found, version);
+            let updated = with_block(&original, Some(range));
+            assert_eq!(updated, format!("{before}{newline}{}{after}", block()));
+            let Found::Block { version, range } = find(&updated) else {
+                panic!("missing updated guidance block");
+            };
+            assert_eq!(version, VERSION);
+            assert_eq!(with_block(&updated, Some(range)), updated);
+        }
+    }
+
     #[test]
     fn replaces_an_older_block_and_keeps_the_rest() {
         let text = "Before\n<!-- holo-agent-guidance version=0 -->\nold\n<!-- /holo-agent-guidance -->\nAfter\n";

@@ -654,6 +654,20 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_compose_env_errors_hide_the_entire_multiline_value(
+            file in "[a-z]{1,16}", line in 1u32..=u32::MAX, secret in "(?s).{1,64}",
+        ) {
+            let location = format!("failed to read /srv/{file}/.env: line {line}");
+            let diagnostic = format!("{location}: unterminated quoted value {secret}\nmore\n");
+            assert_eq!(
+                message_without_values(diagnostic.as_bytes()),
+                format!("{location} (holo hides the rest: it can quote a value)"),
+            );
+        }
+    }
+
     #[test]
     fn lines_after_an_env_file_error_are_dropped() {
         let input = b"failed to read /srv/app/web/app.env: required variable KEY is missing a value: first\n\

@@ -598,6 +598,24 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_seed_list_preserves_raw_filenames_outside_the_exact_nocow_tree(
+            folder in "data/[a-z]{1,8}",
+            bytes in proptest::collection::vec(0x80u8..=255, 1..32),
+            size in 1..=u64::MAX,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let skipped = [folder.as_bytes(), b"/sub/", &bytes].concat();
+            let kept = [folder.as_bytes(), b"-old/", &bytes].concat();
+            let nodes = [file_node(&skipped, size), file_node(&kept, size)];
+            let count = write_seed_file_list(dir.path(), &nodes, &[folder.into()]).unwrap();
+            assert_eq!(count, 1);
+            let raw = fs::read(dir.path().join(SEED_LIST_FILE)).unwrap();
+            assert_eq!(raw, [kept.as_slice(), b"\0"].concat());
+        }
+    }
+
     #[test]
     fn seed_file_list_filters_zero_size_dirs_nocow_and_preserves_non_utf8() {
         let dir = tempfile::tempdir().unwrap();

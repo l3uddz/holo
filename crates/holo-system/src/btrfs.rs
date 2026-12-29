@@ -543,6 +543,21 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_balance_advice_changes_at_ten_percent_even_for_large_devices(
+            capacity in 2 * GIB..=u64::MAX,
+        ) {
+            let threshold = capacity.div_ceil(10);
+            let chunks = data(GIB, 0);
+            assert_eq!(verdict(capacity, threshold, chunks), "no balance needed");
+            assert!(verdict(capacity, threshold - 1, chunks).contains("a balance can return"));
+            assert!(
+                verdict(capacity, threshold - 1, data(GIB, 1)).contains("a balance would not help")
+            );
+        }
+    }
+
     #[test]
     fn verdict_needs_low_space_and_a_gib_of_unused_chunks() {
         assert_eq!(

@@ -108,6 +108,46 @@ fn unescape(mut input: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_mountinfo_preserves_octal_escaped_path_bytes(
+            bytes in proptest::collection::vec(1u8..=255, 1..64),
+        ) {
+            use std::fmt::Write as _;
+
+            let mut line = String::from("2 1 0:2 / /mnt/");
+            for byte in &bytes {
+                write!(line, "\\{byte:03o}").unwrap();
+            }
+            line.push_str(" rw - btrfs /dev/loop0 rw\n");
+            let mounts = parse(line.as_bytes());
+            assert_eq!(mounts.len(), 1);
+            assert_eq!(
+                mounts[0].path.as_os_str().as_encoded_bytes(),
+                [b"/mnt/", &bytes[..]].concat()
+            );
+        }
+
+        #[test]
+        fn proptest_deepest_mount_wins_regardless_of_order_and_sibling_prefix(
+            parts in proptest::collection::vec("[a-z]{1,8}", 1..8),
+            reverse in proptest::bool::ANY,
+        ) {
+            let base = format!("/data/{}", parts.join("/"));
+            let table = format!(
+                "1 0 0:1 / /data rw - ext4 disk rw\n2 1 0:2 / {base} rw - btrfs volume rw\n"
+            );
+            let mut mounts = parse(table.as_bytes());
+            if reverse {
+                mounts.reverse();
+            }
+            let inside = PathBuf::from(format!("{base}/cache"));
+            let sibling = PathBuf::from(format!("{base}-old/cache"));
+            assert_eq!(containing(&mounts, &inside).unwrap().path, Path::new(&base));
+            assert_eq!(containing(&mounts, &sibling).unwrap().path, Path::new("/data"));
+        }
+    }
+
     #[test]
     fn parses_every_field_and_keeps_escaped_characters() {
         let mounts = parse(

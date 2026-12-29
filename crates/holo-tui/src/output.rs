@@ -149,6 +149,40 @@ fn skip_string(input: &mut Chars<'_>) {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_terminal_output_discards_controls_and_preserves_visible_progress(
+            previous in "(?s).{0,64}", color in 0..=255u8, label in "[a-zA-Z0-9 é界]{1,32}",
+        ) {
+            let line = format!("{previous}\r\x1b[38;5;{color}m{label}\x1b[0m\tok");
+            assert_eq!(clean(&line), format!("{label}    ok"));
+            let cleaned = clean(&previous);
+            assert!(!cleaned.contains(char::is_control));
+            assert_eq!(clean(&cleaned), cleaned);
+        }
+
+        #[test]
+        fn proptest_scrolling_up_holds_the_view_until_follow_resumes(
+            height in 1..20u16, extra in 1..24usize, arriving in 1..16usize,
+        ) {
+            let mut output = Output::default();
+            for i in 0..usize::from(height) + extra {
+                output.push(&i.to_string());
+            }
+            assert_eq!(output.visible(height).next(), Some(extra.to_string().as_str()));
+            output.scroll(-1);
+            let held: Vec<_> = output.visible(height).map(str::to_owned).collect();
+            assert_eq!(held.len(), usize::from(height));
+            assert_eq!(held[0], (extra - 1).to_string());
+            for _ in 0..arriving {
+                output.push("new");
+            }
+            assert_eq!(output.visible(height).collect::<Vec<_>>(), held);
+            output.follow();
+            assert_eq!(output.visible(height).last(), Some("new"));
+        }
+    }
+
     #[test]
     fn strips_escapes_and_controls_while_preserving_the_last_progress_text() {
         for (line, expected) in [

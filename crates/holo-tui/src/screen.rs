@@ -682,6 +682,31 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_truncated_cells_keep_whole_graphemes_and_fit_the_column(
+            symbols in proptest::collection::vec(
+                proptest::sample::select(&["a", "界", "e\u{301}", "🚀"]), 1..24,
+            ),
+            width in 0..32u16,
+        ) {
+            let text = symbols.concat();
+            let cell = fit_cell(&text, width);
+            assert!(text_width(&cell) <= usize::from(width));
+            if text_width(&text) <= usize::from(width) {
+                assert_eq!(cell, text);
+            } else if width == 0 {
+                assert_eq!(cell, "");
+            } else {
+                let prefix = cell.strip_suffix('…').unwrap();
+                assert!(text.starts_with(prefix));
+                let rest = &text[prefix.len()..];
+                let next = symbols.iter().find(|s| rest.starts_with(**s)).unwrap();
+                assert!(text_width(&cell) + text_width(next) > usize::from(width));
+            }
+        }
+    }
+
     #[test]
     fn shortened_cell_leaves_room_for_the_ellipsis_after_wide_characters() {
         assert_eq!(fit_cell("a界界", 4), "a界…");

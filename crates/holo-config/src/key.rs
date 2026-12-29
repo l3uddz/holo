@@ -590,6 +590,22 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_binary_sizes_agree_with_bytes_and_reject_overflow(
+            unit in proptest::sample::select(&[("K", 10), ("M", 20), ("G", 30), ("T", 40)]),
+            bytes in 0..=u64::MAX,
+        ) {
+            let (suffix, shift) = unit;
+            let count = bytes >> shift;
+            let expected = Some(count << shift);
+            assert_eq!(parse_size(&format!("{count}{suffix}")), expected);
+            assert_eq!(parse_size(&format!("{count}{suffix}iB")), expected);
+            let too_many = (u64::MAX >> shift) + 1;
+            assert_eq!(parse_size(&format!("{too_many}{suffix}")), None);
+        }
+    }
+
     #[test]
     fn backup_minimum_accepts_bytes_and_binary_units() {
         for (size, bytes) in [

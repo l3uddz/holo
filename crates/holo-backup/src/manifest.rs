@@ -424,6 +424,18 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_run_names_match_the_utc_calendar_and_recover_the_instant(
+            seconds in 0u64..32_503_680_000, // Unix epoch through 2999
+        ) {
+            let instant = jiff::Timestamp::from_second(i64::try_from(seconds).unwrap()).unwrap();
+            let expected = instant.strftime("%Y%m%dT%H%M%SZ").to_string();
+            assert_eq!(timestamp(seconds), expected);
+            assert_eq!(run_seconds(&expected), Some(seconds));
+        }
+    }
+
     #[test]
     fn run_seconds_reverse_the_run_name() {
         for seconds in [0, 951_782_400, 1_795_984_255, 4_107_542_399, 4_107_542_400] {

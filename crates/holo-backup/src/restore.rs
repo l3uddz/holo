@@ -1538,6 +1538,32 @@ mod tests {
 
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_nested_nocow_declarations_keep_only_the_outermost_directories(
+            roots in proptest::collection::btree_set("db[a-z]{1,6}", 1..8),
+            depth in 1usize..8,
+        ) {
+            let mut dirs = Vec::new();
+            let mut expected = BTreeSet::new();
+            for root in roots {
+                let parent = PathBuf::from(&root);
+                let sibling = PathBuf::from(format!("{root}-old"));
+                dirs.push(parent.join("sub/".repeat(depth)));
+                dirs.push(sibling.clone());
+                dirs.push(parent.clone());
+                dirs.push(parent.clone());
+                expected.extend([parent, sibling]);
+            }
+            prune_relative_dirs(&mut dirs);
+            assert_eq!(dirs, expected.into_iter().collect::<Vec<_>>());
+
+            dirs.push(PathBuf::from("."));
+            prune_relative_dirs(&mut dirs);
+            assert_eq!(dirs, [PathBuf::from(".")]);
+        }
+    }
+
     #[test]
     fn restore_protects_the_link_to_the_config_folder_under_an_alias() {
         let dir = tempfile::tempdir().unwrap();

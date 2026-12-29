@@ -400,7 +400,7 @@ needs no Docker:
   below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`,
   `mise run docs` to build the site and check its sidebar, and
   `mise run links` to check links and headings offline with `lychee`.
-- `mise run test`: unit tests and the end-to-end tests in
+- `mise run test`: unit tests, property tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/images.rs`, which run the image step of
   `holo docker up` against a fake `docker` that models containers and
@@ -450,15 +450,23 @@ needs no Docker:
 - `mise run build-musl`: builds the static release target, which needs
   `musl-tools` for `ring`.
 
+Write properties with `proptest::proptest!` in the crate's unit tests and
+prefix their names with `proptest_` so `mise run proptest` can run them alone.
+Use bounded inputs and check a rule that callers rely on. The CI test job
+sets `PROPTEST_RNG_SEED` to the GitHub Actions run ID for replay. Keep a
+small regression test for any real bug a generated case exposes.
+
 `.github/workflows/mutants.yml` runs `mise run mutants` on every pull request.
 It uses `cargo-mutants --in-diff` (configured in `.cargo/mutants.toml` with
 the debug-less `[profile.mutants]` profile and `error_values` enabled) via
 `scripts/mutants.sh`: Pass 1 runs each affected crate's unit tests, and Pass 2
 re-tests only surviving mutants (`--iterate --baseline=skip`) against the
 mapped integration test binaries in `crates/holo/tests/` (using `cargo-nextest`
-fail-fast for `holo-backup` survivors). Run `mise run mutants` locally before
-pushing changes to Rust code, or `mise run mutants:pkg <crate>` to audit one
-crate in full.
+fail-fast for `holo-backup` survivors). For mutation testing, the runner sets
+a fixed seed and a small case count and disables shrinking and persistence
+so artificial failures do not become regressions. Run `mise run mutants`
+locally before pushing changes to Rust code, or `mise run mutants:pkg <crate>`
+to audit one crate in full.
 
 `.github/workflows/docker.yml` runs `mise run test:docker` against real
 daemons: the newest Docker release, once with the classic image store and

@@ -628,6 +628,20 @@ mod tests {
         assert_eq!(empty, b"");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_overlapping_secrets_cover_the_union_in_either_order(
+            left in "[a-z]{1,16}", overlap in "[éλ界]{1,8}", right in "[0-9]{1,16}",
+        ) {
+            let a = format!("{left}{overlap}");
+            let b = format!("{overlap}{right}");
+            let text = format!("{left} | {a}{right} | {b} | {right}");
+            let expected = format!("{left} | ******** | ******** | {right}");
+            assert_eq!(mask_in_text(&text, &[&a, &b]), expected);
+            assert_eq!(mask_in_text(&text, &[&b, "", &a]), expected);
+        }
+    }
+
     #[test]
     fn mask_secrets_guard_merges_overlapping_secrets_and_cleans_up_on_drop() {
         let token = "holo-log-unit-tok";

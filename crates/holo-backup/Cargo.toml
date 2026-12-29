@@ -36,3 +36,4 @@ ureq.workspace = true
 
 [dev-dependencies]
 holo-sys = { workspace = true, features = ["test-hooks"] }
+proptest.workspace = true

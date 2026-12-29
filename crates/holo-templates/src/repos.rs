@@ -1236,6 +1236,27 @@ mod tests {
         .unwrap();
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_controller_keys_stay_reserved_with_mixed_yaml_escapes(
+            escapes in proptest::collection::vec(0..4u8, "holo.ingress.controller".len()),
+        ) {
+            use std::fmt::Write as _;
+
+            let mut key = String::new();
+            for (byte, escape) in "holo.ingress.controller".bytes().zip(escapes) {
+                match escape {
+                    0 => key.push(char::from(byte)),
+                    1 => write!(key, "\\x{byte:02x}").unwrap(),
+                    2 => write!(key, "\\u{byte:04X}").unwrap(),
+                    _ => write!(key, "\\U{byte:08x}").unwrap(),
+                }
+            }
+            let text = format!("services:\n  app:\n    labels:\n      \"{key}\": direct\n");
+            assert!(check_controller(&text).is_err());
+        }
+    }
+
     #[test]
     fn check_controller_refuses_escaped_labels_and_binary_or_verbatim_tags() {
         let b64_key = "aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI=";

@@ -205,6 +205,28 @@ mod tests {
         url.parse().unwrap()
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_origins_ignore_host_case_and_path_but_distinguish_ports(
+            label in "[a-z][a-z0-9]{0,16}", port in 1u16..u16::MAX,
+        ) {
+            let origin = Origin::of(&uri(&format!("https://{label}.example.com:{port}"))).unwrap();
+            let same = format!("https://{}.EXAMPLE.com:{port}/path?q=1", label.to_uppercase());
+            let other = format!("https://{label}.example.com:{}", port + 1);
+            assert_eq!(Origin::of(&uri(&same)).as_ref(), Some(&origin));
+            assert_ne!(Origin::of(&uri(&other)).unwrap(), origin);
+        }
+
+        #[test]
+        fn proptest_loopback_prefix_does_not_permit_http_to_another_domain(
+            prefix in "localhost|127\\.0\\.0\\.1", label in "[a-z]{1,12}", port in 1u16..=65535,
+        ) {
+            let address = format!("http://{prefix}.{label}.example.com:{port}");
+            assert!(test_origin("TEST_ORIGIN", &address).is_err());
+            assert!(check_transport(&uri(&address), true, "API").is_err());
+        }
+    }
+
     #[test]
     fn requires_https_except_for_loopback_in_tests() {
         check_transport(&uri("https://example.com/x"), false, "test").unwrap();

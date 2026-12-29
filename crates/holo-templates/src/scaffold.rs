@@ -1146,6 +1146,20 @@ mod tests {
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_registry_ports_remain_distinct_from_tags_and_digests(
+            port in 1..=u16::MAX, path in "[a-z]{1,10}(/[a-z0-9]{1,10}){0,4}",
+            tag in "v[a-zA-Z0-9._-]{1,16}", digest in "[a-f0-9]{64}",
+        ) {
+            let repository = format!("registry.example.com:{port}/{path}");
+            assert!(is_image_reference(&repository));
+            assert!(is_image_reference(&format!("{repository}:{tag}@sha256:{digest}")));
+            assert!(!is_image_reference(&format!("{repository}:@sha256:{digest}")));
+            assert!(!is_image_reference(&format!("{repository}:{tag}@sha256:")));
+        }
+    }
+
     #[test]
     fn checks_image_references() {
         for image in [

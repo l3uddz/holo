@@ -990,6 +990,28 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn proptest_dns_deletion_requires_the_exact_stack_marker_on_both_reads(
+            stack in "[a-z]{1,12}", service in "app-[a-z0-9]{1,20}",
+        ) {
+            let facts = Facts { stack: &stack, ..facts() };
+            let mut listed = marked("1", &service);
+            listed.comment = Some(format!("holo: stack={stack} service={service}"));
+            let mut other = listed.clone();
+            other.id = "2".into();
+            other.comment = Some(format!("holo: stack={stack}-old service={service}"));
+
+            let records = [other.clone(), listed.clone()];
+            let (picked, _) = candidates(&facts, &records, &Own::new().down());
+            assert_eq!(picked.len(), 1);
+            assert_eq!(picked[0].record.id, "1");
+            assert!(still_matches(&facts, &picked[0], &listed));
+            listed.comment = other.comment;
+            assert!(!still_matches(&facts, &picked[0], &listed));
+        }
+    }
+
     #[test]
     fn checks_the_record_again_before_the_delete() {
         let listed = candidate("old", false);
