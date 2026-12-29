@@ -259,14 +259,13 @@ fn stage_stack_child(
     Ok(())
 }
 
+const NONBLOCK_NOFOLLOW: rustix::fs::OFlags =
+    rustix::fs::OFlags::NOFOLLOW.union(rustix::fs::OFlags::NONBLOCK);
+
 fn open_nonblocking(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-                .bits()
-                .cast_signed(),
-        )
+        .custom_flags(NONBLOCK_NOFOLLOW.bits().cast_signed())
         .open(path)
 }
 
@@ -607,8 +606,9 @@ fn validate_dir(
         if meta.is_dir() {
             let mode = meta.permissions().mode();
             modes.insert(rel.to_path_buf(), mode);
-            if mode & 0o700 != 0o700 {
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))?;
+            let writable = mode | 0o700;
+            if writable != mode {
+                fs::set_permissions(&path, fs::Permissions::from_mode(writable))?;
             }
             validate_dir(root, &path, stacks, modes, times)?;
         }
@@ -1059,8 +1059,9 @@ fn make_writable_tree(dir: &Path) {
         return;
     }
     let mode = meta.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    let writable = mode | 0o700;
+    if writable != mode {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(writable));
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1447,5 +1448,985 @@ mod tests {
 
         // Restore write permission so tempfile::TempDir cleans up the fixture.
         fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn keep_stack_entry_and_generated_compose_filter_only_root_non_dirs() {
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path();
+        fs::write(root.join(".compose.auto.yml"), "gen").unwrap();
+        fs::write(root.join("compose.auto.yml"), "legacy").unwrap();
+        fs::write(root.join("compose.yml"), "real").unwrap();
+        fs::create_dir(root.join(".compose.auto.labels.yml")).unwrap();
+        fs::create_dir(root.join("svc")).unwrap();
+        fs::write(root.join("svc/.compose.auto.yml"), "nested").unwrap();
+        fs::write(root.join("svc/compose.yml"), "svc").unwrap();
+
+        let kept: BTreeSet<PathBuf> = stack_walk(root)
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_path_buf()
+            })
+            .collect();
+        for omitted in [".compose.auto.yml", "compose.auto.yml"] {
+            assert!(!kept.contains(Path::new(omitted)), "should omit {omitted}");
+        }
+        for retained in [
+            "compose.yml",
+            ".compose.auto.labels.yml",
+            "svc/.compose.auto.yml",
+            "svc/compose.yml",
+        ] {
+            assert!(kept.contains(Path::new(retained)), "should keep {retained}");
+        }
+        assert!(is_generated_root_compose(OsStr::new(".compose.auto.yml")));
+        assert!(is_generated_root_compose(OsStr::new("compose.auto.yml")));
+        assert!(!is_generated_root_compose(OsStr::new("compose.yml")));
+    }
+
+    #[test]
+    fn stage_tracks_counts_modes_symlinks_skips_fifos_and_filters_root_generated() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::test_support::clean_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let stack = root.join("stack");
+        let ro_sub = stack.join("ro_dir");
+        let writable_sub = stack.join("rw_dir");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::create_dir_all(&writable_sub).unwrap();
+        fs::write(stack.join(".compose.auto.yml"), "skip-root").unwrap();
+        fs::write(stack.join("compose.auto.yml"), "skip-legacy").unwrap();
+        fs::write(stack.join("compose.yml"), "12345").unwrap();
+        fs::write(stack.join("second.txt"), "1234567").unwrap();
+        fs::write(ro_sub.join(".compose.auto.yml"), "keep-nested").unwrap();
+        symlink("compose.yml", stack.join("link")).unwrap();
+        make_fifo(&stack.join("pipe1"));
+        make_fifo(&stack.join("pipe2"));
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&writable_sub, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let cfg_path = root.join("config.toml");
+        let cfg_text = format!("[stacks]\napps = \"{}\"\n", stack.display());
+        fs::write(&cfg_path, &cfg_text).unwrap();
+        let config = Config::load_from(cfg_path, |_| None).unwrap();
+
+        let staged = stage(&config, "secret-pw").unwrap();
+        assert_staged_stack_layout(&staged, cfg_text.len() as u64);
+
+        let mut info = Archive::new(Kind::Config, "holo".into(), None, "live");
+        stage_config_file(&root.join("absent.toml"), &root.join("out.toml"), &mut info).unwrap();
+        assert!(
+            stage_config_file(
+                &root.join("config.toml/bad"),
+                &root.join("out.toml"),
+                &mut info
+            )
+            .is_err()
+        );
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn assert_staged_stack_layout(staged: &StagedConfig, cfg_bytes: u64) {
+        let sroot = staged.dir.path();
+        assert!(!sroot.join("stacks/0/.compose.auto.yml").exists());
+        assert!(!sroot.join("stacks/0/compose.auto.yml").exists());
+        assert!(sroot.join("stacks/0/ro_dir/.compose.auto.yml").is_file());
+        assert_eq!(
+            fs::read_link(sroot.join("stacks/0/link")).unwrap(),
+            PathBuf::from("compose.yml")
+        );
+        assert_eq!(
+            (
+                fs::metadata(sroot.join("stacks/0/ro_dir"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                fs::metadata(sroot.join("stacks/0/rw_dir"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+            ),
+            (0o500, 0o750)
+        );
+        // 1 config.toml + 1 stack root + 2 subdirs + 3 regular files + 1 symlink = 8
+        assert_eq!(
+            (
+                staged.archive.files,
+                staged.archive.bytes_read,
+                staged.archive.warnings,
+                staged.archive.skipped.len(),
+            ),
+            (8, cfg_bytes + 5 + 7 + 11, 2, 2)
+        );
+    }
+
+    fn make_fifo(path: &Path) {
+        rustix::fs::mknodat(
+            CWD,
+            path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn open_nonblocking_rejects_symlinks_and_never_blocks_on_fifo() {
+        const PROBE_ENV: &str = "HOLO_TEST_CFG_OPEN_NONBLOCK_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let work = PathBuf::from(std::env::var_os("HOLO_TEST_WORK").unwrap());
+            let reg = work.join("reg");
+            fs::write(&reg, b"ok").unwrap();
+            assert!(open_nonblocking(&reg).is_ok());
+
+            let link = work.join("link");
+            std::os::unix::fs::symlink(&reg, &link).unwrap();
+            assert!(open_nonblocking(&link).is_err());
+
+            let fifo = work.join("pipe");
+            make_fifo(&fifo);
+            assert!(open_nonblocking(&fifo).is_ok());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let work = crate::test_support::clean_tempdir();
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "config_snapshot::tests::open_nonblocking_rejects_symlinks_and_never_blocks_on_fifo",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOLO_TEST_WORK", work.path())
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                let out = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "stdout:\n{stdout}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("open_nonblocking blocked on FIFO");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn summarize_for_tags_and_expected_summary_tags_count_apps_bytes_and_modes() {
+        let mut m = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: PathBuf::from("/data"),
+            stacks_dir: None,
+            default_stacks_dir: true,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: vec![Archive {
+                bytes_read: 50,
+                ..Archive::new(Kind::Config, "holo".into(), None, "live")
+            }],
+        };
+        let empty = expected_summary_tags(&m);
+        assert_eq!(
+            (
+                empty.state,
+                empty.apps_total,
+                empty.complete_apps,
+                empty.logical_bytes,
+                empty.modes,
+            ),
+            (repo::RunState::Complete, 0, 0, 50, Vec::new())
+        );
+
+        m.archives.push(Archive {
+            bytes_read: 100,
+            ..Archive::new(Kind::App, "plex".into(), Some("media".into()), "snapshot")
+        });
+        m.archives.push(Archive {
+            bytes_read: 250,
+            ..Archive::new(Kind::App, "radarr".into(), Some("media".into()), "live")
+        });
+        let ok = expected_summary_tags(&m);
+        assert_eq!(
+            (
+                ok.state,
+                ok.apps_total,
+                ok.complete_apps,
+                ok.logical_bytes,
+                ok.modes,
+            ),
+            (
+                repo::RunState::Complete,
+                2,
+                2,
+                400,
+                vec!["live".to_owned(), "snapshot".to_owned()]
+            )
+        );
+
+        let mut fail1 = Archive::new(Kind::App, "a".into(), Some("media".into()), "stopped");
+        fail1.status = manifest::Status::Failed;
+        fail1.bytes_read = 10;
+        let mut fail2 = Archive::new(Kind::App, "b".into(), Some("media".into()), "stopped");
+        fail2.status = manifest::Status::Failed;
+        fail2.bytes_read = 20;
+        m.archives.push(fail1);
+        m.archives.push(fail2);
+        let partial = expected_summary_tags(&m);
+        assert_eq!(
+            (
+                partial.state,
+                partial.apps_total,
+                partial.complete_apps,
+                partial.logical_bytes,
+                partial.modes,
+            ),
+            (
+                repo::RunState::Failed(2),
+                4,
+                2,
+                430,
+                vec![
+                    "live".to_owned(),
+                    "snapshot".to_owned(),
+                    "stopped".to_owned(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn validate_dir_paths_for_stacks_and_protections_enforce_boundaries() {
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        let ro = tree.join("stacks/0/ro");
+        fs::create_dir_all(tree.join("config")).unwrap();
+        fs::create_dir_all(&ro).unwrap();
+        fs::write(tree.join("manifest.toml"), "format = 2\n").unwrap();
+        fs::write(tree.join("config/config.toml"), "").unwrap();
+        fs::write(ro.join("f"), "x").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o550)).unwrap();
+
+        let (modes, _) = validate_restored_tree(&tree, 1).unwrap();
+        assert_eq!(
+            modes.get(Path::new("stacks/0/ro")).copied().unwrap() & 0o777,
+            0o550
+        );
+        assert_eq!(
+            fs::metadata(&ro).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        fs::create_dir_all(tree.join("stacks/1")).unwrap();
+        assert!(validate_restored_tree(&tree, 1).is_err());
+        fs::remove_dir(tree.join("stacks/1")).unwrap();
+        fs::create_dir_all(tree.join("stacks/00")).unwrap();
+        assert!(validate_restored_tree(&tree, 2).is_err());
+
+        verify_paths_and_protections(&root);
+    }
+
+    fn verify_paths_and_protections(root: &Path) {
+        assert_eq!(
+            read_or_empty(&root.join("missing")).unwrap(),
+            Vec::<u8>::new()
+        );
+        let sample = root.join("sample.toml");
+        fs::write(&sample, b"abc").unwrap();
+        assert_eq!(read_or_empty(&sample).unwrap(), b"abc");
+        assert!(read_or_empty(root).is_err());
+
+        let stacks_root = root.join("my-stacks");
+        let cfg = Config::load_from(root.join("cfg.toml"), |k| match k {
+            "HOLO_STACKS_DIR" => Some(stacks_root.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let make_manifest = |default_stacks_dir, stacks| Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: root.join("data"),
+            stacks_dir: None,
+            default_stacks_dir,
+            uid: 1000,
+            gid: 1000,
+            stacks,
+            archives: Vec::new(),
+        };
+        let stack_entry = |name: &str, path: PathBuf, rel: Option<&str>| manifest::Stack {
+            name: name.into(),
+            path,
+            relative: rel.map(PathBuf::from),
+            labels_unread: false,
+        };
+        let mapped = paths_for_stacks(
+            &cfg,
+            &make_manifest(
+                true,
+                vec![
+                    stack_entry("apps", root.join("old/apps"), Some("apps")),
+                    stack_entry("ext", root.join("ext-stack"), None),
+                ],
+            ),
+        )
+        .unwrap();
+        let fixed = paths_for_stacks(
+            &cfg,
+            &make_manifest(
+                false,
+                vec![stack_entry("apps", root.join("old/apps"), Some("apps"))],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                mapped["apps"].as_path(),
+                mapped["ext"].as_path(),
+                fixed["apps"].as_path()
+            ),
+            (
+                stacks_root.join("apps").as_path(),
+                root.join("ext-stack").as_path(),
+                root.join("old/apps").as_path(),
+            )
+        );
+        assert!(
+            paths_for_stacks(
+                &cfg,
+                &make_manifest(true, vec![stack_entry("bad", root.join("a"), Some("../x"))])
+            )
+            .is_err()
+        );
+        assert!(
+            paths_for_stacks(
+                &cfg,
+                &make_manifest(
+                    false,
+                    vec![
+                        stack_entry("dup", root.join("a"), None),
+                        stack_entry("dup", root.join("b"), None),
+                    ]
+                )
+            )
+            .is_err()
+        );
+        assert_rewrite_config(root, &mapped);
+        assert_protections_and_aside(root);
+    }
+
+    fn assert_rewrite_config(root: &Path, mapped: &BTreeMap<String, PathBuf>) {
+        let rewritten = root.join("sub/rewritten.toml");
+        rewrite_config(
+            &rewritten,
+            b"hostname = \"nuc\"\n",
+            mapped,
+            Owner {
+                uid: 1001,
+                gid: 1002,
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(&rewritten).unwrap();
+        assert!(
+            text.contains("uid = \"1001\"")
+                && text.contains("gid = \"1002\"")
+                && text.contains("[stacks]"),
+            "{text}"
+        );
+    }
+
+    fn assert_protections_and_aside(root: &Path) {
+        let data = root.join("data");
+        let repo = root.join("repo");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let services: BTreeSet<String> = ["plex".to_owned()].into_iter().collect();
+
+        protect_repo(&root.join("other"), &repo).unwrap();
+        assert!(protect_repo(&repo.join("child"), &repo).is_err());
+        assert!(protect_repo(root, &repo).is_err());
+
+        protect_target(&data.join("other"), &data, Some(&repo), &services).unwrap();
+        assert!(protect_target(&data.join("plex/sub"), &data, Some(&repo), &services).is_err());
+        assert!(protect_target(root, &data, Some(&repo), &services).is_err());
+
+        let mk_write = |target: PathBuf, action: Action| WritePlan {
+            source: root.join("src"),
+            target,
+            action,
+            modes: BTreeMap::new(),
+            times: BTreeMap::new(),
+        };
+        let skipped_overlap = vec![
+            mk_write(root.join("dir"), Action::Skip),
+            mk_write(root.join("dir/sub"), Action::Write),
+        ];
+        protect_destinations(&skipped_overlap, &data, Some(&repo), &services).unwrap();
+        let active_overlap = vec![
+            mk_write(root.join("dir"), Action::Write),
+            mk_write(root.join("dir/sub"), Action::Write),
+        ];
+        assert!(protect_destinations(&active_overlap, &data, Some(&repo), &services).is_err());
+        assert_eq!(
+            aside(&root.join("config.toml"), "20261220T030000Z").unwrap(),
+            root.join("config.toml.replaced-20261220T030000Z")
+        );
+        assert!(aside(Path::new("/"), "t").is_err());
+    }
+
+    #[test]
+    fn same_content_is_skipped_fingerprint_and_planner_cover_all_branches() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = crate::test_support::clean_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        let f1 = root.join("f1");
+        let f2 = root.join("f2");
+        let f3 = root.join("f3");
+        fs::write(&f1, b"hello").unwrap();
+        fs::write(&f2, b"hello").unwrap();
+        fs::write(&f3, b"world").unwrap();
+        assert_eq!(hash(&f1).unwrap().1, 5);
+        assert_ne!(hash(&f1).unwrap(), hash(&f3).unwrap());
+
+        let empty = BTreeSet::new();
+        assert!(same_content(&f1, &f2, &fs::symlink_metadata(&f2).unwrap(), &empty).unwrap());
+        assert!(!same_content(&f1, &f3, &fs::symlink_metadata(&f3).unwrap(), &empty).unwrap());
+
+        let d1 = root.join("d1");
+        let d2 = root.join("d2");
+        for d in [&d1, &d2] {
+            fs::create_dir_all(d.join("sub")).unwrap();
+            fs::write(d.join("sub/a"), b"same").unwrap();
+            symlink("sub/a", d.join("lnk")).unwrap();
+            make_fifo(&d.join("pipe"));
+        }
+        assert_dir_same_content(&root, &f1, &d1, &d2);
+        assert_is_skipped_and_unreadable(&root);
+        assert_planner_branches(&root, &f1, &f3);
+    }
+
+    fn assert_dir_same_content(root: &Path, f1: &Path, d1: &Path, d2: &Path) {
+        use std::os::unix::fs::symlink;
+
+        let empty = BTreeSet::new();
+        assert!(!same_content(f1, d1, &fs::symlink_metadata(d1).unwrap(), &empty).unwrap());
+        assert!(!same_content(d1, f1, &fs::symlink_metadata(f1).unwrap(), &empty).unwrap());
+        assert!(same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &empty).unwrap());
+
+        let d2_link = root.join("d2-link");
+        symlink(d2, &d2_link).unwrap();
+        assert!(
+            same_content(
+                d1,
+                &d2_link,
+                &fs::symlink_metadata(&d2_link).unwrap(),
+                &empty
+            )
+            .unwrap()
+        );
+
+        fs::write(d2.join("sub/a"), b"changed").unwrap();
+        assert!(!same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &empty).unwrap());
+        let skipped: BTreeSet<PathBuf> = [PathBuf::from("sub/a")].into_iter().collect();
+        assert!(same_content(d1, d2, &fs::symlink_metadata(d2).unwrap(), &skipped).unwrap());
+    }
+
+    fn assert_is_skipped_and_unreadable(root: &Path) {
+        let mut skipped: BTreeSet<PathBuf> = [PathBuf::from("secret")].into_iter().collect();
+        assert!(is_skipped(Path::new("secret/key"), &skipped, None));
+        assert!(!is_skipped(Path::new("other"), &skipped, None));
+        let mut archived = BTreeMap::new();
+        archived.insert(PathBuf::from("present"), Member::Directory);
+        let mut lossy_skipped: BTreeSet<PathBuf> =
+            [PathBuf::from("missing"), PathBuf::from("present")]
+                .into_iter()
+                .collect();
+        assert!(is_skipped(
+            Path::new("missing/child"),
+            &lossy_skipped,
+            Some(&archived)
+        ));
+        let perm_err = ignore::Error::WithDepth {
+            depth: 1,
+            err: Box::new(ignore::Error::WithPath {
+                path: root.join("unreadable"),
+                err: Box::new(ignore::Error::Io(io::Error::from(
+                    ErrorKind::PermissionDenied,
+                ))),
+            }),
+        };
+        skip_unreadable_directory(root, &perm_err, &mut lossy_skipped).unwrap();
+        assert!(lossy_skipped.contains(Path::new("unreadable")));
+        let other_err = ignore::Error::WithPath {
+            path: root.join("broken"),
+            err: Box::new(ignore::Error::Io(io::Error::other("boom"))),
+        };
+        assert!(skip_unreadable_directory(root, &other_err, &mut skipped).is_err());
+    }
+
+    fn assert_planner_branches(root: &Path, f1: &Path, f3: &Path) {
+        let absent = root.join("absent");
+        let p_write = Planner::new("T1", false)
+            .plan(f1.to_path_buf(), absent)
+            .unwrap();
+        assert!(matches!(p_write.action, Action::Write));
+
+        let p_ident = Planner {
+            overwrite: false,
+            time: "T1",
+            identical_original: true,
+            skipped: &BTreeSet::new(),
+        }
+        .plan(f1.to_path_buf(), f3.to_path_buf())
+        .unwrap();
+        assert!(matches!(p_ident.action, Action::Skip));
+
+        assert!(
+            Planner::new("T1", false)
+                .plan(f1.to_path_buf(), f3.to_path_buf())
+                .is_err()
+        );
+        let p_rep = Planner::new("T1", true)
+            .plan(f1.to_path_buf(), f3.to_path_buf())
+            .unwrap();
+        fs::write(aside(f3, "T1").unwrap(), "taken").unwrap();
+        assert_eq!(
+            (
+                matches!(p_rep.action, Action::Replace(_)),
+                Planner::new("T1", true)
+                    .plan(f1.to_path_buf(), f3.to_path_buf())
+                    .is_err(),
+                Planner::new("T1", false)
+                    .plan(f1.to_path_buf(), f1.join("child"))
+                    .is_err(),
+            ),
+            (true, true, true)
+        );
+    }
+
+    const FAKE_CFG_RESTIC: &str = r#"#!/bin/sh
+if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
+cmd=""
+target=""
+prev=""
+tags=""
+snap=""
+for a in "$@"; do
+  if [ "$prev" = "--target" ]; then target="$a"; fi
+  if [ "$prev" = "--add" ]; then tags="$tags $a"; fi
+  case "$a" in
+    backup|tag|forget|ls|dump|restore|cat) cmd="$a" ;;
+    *)
+      if [ "$cmd" = "tag" ] || [ "$cmd" = "forget" ]; then
+        case "$prev" in
+          -r|--password-file|--retry-lock|--remove|--add) ;;
+          *)
+            case "$a" in
+              -*) ;;
+              *) snap="$a" ;;
+            esac
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  prev="$a"
+done
+case "$XDG_CACHE_HOME" in
+  /*)
+    if [ -d "$XDG_CACHE_HOME" ]; then
+      printf '%s|%s|%s\n' "$cmd" "$snap" "$tags" >> "$XDG_CACHE_HOME/restic.log"
+    fi
+    ;;
+esac
+case "$cmd" in
+  backup)
+    if [ -f "$XDG_CACHE_HOME/backup-exit3" ]; then
+      printf '{"message_type":"summary","snapshot_id":"pend-bad","data_added_packed":1,"total_bytes_processed":2}\n'
+      exit 3
+    fi
+    printf '{"message_type":"summary","snapshot_id":"pend-1","data_added_packed":120,"total_bytes_processed":450}\n'
+    exit 0
+    ;;
+  tag)
+    if [ -f "$XDG_CACHE_HOME/tag-fail" ]; then exit 1; fi
+    printf '{"message_type":"changed","new_snapshot_id":"prom-1"}\n{"message_type":"summary","changed_snapshots":1}\n'
+    exit 0
+    ;;
+  forget) exit 0 ;;
+  ls)
+    if [ -f "$XDG_CACHE_HOME/no-env" ]; then
+      printf '{"message_type":"node","path":"/config/config.toml","type":"file"}\n'
+    else
+      printf '{"message_type":"node","path":"/config/config.toml","type":"file"}\n{"message_type":"node","path":"/config/env.toml","type":"file"}\n'
+    fi
+    exit 0
+    ;;
+  dump)
+    if [ -f "$XDG_CACHE_HOME/bad-env" ]; then
+      printf 'not = [valid\n'
+    else
+      printf 'API_KEY = "rot-secret"\nEMPTY = ""\nNUM = 7\n'
+    fi
+    exit 0
+    ;;
+  restore)
+    /bin/mkdir -p "$target/config" "$target/stacks/0/app" "$target/stacks/0/ro"
+    printf 'format = 2\n' > "$target/manifest.toml"
+    /bin/cat "$XDG_CACHE_HOME/archived-config.toml" > "$target/config/config.toml"
+    printf 'TOKEN = "restored-secret"\n' > "$target/config/env.toml"
+    printf 'services:\n  app:\n    image: busybox\n' > "$target/stacks/0/app/compose.yml"
+    /bin/chmod 0640 "$target/stacks/0/app/compose.yml"
+    printf 'nested\n' > "$target/stacks/0/ro/item.txt"
+    /bin/chmod 0550 "$target/stacks/0/ro"
+    /bin/ln -s app/compose.yml "$target/stacks/0/link"
+    exit 0
+    ;;
+esac
+exit 1
+"#;
+
+    #[test]
+    fn commit_snapshot_env_secrets_and_config_plan_work_with_fake_restic() {
+        const PROBE_ENV: &str = "HOLO_TEST_CFG_SNAP_PROBE";
+        if crate::test_support::is_probe_child(PROBE_ENV) {
+            let tmp = crate::test_support::clean_tempdir();
+            run_config_snapshot_probe(&tmp.path().canonicalize().unwrap());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = crate::test_support::exec_tempdir();
+        let bin_root = bin_dir.path().canonicalize().unwrap();
+        let cache = bin_root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_CFG_RESTIC);
+
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "config_snapshot::tests::commit_snapshot_env_secrets_and_config_plan_work_with_fake_restic",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", &bin_root)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("RESTIC_PASSWORD", "cfg-pw")
+            .env("HOLO_UID", "2000")
+            .env("HOLO_GID", "2001")
+            .env(PROBE_ENV, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_config_snapshot_probe(root: &Path) {
+        let cache = PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
+        let repo_dir = root.join("repo");
+        let data_dir = root.join("data");
+        let stack_dst = root.join("stacks/apps");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg_path = root.join("live/config.toml");
+        let archived_cfg = format!(
+            "hostname = \"nuc\"\ndata_dir = \"{}\"\nuid = \"1000\"\ngid = \"1000\"\n[stacks]\napps = \"{}\"\n",
+            data_dir.display(),
+            stack_dst.display()
+        );
+        fs::write(cache.join("archived-config.toml"), &archived_cfg).unwrap();
+        let current = Config::load_from(cfg_path, |k| match k {
+            "HOLO_DATA_DIR" => Some(data_dir.display().to_string()),
+            "HOLO_UID" => Some("2000".into()),
+            "HOLO_GID" => Some("2001".into()),
+            _ => None,
+        })
+        .unwrap();
+        let restic = Restic::prepare(&current, cache.clone(), None, None).unwrap();
+        let interrupt = Interrupt::new(&current).unwrap();
+
+        verify_commit_and_env_secrets(&restic, &current, &repo_dir, &cache, &interrupt);
+        verify_config_plan_build_and_apply(
+            &restic,
+            &current,
+            &repo_dir,
+            &data_dir,
+            &stack_dst,
+            &archived_cfg,
+            &interrupt,
+        );
+    }
+
+    fn verify_commit_and_env_secrets(
+        restic: &Restic,
+        cfg: &Config,
+        repo_dir: &Path,
+        cache: &Path,
+        interrupt: &Interrupt,
+    ) {
+        let repo_arg = repo_dir.display().to_string();
+        let manifest = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: cfg.data_dir(),
+            stacks_dir: None,
+            default_stacks_dir: false,
+            uid: 1000,
+            gid: 1000,
+            stacks: Vec::new(),
+            archives: vec![Archive::new(Kind::Config, "holo".into(), None, "live")],
+        };
+        let log_path = cache.join("restic.log");
+        let before_ok = fs::read_to_string(&log_path).unwrap_or_default();
+        let staged = stage(cfg, "cfg-pw").unwrap();
+        let committed = commit(restic, cfg, &repo_arg, &staged, &manifest, interrupt).unwrap();
+        let after_ok = fs::read_to_string(&log_path).unwrap();
+        let ok_log = &after_ok[before_ok.len()..];
+        assert_eq!(
+            (
+                committed.snapshot_id.as_str(),
+                committed.data_added_packed,
+                committed.total_bytes,
+            ),
+            ("prom-1", 120, 450)
+        );
+        assert!(
+            ok_log.contains("tag|pend-1| state:complete\n") && !ok_log.contains("state:failed:"),
+            "{ok_log}"
+        );
+
+        let mut fail_manifest = manifest.clone();
+        let mut failed_app = Archive::new(Kind::App, "plex".into(), Some("apps".into()), "live");
+        failed_app.status = manifest::Status::Failed;
+        fail_manifest.archives.push(failed_app);
+        let staged2 = stage(cfg, "cfg-pw").unwrap();
+        commit(restic, cfg, &repo_arg, &staged2, &fail_manifest, interrupt).unwrap();
+        let after_fail = fs::read_to_string(&log_path).unwrap();
+        let fail_log = &after_fail[after_ok.len()..];
+        assert!(
+            fail_log.contains("tag|pend-1| state:failed:1\n")
+                && !fail_log.contains("state:complete"),
+            "{fail_log}"
+        );
+
+        verify_commit_errors_and_env_secrets(restic, cfg, &repo_arg, cache, &manifest, interrupt);
+    }
+
+    fn verify_commit_errors_and_env_secrets(
+        restic: &Restic,
+        cfg: &Config,
+        repo_arg: &str,
+        cache: &Path,
+        manifest: &Manifest,
+        interrupt: &Interrupt,
+    ) {
+        let log_path = cache.join("restic.log");
+        let before_e3 = fs::read_to_string(&log_path).unwrap_or_default();
+        fs::write(cache.join("backup-exit3"), "").unwrap();
+        let staged3 = stage(cfg, "cfg-pw").unwrap();
+        let e3_res = commit(restic, cfg, repo_arg, &staged3, manifest, interrupt);
+        fs::remove_file(cache.join("backup-exit3")).unwrap();
+        let after_e3 = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            e3_res.is_err() && after_e3[before_e3.len()..].contains("forget|pend-bad|\n"),
+            "{}",
+            &after_e3[before_e3.len()..]
+        );
+
+        fs::write(cache.join("tag-fail"), "").unwrap();
+        let staged4 = stage(cfg, "cfg-pw").unwrap();
+        let tag_res = commit(restic, cfg, repo_arg, &staged4, manifest, interrupt);
+        fs::remove_file(cache.join("tag-fail")).unwrap();
+        let after_tag = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            tag_res.is_err() && after_tag[after_e3.len()..].contains("forget|pend-1|\n"),
+            "{}",
+            &after_tag[after_e3.len()..]
+        );
+
+        fs::write(cache.join("no-env"), "").unwrap();
+        assert_eq!(
+            snapshot_env_secrets(restic, cfg, repo_arg, "c1", Some(interrupt)).unwrap(),
+            Vec::<String>::new()
+        );
+        fs::remove_file(cache.join("no-env")).unwrap();
+        assert_eq!(
+            snapshot_env_secrets(restic, cfg, repo_arg, "c1", Some(interrupt)).unwrap(),
+            vec!["rot-secret".to_owned()]
+        );
+        fs::write(cache.join("bad-env"), "").unwrap();
+        assert!(snapshot_env_secrets(restic, cfg, repo_arg, "c1", Some(interrupt)).is_err());
+        fs::remove_file(cache.join("bad-env")).unwrap();
+    }
+
+    fn verify_config_plan_build_and_apply(
+        restic: &Restic,
+        current: &Config,
+        repo_dir: &Path,
+        data_dir: &Path,
+        stack_dst: &Path,
+        archived_cfg: &str,
+        interrupt: &Interrupt,
+    ) {
+        let manifest = Manifest {
+            format: 2,
+            version: "0.32.0".into(),
+            time: "20261220T030000Z".into(),
+            host: "nuc".into(),
+            data_dir: data_dir.to_path_buf(),
+            stacks_dir: None,
+            default_stacks_dir: false,
+            uid: 1000,
+            gid: 1000,
+            stacks: vec![manifest::Stack {
+                name: "apps".into(),
+                path: stack_dst.to_path_buf(),
+                relative: None,
+                labels_unread: false,
+            }],
+            archives: vec![Archive::new(Kind::Config, "holo".into(), None, "live")],
+        };
+        let target = RepoTarget::Local(repo_dir.to_path_buf());
+        let plan = ConfigPlan::build_from_restic(
+            restic,
+            current,
+            &target,
+            "prom-1",
+            &manifest,
+            Owner {
+                uid: 2000,
+                gid: 2001,
+            },
+            false,
+            Some(interrupt),
+        )
+        .unwrap();
+        assert!(plan.services.contains("app"));
+        let ((), report_logs) = crate::test_support::capture_logs(|| plan.report());
+        assert!(report_logs.contains("write "), "{report_logs}");
+
+        let (applied, apply_logs) =
+            crate::test_support::capture_logs(|| plan.apply(interrupt).unwrap());
+        assert!(applied);
+        assert!(
+            apply_logs.contains("wrote target uid 2000 and gid 2001"),
+            "{apply_logs}"
+        );
+        assert_eq!(
+            (
+                fs::metadata(stack_dst.join("app/compose.yml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                fs::metadata(stack_dst.join("ro"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                fs::read_link(stack_dst.join("link")).unwrap(),
+            ),
+            (0o640, 0o550, PathBuf::from("app/compose.yml"))
+        );
+
+        verify_config_plan_skip_and_replace(
+            restic,
+            current,
+            &target,
+            &manifest,
+            stack_dst,
+            archived_cfg,
+            interrupt,
+        );
+    }
+
+    fn verify_config_plan_skip_and_replace(
+        restic: &Restic,
+        current: &Config,
+        target: &RepoTarget,
+        manifest: &Manifest,
+        stack_dst: &Path,
+        archived_cfg: &str,
+        interrupt: &Interrupt,
+    ) {
+        fs::set_permissions(stack_dst.join("ro"), fs::Permissions::from_mode(0o700)).unwrap();
+        let same_owner_cfg = Config::load_from(current.path().to_path_buf(), |_| None).unwrap();
+        let plan2 = ConfigPlan::build_from_restic(
+            restic,
+            &same_owner_cfg,
+            target,
+            "prom-1",
+            manifest,
+            Owner {
+                uid: 2000,
+                gid: 2001,
+            },
+            false,
+            Some(interrupt),
+        )
+        .unwrap();
+        let ((), rep2) = crate::test_support::capture_logs(|| plan2.report());
+        assert!(rep2.contains("skip identical"), "{rep2}");
+        assert!(!plan2.apply(interrupt).unwrap());
+
+        fs::write(current.path(), archived_cfg).unwrap();
+        let plan3 = ConfigPlan::build_from_restic(
+            restic,
+            current,
+            target,
+            "prom-1",
+            manifest,
+            Owner {
+                uid: 2000,
+                gid: 2001,
+            },
+            false,
+            Some(interrupt),
+        )
+        .unwrap();
+        let ((), rep3) = crate::test_support::capture_logs(|| plan3.report());
+        assert!(rep3.contains("move "), "{rep3}");
+        assert!(plan3.apply(interrupt).unwrap());
+
+        let ((), pref_logs) = crate::test_support::capture_logs(|| report_preferences(current));
+        assert!(
+            pref_logs.contains("hostname =") && pref_logs.contains("data_dir ="),
+            "{pref_logs}"
+        );
     }
 }

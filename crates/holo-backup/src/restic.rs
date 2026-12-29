@@ -1202,6 +1202,18 @@ impl Restic {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(bin: PathBuf, password: &str, cache_dir: PathBuf) -> Self {
+        Self {
+            bin,
+            password: password.to_owned(),
+            cache_dir,
+            drive_chunk_size: None,
+            temp_dir: None,
+            no_cache: true,
+        }
+    }
+
     /// Routes per-invocation child `restic` `TMPDIR` subdirectories into
     /// `temp_dir` (which must already exist as a user-owned `0700` folder).
     pub(crate) fn with_temp_dir(mut self, temp_dir: PathBuf) -> Self {
