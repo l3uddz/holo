@@ -2610,10 +2610,28 @@ fn config_set_get_list_unset_and_path() {
     fx.set("public_domain", "example.com");
     assert_eq!(fx.read("config.toml"), "public_domain = \"example.com\"\n");
     fx.holo()
+        .env("HOLO_PUBLIC_DOMAIN", "env.example.com")
+        .args(["config", "set", "public_domain", "example.com"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "HOLO_PUBLIC_DOMAIN is set in the environment and overrides the file",
+        ));
+    fx.write("env.toml", "APP_TOKEN = \"secret-value\"\n");
+    fs::set_permissions(fx.path("env.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+    fx.holo()
         .args(["config", "get", "public_domain"])
         .assert()
         .success()
-        .stdout("example.com\n");
+        .stdout("example.com\n")
+        .stderr(predicate::str::contains("other users can read").not());
+    fs::set_permissions(fx.path("env.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+    fx.holo()
+        .args(["config", "get", "public_domain"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("other users can read"));
+    fs::set_permissions(fx.path("env.toml"), fs::Permissions::from_mode(0o600)).unwrap();
     fx.holo()
         .arg("config")
         .assert()

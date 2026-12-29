@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rustix::io::retry_on_intr;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
+const WAIT_EXITED_NOWAIT: WaitIdOptions = WaitIdOptions::EXITED.union(WaitIdOptions::NOWAIT);
+
 /// Waits until `child` has exited without reaping it (`WNOWAIT`), keeping its
 /// PID reserved so concurrent signal handlers cannot signal a reused PID
 /// before locks are updated and [`Child::wait`] reaps the process.
@@ -16,13 +18,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, wa
 ///
 /// Returns the underlying `waitid` error if waiting fails.
 pub fn wait_exited_nowait(child: &Child) -> rustix::io::Result<()> {
-    retry_on_intr(|| {
-        waitid(
-            WaitId::Pid(Pid::from_child(child)),
-            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-        )
-    })
-    .map(drop)
+    retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), WAIT_EXITED_NOWAIT)).map(drop)
 }
 
 /// Sends `signal` to process group `group`, ignoring errors such as an
@@ -158,30 +154,43 @@ fn read_pipes(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use super::*;
 
     #[test]
     fn wait_exited_nowait_keeps_child_reapable() {
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 0.15"])
+            .spawn()
+            .unwrap();
         wait_exited_nowait(&child).unwrap();
-        let status = child.wait().unwrap();
-        assert!(status.success());
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("wait_exited_nowait returned before the child exited");
+        }
+        assert!(status.unwrap().success());
     }
 
     #[test]
     fn cancel_handle_kills_and_reaps_running_probe_group() {
         let cancel = CancelHandle::new();
+        assert!(!cancel.is_cancelled());
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("child.pid");
         let worker_cancel = cancel.clone();
         let worker_pid_file = pid_file.clone();
+        let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", r#"printf '%s\n' "$$" > "$1"; exec sleep 30"#, "sh"])
+            cmd.args(["-c", r#"printf '%s\n' "$$" > "$1"; exec sleep 15"#, "sh"])
                 .arg(&worker_pid_file);
-            worker_cancel.output(&mut cmd)
+            let res = worker_cancel.output(&mut cmd);
+            let _ = done_tx.send(());
+            res
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -195,6 +204,16 @@ mod tests {
         };
 
         cancel.cancel();
+        assert!(cancel.is_cancelled());
+        if done_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            if let Ok(raw) = child_pid.parse::<i32>()
+                && let Some(pgid) = Pid::from_raw(raw)
+            {
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+            let _ = worker.join();
+            panic!("cancel did not stop running probe group {child_pid}");
+        }
         let output = worker.join().unwrap().unwrap();
         assert!(!output.status.success());
         assert!(
@@ -204,5 +223,19 @@ mod tests {
         // Subsequent probes do not even spawn once cancelled.
         let err = cancel.output(&mut Command::new("true")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn cancel_handle_untracks_finished_probes_by_matching_pid() {
+        let cancel = CancelHandle::new();
+        let out = cancel.output(&mut Command::new("true")).unwrap();
+        assert!(out.status.success());
+        assert_eq!(cancel.lock().groups, [] as [Pid; 0]);
+
+        let first = Pid::from_raw(10_001).unwrap();
+        let second = Pid::from_raw(10_002).unwrap();
+        cancel.lock().groups.extend([first, second]);
+        cancel.untrack(first);
+        assert_eq!(cancel.lock().groups, [second]);
     }
 }

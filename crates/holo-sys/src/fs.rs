@@ -559,4 +559,124 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
         }
     }
+
+    #[test]
+    fn next_temp_counter_advances_and_parent_sync_error_formats_source() {
+        use std::error::Error as _;
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("counter.toml");
+        let before = next_temp_counter();
+        replace(&path, b"one\n", AtomicWrite::ephemeral()).unwrap();
+        replace(&path, b"two\n", AtomicWrite::ephemeral()).unwrap();
+        let after = next_temp_counter();
+        assert!(after >= before + 2 && after >= 2, "{before} -> {after}");
+
+        let err = ParentSyncError {
+            dir: PathBuf::from("/tmp/example"),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(err.to_string(), "failed to sync /tmp/example");
+        assert!(
+            err.source()
+                .is_some_and(|src| src.to_string().contains("denied"))
+        );
+    }
+
+    #[test]
+    fn cleanup_temp_ignores_not_found_and_reports_other_removal_errors() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing.tmp");
+        let kept = cleanup_temp(&missing, anyhow::anyhow!("write failed"));
+        assert_eq!(kept.to_string(), "write failed");
+
+        let dir = tmp.path().join("stuck.tmp");
+        fs::create_dir(&dir).unwrap();
+        let wrapped = cleanup_temp(&dir, anyhow::anyhow!("write failed"));
+        assert!(
+            wrapped.to_string().contains("could not be removed"),
+            "{wrapped:#}"
+        );
+    }
+
+    #[test]
+    fn existing_prefix_and_is_regular_distinguish_dangling_loops_and_notdir() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let regular = root.join("file");
+        fs::write(&regular, "data").unwrap();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        let loop_link = root.join("loop");
+        symlink(&loop_link, &loop_link).unwrap();
+
+        assert!(is_regular(&regular).unwrap());
+        assert!(!is_regular(&root.join("absent")).unwrap());
+        assert!(!is_regular(&dangling).unwrap());
+        assert!(is_regular(&regular.join("child")).is_err());
+
+        assert!(existing_prefix(&regular.join("child")).is_err());
+        let dangling_err = existing_prefix(&dangling).unwrap_err();
+        assert!(
+            dangling_err.to_string().contains("is a dangling link"),
+            "{dangling_err:#}"
+        );
+        assert_eq!(
+            existing_prefix_or_dangling(&dangling).unwrap(),
+            root.join("dangling")
+        );
+        assert!(existing_prefix_or_dangling(&loop_link).is_err());
+        assert!(existing_prefix_or_dangling(&regular.join("child")).is_err());
+    }
+
+    #[test]
+    fn create_unique_temp_keeps_exact_255_byte_sibling_and_falls_back_at_256() {
+        let tmp = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let make_target = |target_len: usize| {
+            let n = next_temp_counter();
+            let suffix = format!(".{pid}.{n}.tmp");
+            let name_len = target_len - 1 - suffix.len();
+            tmp.path().join("x".repeat(name_len))
+        };
+
+        // Retry once if a concurrent test crossed a decimal digit boundary in TEMP_COUNTER.
+        let mut exact_checked = false;
+        for _ in 0..3 {
+            let path = make_target(255);
+            let (chosen, ()) =
+                create_unique_temp(&path, true, ".holo", "test", |_| Ok(Some(()))).unwrap();
+            let chosen_name = chosen.file_name().unwrap().to_str().unwrap();
+            if chosen_name.len() == 255 {
+                assert!(chosen_name.starts_with(".xxx"), "{chosen_name}");
+                exact_checked = true;
+                break;
+            }
+        }
+        assert!(exact_checked, "failed to observe exact 255-byte candidate");
+
+        let over = make_target(256);
+        let (fallback, ()) =
+            create_unique_temp(&over, true, ".holo", "test", |_| Ok(Some(()))).unwrap();
+        let fallback_name = fallback.file_name().unwrap().to_str().unwrap();
+        assert!(fallback_name.starts_with(".holo."), "{fallback_name}");
+    }
+
+    #[test]
+    fn create_temp_applies_private_mode_at_creation_and_skips_existing_names() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("env.toml");
+        let pid = std::process::id();
+        let base = next_temp_counter();
+        for offset in 0..25_u32 {
+            let sibling = hidden_sibling(&path, &format!(".{pid}.{}.tmp", base + offset)).unwrap();
+            fs::write(sibling, "occupied").unwrap();
+        }
+
+        let (created, _file) = create_temp(&path, AtomicWrite::private()).unwrap();
+        assert_eq!(
+            fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

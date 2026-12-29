@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn parses_every_field_and_keeps_escaped_characters() {
         let mounts = parse(
-            b"98 35 0:40 /apps /app/cache\\040files rw,noatime shared:31 - btrfs /dev/loop0 rw,user_subvol_rm_allowed,subvolid=256\n\
+            b"98 35 0:40 /apps /app/cache\\040files\\134sub rw,noatime shared:31 - btrfs /dev/loop0 rw,user_subvol_rm_allowed,subvolid=256\n\
               20 10 0:7 / /tmp rw - tmpfs tmpfs rw\n\
               broken line\n",
         );
@@ -119,7 +119,7 @@ mod tests {
             mounts,
             [
                 Mount {
-                    path: PathBuf::from("/app/cache files"),
+                    path: PathBuf::from("/app/cache files\\sub"),
                     root: PathBuf::from("/apps"),
                     fstype: "btrfs".to_owned(),
                     source: PathBuf::from("/dev/loop0"),

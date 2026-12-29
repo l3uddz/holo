@@ -940,6 +940,8 @@ mod tests {
         let mut config = Config::load_from(path.clone(), no_env).unwrap();
 
         config.add_stack("edge", Path::new("/srv/edge")).unwrap();
+        assert!(config.check_stack_name_free("edge").is_err());
+        assert!(config.check_stack_name_free("fresh").is_ok());
         assert!(config.add_stack("edge", Path::new("/srv/other")).is_err());
         assert!(config.add_stack("rel", Path::new("relative")).is_err());
         assert!(config.add_stack("same", Path::new("/srv/edge")).is_err());
@@ -1085,5 +1087,33 @@ mod tests {
         assert!(err.to_string().contains("concurrently"), "{err}");
         let reloaded = Config::load_from(file, |_| None).unwrap();
         assert!(!reloaded.stacks().contains_key("inner"));
+    }
+
+    #[test]
+    fn load_from_scrubs_restic_password_from_config_load_error() {
+        let tmp = TempDir::new().unwrap();
+        let secret = "restic-load-secret-value";
+        let dir = tmp.path().join(secret);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        fs::write(&cfg, "not valid toml = [\n").unwrap();
+
+        let err = Config::load_from(cfg, |name| {
+            (name == "RESTIC_PASSWORD").then(|| secret.to_owned())
+        })
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(!text.contains(secret), "{text}");
+        assert!(text.contains("********"), "{text}");
+    }
+
+    #[test]
+    fn backup_min_free_parses_default_and_configured_sizes() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("c.toml"), no_env).unwrap();
+        assert_eq!(config.backup_min_free(), 0);
+
+        config.set(Key::BackupMinFree, "512M").unwrap();
+        assert_eq!(config.backup_min_free(), 512 * 1024 * 1024);
     }
 }

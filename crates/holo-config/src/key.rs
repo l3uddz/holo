@@ -356,8 +356,8 @@ fn is_valid_verify_rotate(raw: &str) -> bool {
 fn is_valid_verify_percent(raw: &str) -> bool {
     let (int_part, frac_part) = match raw.split_once('.') {
         Some((int, frac)) if !int.is_empty() && !frac.is_empty() => (int, frac),
-        None if !raw.is_empty() => (raw, ""),
-        Some(_) | None => return false,
+        None => (raw, ""),
+        Some(_) => return false,
     };
     if !int_part.bytes().all(|byte| byte.is_ascii_digit())
         || !frac_part.bytes().all(|byte| byte.is_ascii_digit())
@@ -762,16 +762,21 @@ mod tests {
             "100%",
             "100.0%",
             "1K",
+            "9007199254740991K",
             "500M",
+            "8796093022207M",
             "2G",
+            "8589934591G",
             "8388607T",
         ] {
             assert!(Key::BackupVerifyData.validate(valid).is_ok(), "{valid}");
         }
+        let underflow = format!("0.{}1%", "0".repeat(330));
         for invalid in [
             "",
             "0%",
             "0.0%",
+            underflow.as_str(),
             "100.000000000000001%",
             "100.1%",
             "101%",
@@ -789,6 +794,9 @@ mod tests {
             "M",
             "500MiB",
             "5",
+            "9007199254740992K",
+            "8796093022208M",
+            "8589934592G",
             "8388608T",
             "all\0",
         ] {
@@ -796,6 +804,16 @@ mod tests {
                 Key::BackupVerifyData.validate(invalid).is_err(),
                 "{invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn every_key_has_a_distinct_non_empty_description() {
+        let mut seen = HashSet::new();
+        for key in Key::ALL {
+            let desc = key.description();
+            assert!(!desc.is_empty() && desc != "xyzzy", "{key:?}: {desc:?}");
+            assert!(seen.insert(desc), "duplicate description for {key:?}");
         }
     }
 }

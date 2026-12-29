@@ -595,4 +595,41 @@ mod tests {
         assert_eq!(device_name(&link), "dm-1");
         assert_eq!(device_name(Path::new("/nonexistent/loop7")), "loop7");
     }
+
+    #[test]
+    fn filesystem_rejects_empty_device_and_matches_present_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        fs::create_dir_all(dir.path().join(uuid).join("devices/sda1")).unwrap();
+        assert_eq!(filesystem(dir.path(), "sda1").unwrap(), uuid);
+        assert!(filesystem(dir.path(), "").is_err());
+    }
+
+    #[test]
+    fn data_dir_line_distinguishes_top_mount_from_subvolume_and_subdir() {
+        let make = |data_dir: &str, mount_path: &str, mount_root: &str| Report {
+            uuid: "u".to_owned(),
+            mount: Mount {
+                path: PathBuf::from(mount_path),
+                root: PathBuf::from(mount_root),
+                fstype: "btrfs".to_owned(),
+                source: PathBuf::from("/dev/sda1"),
+                user_delete: false,
+            },
+            data_dir: PathBuf::from(data_dir),
+            size: 0,
+            groups: Groups::Mixed(data(0, 0)),
+            system: data(0, 0),
+            reclaim: Reclaim {
+                threshold: None,
+                dynamic: false,
+                periodic: false,
+            },
+            operation: None,
+            images: Vec::new(),
+        };
+        assert!(data_dir_line(&make("/opt", "/opt", "/")).contains("the top of the filesystem"));
+        assert!(data_dir_line(&make("/opt", "/opt", "/@opt")).contains("inside the filesystem"));
+        assert!(data_dir_line(&make("/opt/apps", "/opt", "/")).contains("inside the filesystem"));
+    }
 }

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -42,16 +42,22 @@ pub fn read_or_empty(path: &Path) -> Result<String> {
         Err(err) => err,
     };
     if err.kind() == ErrorKind::NotFound {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_symlink() => return Err(dangling_link_error(path, "read it")),
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(String::new()),
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to check {}", path.display()));
-            }
-            Ok(_) => {}
-        }
+        return classify_missing_file(path, err, fs::symlink_metadata(path));
     }
     Err(err).with_context(|| format!("failed to read {}", path.display()))
+}
+
+fn classify_missing_file(
+    path: &Path,
+    read_err: io::Error,
+    meta: io::Result<fs::Metadata>,
+) -> Result<String> {
+    match meta {
+        Ok(meta) if meta.is_symlink() => Err(dangling_link_error(path, "read it")),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("failed to check {}", path.display())),
+        Ok(_) => Err(read_err).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 /// Builds the error for a link to a missing target.
@@ -317,5 +323,34 @@ mod tests {
     fn stack_paths_refuse_parent_components() {
         let err = parse("[stacks]\nedge = \"/srv/x/../edge\"\n").unwrap_err();
         assert_eq!(err.to_string(), "stack `edge` path must not contain `..`");
+    }
+
+    #[test]
+    fn classify_missing_file_distinguishes_absent_raced_regular_and_inspect_errors() {
+        let tmp = TempDir::new().unwrap();
+        let regular = tmp.path().join("config.toml");
+        fs::write(&regular, "").unwrap();
+        let regular_meta = fs::symlink_metadata(&regular);
+        let read_err = || io::Error::new(ErrorKind::NotFound, "gone");
+
+        let raced = classify_missing_file(&regular, read_err(), regular_meta).unwrap_err();
+        assert!(format!("{raced:#}").contains("failed to read"), "{raced:#}");
+
+        let missing = tmp.path().join("absent.toml");
+        assert_eq!(
+            classify_missing_file(&missing, read_err(), fs::symlink_metadata(&missing)).unwrap(),
+            ""
+        );
+
+        let denied = classify_missing_file(
+            &missing,
+            read_err(),
+            Err(io::Error::new(ErrorKind::PermissionDenied, "denied")),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{denied:#}").contains("failed to check"),
+            "{denied:#}"
+        );
     }
 }

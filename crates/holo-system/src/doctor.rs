@@ -649,6 +649,11 @@ mod tests {
         let broken = check_stacks(&config);
         assert_eq!(broken.status, Status::Fail);
         assert!(broken.detail.contains("apps missing"), "{}", broken.detail);
+        assert!(
+            broken.detail.contains("(1/2 available)"),
+            "{}",
+            broken.detail
+        );
     }
 
     #[test]
@@ -660,14 +665,40 @@ mod tests {
         config.set_variable("TUNNEL_TOKEN", "s3cret-value").unwrap();
         let ok = check_env(&config);
         assert_eq!(ok.status, Status::Ok);
-        assert!(ok.detail.contains("mode 0600, 1 variable"), "{}", ok.detail);
+        assert!(
+            ok.detail.contains("mode 0600, 1 variable)"),
+            "{}",
+            ok.detail
+        );
         assert!(!ok.detail.contains("s3cret"));
+
+        config.set_variable("GHCR_TOKEN", "s3cret-two").unwrap();
+        let plural = check_env(&config);
+        assert_eq!(plural.status, Status::Ok);
+        assert!(
+            plural.detail.contains("mode 0600, 2 variables)"),
+            "{}",
+            plural.detail
+        );
 
         fs::set_permissions(config.env_path(), fs::Permissions::from_mode(0o644)).unwrap();
         let warn = check_env(&config);
         assert_eq!(warn.status, Status::Warn);
         assert!(warn.detail.contains("mode 0644"), "{}", warn.detail);
         assert!(warn.detail.contains("chmod 600"), "{}", warn.detail);
+
+        // Non-NotFound inspect error (parent is a file -> ENOTDIR) warns instead of skipping.
+        let bad_cfg_dir = TempDir::new().unwrap();
+        let bad_cfg_path = bad_cfg_dir.path().join("sub/config.toml");
+        let bad_cfg = Config::load_from(bad_cfg_path, |_| None).unwrap();
+        fs::write(bad_cfg_dir.path().join("sub"), "file").unwrap();
+        let inspect_err = check_env(&bad_cfg);
+        assert_eq!(inspect_err.status, Status::Warn);
+        assert!(
+            inspect_err.detail.contains("cannot inspect"),
+            "{}",
+            inspect_err.detail
+        );
     }
 
     #[test]
@@ -745,5 +776,97 @@ mod tests {
             Check::new(Status::Ok, "credentials", "set: RESTIC_PASSWORD")
         );
         assert!(!check.detail.contains("super-secret"));
+    }
+
+    #[test]
+    fn config_check_warns_when_missing_or_only_one_of_uid_gid_is_set() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let missing = Config::load_from(cfg_path.clone(), |_| None).unwrap();
+        assert_eq!(check_config(&missing).status, Status::Warn);
+
+        let mut uid_only = Config::load_from(cfg_path.clone(), |_| None).unwrap();
+        uid_only.set(Key::Uid, "1000").unwrap();
+        assert_eq!(check_config(&uid_only).status, Status::Warn);
+
+        let mut gid_only = Config::load_from(tmp.path().join("gid.toml"), |_| None).unwrap();
+        gid_only.set(Key::Gid, "1000").unwrap();
+        assert_eq!(check_config(&gid_only).status, Status::Warn);
+
+        uid_only.set(Key::Gid, "1000").unwrap();
+        assert_eq!(check_config(&uid_only).status, Status::Ok);
+    }
+
+    #[test]
+    fn data_dir_check_handles_dir_file_missing_and_unreadable_parent() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+
+        let dir = tmp.path().join("opt");
+        fs::create_dir(&dir).unwrap();
+        config.set(Key::DataDir, dir.to_str().unwrap()).unwrap();
+        assert_eq!(check_data_dir(&config).status, Status::Ok);
+
+        let file = tmp.path().join("file");
+        fs::write(&file, "").unwrap();
+        config.set(Key::DataDir, file.to_str().unwrap()).unwrap();
+        let not_dir = check_data_dir(&config);
+        assert_eq!(not_dir.status, Status::Fail);
+        assert!(
+            not_dir.detail.contains("is not a directory"),
+            "{}",
+            not_dir.detail
+        );
+
+        let absent = tmp.path().join("absent");
+        config.set(Key::DataDir, absent.to_str().unwrap()).unwrap();
+        let missing = check_data_dir(&config);
+        assert_eq!(missing.status, Status::Warn);
+        assert!(
+            missing.detail.contains("does not exist yet"),
+            "{}",
+            missing.detail
+        );
+
+        let impossible = file.join("child");
+        config
+            .set(Key::DataDir, impossible.to_str().unwrap())
+            .unwrap();
+        let unreadable = check_data_dir(&config);
+        assert_eq!(unreadable.status, Status::Fail);
+        assert!(
+            unreadable.detail.contains("cannot read"),
+            "{}",
+            unreadable.detail
+        );
+    }
+
+    #[test]
+    fn probe_reads_large_stdout_and_distinguishes_not_found_from_exec_error() {
+        let big = run_probe_with_timeout(
+            "sh",
+            &["-c", "printf '%4096s' ''"],
+            &[],
+            Duration::from_secs(5),
+        );
+        let Probe::Ok(output) = big else {
+            panic!("expected Probe::Ok for 4 KiB output");
+        };
+        assert_eq!(output.len(), 4096);
+
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("no-such-bin");
+        assert!(matches!(
+            run_probe_with_timeout(missing.to_str().unwrap(), &[], &[], Duration::from_secs(1)),
+            Probe::NotFound
+        ));
+
+        let bad = tmp.path().join("badfmt");
+        fs::write(&bad, b"\x7fELFnot-an-elf").unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            run_probe_with_timeout(bad.to_str().unwrap(), &[], &[], Duration::from_secs(1)),
+            Probe::Error(_)
+        ));
     }
 }

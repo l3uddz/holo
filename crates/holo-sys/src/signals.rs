@@ -48,7 +48,6 @@ fn unignored_from_status(signals: &[i32], path: &Path) -> SignalFilter {
         .filter(|&signal| {
             u32::try_from(signal.saturating_sub(1))
                 .ok()
-                .filter(|_| signal > 0)
                 .and_then(|bit| 1_u64.checked_shl(bit))
                 .is_some_and(|flag| mask & flag == 0)
         })
@@ -201,13 +200,6 @@ mod tests {
 
     use super::*;
 
-    fn is_default_enabled(signal: i32) -> bool {
-        lock_registry()
-            .iter()
-            .find(|entry| entry.signal == signal)
-            .is_some_and(|entry| entry.default_enabled.load(Ordering::SeqCst))
-    }
-
     #[test]
     fn unknown_signal_dispositions_leave_both_terminal_signals_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -225,19 +217,20 @@ mod tests {
     fn nested_scopes_refcount_default_suppression() {
         let mut outer = ConditionalDefaults::register(&[SIGUSR2], "register SIGUSR2").unwrap();
         let mut inner = ConditionalDefaults::register(&[SIGUSR2], "register SIGUSR2").unwrap();
-        assert!(is_default_enabled(SIGUSR2));
+        assert_eq!(default_enabled(9_999), None);
+        assert_eq!(default_enabled(SIGUSR2), Some(true));
 
         outer.suppress();
-        assert!(!is_default_enabled(SIGUSR2));
+        assert_eq!(default_enabled(SIGUSR2), Some(false));
 
         inner.suppress();
-        assert!(!is_default_enabled(SIGUSR2));
+        assert_eq!(default_enabled(SIGUSR2), Some(false));
 
         drop(inner);
-        assert!(!is_default_enabled(SIGUSR2));
+        assert_eq!(default_enabled(SIGUSR2), Some(false));
 
         outer.restore();
-        assert!(is_default_enabled(SIGUSR2));
+        assert_eq!(default_enabled(SIGUSR2), Some(true));
     }
 
     #[test]
@@ -274,7 +267,7 @@ mod tests {
 
         std::fs::write(&path, "Name:\tholo\nSigIgn:\t0000000000000000\n").unwrap();
         assert_eq!(
-            unignored_from_status(&[SIGINT, SIGTERM, SIGHUP], &path),
+            unignored_from_status(&[0, -1, SIGINT, SIGTERM, SIGHUP, 65], &path),
             SignalFilter::Known(vec![SIGINT, SIGTERM, SIGHUP])
         );
     }
