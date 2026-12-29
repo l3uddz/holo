@@ -126,3 +126,76 @@ fn shortcut_path(app: &App, code: char) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::{Arg, ArgAction, Command};
+    use holo_docker::overview::{Overview, StackOverview};
+
+    use super::*;
+    use crate::backups::Backups;
+    use crate::palette::Catalog;
+
+    fn sample_app() -> App {
+        let mut cli = Command::new("holo")
+            .subcommand(
+                Command::new("update")
+                    .arg(Arg::new("check").long("check").action(ArgAction::SetTrue)),
+            )
+            .subcommand(
+                Command::new("docker")
+                    .subcommand(Command::new("config").arg(Arg::new("stacks")))
+                    .subcommand(Command::new("up").arg(Arg::new("stacks")))
+                    .subcommand(Command::new("down").arg(Arg::new("stacks"))),
+            );
+        cli.build();
+        let mut app = App {
+            catalog: Catalog::new(&cli),
+            backups: Backups::new(|| Ok(None)),
+            ..App::default()
+        };
+        app.refresh(Ok(Overview {
+            stacks: vec![StackOverview {
+                name: "apps".into(),
+                path: PathBuf::from("/srv/apps"),
+                enabled: true,
+                issue: None,
+                rows: Vec::new(),
+            }],
+            docker_available: true,
+        }));
+        app
+    }
+
+    #[test]
+    fn shortcuts_open_selected_palette_run_update_check_and_ignore_output_pane() {
+        let mut app = sample_app();
+
+        // `:` opens the palette with row 0 selected.
+        request_shortcut(&mut app, ':');
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(0));
+        app.overlay = None;
+
+        // `v` triggers `update --check`; `c` triggers `docker config apps` without `--check`.
+        let update = request_shortcut(&mut app, 'v');
+        let Effect::Run(action) = update else {
+            panic!("expected Run for update --check");
+        };
+        assert_eq!(action.args, ["update", "--check"]);
+
+        let config = request_shortcut(&mut app, 'c');
+        let Effect::Run(action) = config else {
+            panic!("expected Run for docker config");
+        };
+        assert_eq!(action.args, ["docker", "config", "apps"]);
+
+        // Stack shortcuts `c`/`u`/`d` are disabled while the Output pane has focus.
+        app.focus = Pane::Output;
+        for code in ['c', 'u', 'd'] {
+            assert!(matches!(request_shortcut(&mut app, code), Effect::None));
+            assert!(app.pending().is_none());
+        }
+    }
+}

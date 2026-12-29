@@ -971,4 +971,49 @@ mod tests {
             "remote probe {pid} survived drop"
         );
     }
+
+    #[test]
+    fn refresh_starts_remote_only_when_showing_and_stale_and_filter_matches_place() {
+        use std::path::PathBuf;
+
+        use holo_backup::overview::ScheduleStatus;
+
+        let mut backups = Backups::new(|| Ok(None));
+        let same_facts = || BackupFacts {
+            local_enabled: true,
+            folder: Some(PathBuf::from("/srv/backups/repo")),
+            host: Some("host-a".into()),
+            remote_location: None,
+            local: Ok(vec![LocalRun {
+                name: "20261201T030000Z".into(),
+                state: LocalRunState::Complete,
+                apps: 1,
+                bytes: 512,
+                modes: "snapshot".into(),
+            }]),
+            schedule: Ok(ScheduleStatus::Off),
+        };
+        // Mark stale while hidden (`showing = false`); refresh must not start listing.
+        backups.refresh(same_facts(), None, false);
+        backups.after_command(false);
+        assert!(!backups.listing());
+
+        // While still hidden (`showing = false`), stale facts do not start a listing.
+        backups.refresh(same_facts(), None, false);
+        assert!(!backups.listing());
+
+        // Showing while stale starts a listing, and clears stale once finished.
+        backups.refresh(same_facts(), None, true);
+        assert!(backups.listing());
+        backups.wait_for_remote();
+        assert!(!backups.listing());
+
+        // Showing when no longer stale does not start another listing.
+        backups.refresh(same_facts(), None, true);
+        assert!(!backups.listing());
+
+        // `RunRow::matches_lower` matches on `place` alone (`local`).
+        assert_eq!(backups.visible_rows(Some("local")).len(), 1);
+        assert_eq!(backups.visible_rows(Some("remote")).len(), 0);
+    }
 }

@@ -89,13 +89,18 @@ impl Control {
 
     fn wait_while_paused(&self) -> bool {
         let mut state = self.lock();
-        while state.run == RunState::Paused {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match state.run {
+                RunState::Running => return true,
+                RunState::Stopped => return false,
+                RunState::Paused => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
         }
-        state.run != RunState::Stopped
     }
 
     fn wait_interval(&self, interval: Duration) -> bool {
@@ -273,7 +278,10 @@ fn poll<T>(
         if !control.wait_while_paused() {
             break;
         }
-        if send.send(make()).is_err() || !control.wait_interval(interval) {
+        if send.send(make()).is_err() {
+            break;
+        }
+        if !control.wait_interval(interval) {
             break;
         }
     }
@@ -468,5 +476,103 @@ mod tests {
                 (None, 4),
             ]
         );
+    }
+
+    #[test]
+    fn control_and_refresh_handle_wake_backups_pause_resume_and_stop() {
+        let control = Control::default();
+        assert!(!control.take_force_local());
+        control.wake();
+        assert!(control.take_force_local());
+        assert!(!control.take_force_local());
+        assert!(control.wait_interval(Duration::from_millis(50)));
+        control.stop();
+        assert!(!control.wait_interval(Duration::from_millis(50)));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_worker = Arc::clone(&seen);
+        let refresh =
+            Refresh::start_with(Duration::from_millis(200), move |show_backups, force, _| {
+                seen_worker
+                    .lock()
+                    .unwrap()
+                    .push((show_backups.load(Ordering::Acquire), force));
+                Ok(Snapshot {
+                    stacks: Overview::default(),
+                    backups: None,
+                })
+            })
+            .unwrap();
+
+        let wait_for = |target: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                for _ in refresh.drain() {}
+                if seen.lock().unwrap().len() >= target {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {target}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        wait_for(1);
+        refresh.set_backups(true);
+        wait_for(2);
+        assert_eq!(seen.lock().unwrap()[1], (true, true));
+
+        refresh.pause();
+        refresh.request();
+        thread::sleep(Duration::from_millis(25));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        refresh.resume();
+        wait_for(3);
+        assert_eq!(seen.lock().unwrap()[2], (true, true));
+    }
+
+    #[test]
+    fn snapshot_omits_backups_when_hidden_or_cancelled() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const BIN_ENV: &str = "HOLO_TEST_TUI_REFRESH_BIN";
+        const TEST: &str = "refresh::tests::snapshot_omits_backups_when_hidden_or_cancelled";
+        let Some(bin_dir) = std::env::var_os(BIN_ENV) else {
+            let exe = std::env::current_exe().unwrap();
+            let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+            let bin = tmp.path().join("bin");
+            let conf = tmp.path().join("config");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(conf.join("holo")).unwrap();
+            std::fs::write(conf.join("holo/config.toml"), "backup_keep_local = 0\n").unwrap();
+            let output = Command::new(&exe)
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(BIN_ENV, &bin)
+                .env("XDG_CONFIG_HOME", &conf)
+                .env("PATH", &bin)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "refresh snapshot probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let docker = PathBuf::from(bin_dir).join("docker");
+        std::fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cache = None;
+        let active = CancelHandle::new();
+        let hidden = snapshot(&AtomicBool::new(false), false, &mut cache, &active).unwrap();
+        assert!(hidden.backups.is_none());
+
+        let cancelled = CancelHandle::new();
+        cancelled.cancel();
+        let skipped = snapshot(&AtomicBool::new(true), false, &mut cache, &cancelled).unwrap();
+        assert!(skipped.backups.is_none());
     }
 }

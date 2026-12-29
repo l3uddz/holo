@@ -418,6 +418,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn field_value_handles_multi_args_counts_and_control_chars() {
+        let multi = FieldValue::from_arg(&Arg::new("items").num_args(1..=3)).unwrap();
+        assert!(matches!(multi, FieldValue::Text { multiple: true, .. }));
+        let single = FieldValue::from_arg(&Arg::new("one").num_args(0..=1)).unwrap();
+        assert!(matches!(
+            single,
+            FieldValue::Text {
+                multiple: false,
+                ..
+            }
+        ));
+
+        assert!(FieldValue::Count(0).is_unset());
+        assert!(!FieldValue::Count(1).is_unset());
+
+        let mut text = String::from("ab");
+        assert!(!edit_text(
+            &mut text,
+            KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE)
+        ));
+        assert_eq!(text, "ab");
+    }
+
+    #[test]
+    fn form_edit_moves_up_with_up_backtab_and_shift_tab() {
+        let mut cli = Command::new("holo").subcommand(
+            Command::new("docker").subcommand(
+                Command::new("up")
+                    .arg(Arg::new("stacks"))
+                    .arg(Arg::new("pull").long("pull").action(ArgAction::SetTrue)),
+            ),
+        );
+        cli.build();
+        let catalog = Catalog::new(&cli);
+        let mut form = open(&catalog, "docker up");
+        assert!(form.fields.len() >= 2);
+        for key in [
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+        ] {
+            form.selection.select(Some(1));
+            form.edit(key);
+            assert_eq!(form.selection.selected(), Some(0));
+        }
+    }
+
     fn open(catalog: &Catalog, path: &str) -> Form {
         let (index, entry) = catalog
             .entries

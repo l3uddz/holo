@@ -752,4 +752,78 @@ pub(crate) mod tests {
             ]
         );
     }
+
+    #[test]
+    fn builtin_orders_global_flags_after_local_and_checks_prefill_and_rank() {
+        let cmd = Command::new("sample")
+            .arg(
+                Arg::new("verbose")
+                    .long("verbose")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(Arg::new("quiet").long("quiet").action(ArgAction::SetTrue))
+            .arg(Arg::new("after").long("after").action(ArgAction::SetTrue));
+        let entry = Entry::builtin("sample", &cmd);
+        let ids: Vec<_> = entry.fields.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["verbose", "quiet", "after"]);
+
+        let global_cmd = Command::new("sample")
+            .arg(
+                Arg::new("verbose")
+                    .long("verbose")
+                    .global(true)
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("quiet")
+                    .long("quiet")
+                    .global(true)
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(Arg::new("after").long("after").action(ArgAction::SetTrue));
+        let global_entry = Entry::builtin("sample", &global_cmd);
+        let global_ids: Vec<_> = global_entry.fields.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(global_ids, ["after", "verbose", "quiet"]);
+
+        let docker_up = Entry::builtin("docker up", &Command::new("up"));
+        assert!(docker_up.prefill("stacks").is_some());
+        assert!(docker_up.prefill("other").is_none());
+        assert!(entry.prefill("stacks").is_none());
+
+        assert_eq!(rank("docker up", "doo"), None);
+        assert_eq!(rank("alpha beta gamma", "bb"), None);
+    }
+
+    #[test]
+    fn check_verifies_single_field_and_policy_flag_requirements() {
+        let one_arg =
+            Command::new("solo").arg(Arg::new("flag").long("flag").action(ArgAction::SetTrue));
+        let solo_entry = Entry::builtin("solo", &one_arg);
+        let mut errors = Vec::new();
+        check_fields(&solo_entry, &one_arg, &mut errors);
+        assert_eq!(errors, Vec::<String>::new());
+
+        let non_toggle = Command::new("holo").subcommand(
+            Command::new("update").arg(Arg::new("check").long("check").action(ArgAction::Set)),
+        );
+        assert!(
+            check(&non_toggle)
+                .iter()
+                .any(|e| e == "Unknown policy flag: update check (--check)")
+        );
+
+        let hidden = Command::new("holo").subcommand(
+            Command::new("update").arg(
+                Arg::new("check")
+                    .long("check")
+                    .hide(true)
+                    .action(ArgAction::SetTrue),
+            ),
+        );
+        assert!(
+            check(&hidden)
+                .iter()
+                .any(|e| e == "Unknown policy flag: update check (--check)")
+        );
+    }
 }

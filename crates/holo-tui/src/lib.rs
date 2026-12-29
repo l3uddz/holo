@@ -83,7 +83,7 @@ fn interact(
         for view in refresh.drain() {
             app.apply_refresh(view);
         }
-        if app.poll_remote() && app.show_backups {
+        if should_refresh_after_remote_poll(app.poll_remote(), app.show_backups) {
             refresh.request();
         }
         let more_pending = poll_runner(&mut runner, &mut app, &refresh)?;
@@ -160,6 +160,10 @@ fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) ->
         return Ok(false);
     }
     Ok(polled.more_pending)
+}
+
+fn should_refresh_after_remote_poll(mismatched: bool, show_backups: bool) -> bool {
+    mismatched && show_backups
 }
 
 fn refresh_after_command(app: &mut App, refresh: &Refresh) {
@@ -245,5 +249,95 @@ mod tests {
         let cfg_direct = Config::load_from(path, |_| None).unwrap();
         assert!(remote_a.matches_config(&cfg_direct));
         assert!(!local_a.matches_config(&cfg_direct));
+    }
+
+    #[test]
+    fn check_reports_unclassified_commands_and_remote_poll_gate_checks_both_flags() {
+        let bad = clap::Command::new("holo").subcommand(clap::Command::new("mystery"));
+        assert_ne!(check(&bad), Vec::<String>::new());
+
+        assert!(should_refresh_after_remote_poll(true, true));
+        assert!(!should_refresh_after_remote_poll(false, true));
+        assert!(!should_refresh_after_remote_poll(true, false));
+    }
+
+    #[test]
+    fn refresh_after_command_and_verify_live_backup_target_enforce_live_config() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        const CONF_ENV: &str = "HOLO_TEST_TUI_LIB_CONF";
+        const BIN_ENV: &str = "HOLO_TEST_TUI_LIB_BIN";
+        const TEST: &str =
+            "tests::refresh_after_command_and_verify_live_backup_target_enforce_live_config";
+        let Some(conf_dir) = std::env::var_os(CONF_ENV) else {
+            let exe = std::env::current_exe().unwrap();
+            let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+            let bin = tmp.path().join("bin");
+            let conf = tmp.path().join("config");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(conf.join("holo")).unwrap();
+            let output = Command::new(&exe)
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(CONF_ENV, &conf)
+                .env(BIN_ENV, &bin)
+                .env("XDG_CONFIG_HOME", &conf)
+                .env("PATH", &bin)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "lib verify probe failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let docker = PathBuf::from(std::env::var_os(BIN_ENV).unwrap()).join("docker");
+        std::fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg_path = PathBuf::from(conf_dir).join("holo/config.toml");
+        std::fs::write(
+            &cfg_path,
+            "hostname = \"host-a\"\nbackup_remote = \"r2:bucket-a\"\nbackup_dir = \"/srv/a\"\n",
+        )
+        .unwrap();
+
+        let refresh = Refresh::start().unwrap();
+        let mut app = App {
+            backups: backups::Backups::new(|| Ok(None)),
+            show_backups: true,
+            ..App::default()
+        };
+        refresh_after_command(&mut app, &refresh);
+        assert!(app.backups.listing());
+        app.backups.stop();
+
+        let live_cfg = Config::load().unwrap();
+        let target = BackupTarget::Remote(remote_location(&live_cfg));
+        let action =
+            Action::builtin("backup show", vec![], vec!["r1".into()]).with_backup_target(target);
+        assert!(verify_live_backup_target(&action, &mut app, &refresh));
+
+        std::fs::write(
+            &cfg_path,
+            "hostname = \"host-b\"\nbackup_remote = \"r2:bucket-b\"\nbackup_dir = \"/srv/b\"\n",
+        )
+        .unwrap();
+        assert!(!verify_live_backup_target(&action, &mut app, &refresh));
+        assert_eq!(app.hint.as_deref(), Some(REPO_CHANGED));
+        app.backups.stop();
+
+        std::fs::write(&cfg_path, "not valid toml = [\n").unwrap();
+        assert!(!verify_live_backup_target(&action, &mut app, &refresh));
+        assert!(
+            app.hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("Could not read configuration"))
+        );
+        app.backups.stop();
     }
 }

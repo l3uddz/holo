@@ -167,13 +167,12 @@ impl Runner {
         for _ in 0..BATCH_SIZE {
             let chunk = match self.output.fill_buf() {
                 Ok(chunk) => chunk,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock && self.exited.is_none() => {
-                    return Ok(false);
-                }
-                // A descendant may still hold the pipe after deployment ends.
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => &[],
-                Err(err) => return Err(err),
+                Err(err) => match classify_read_error(err.kind(), self.exited.is_some()) {
+                    ReadErrorAction::Retry => continue,
+                    ReadErrorAction::Stop => return Ok(false),
+                    ReadErrorAction::Eof => &[],
+                    ReadErrorAction::Propagate => return Err(err),
+                },
             };
             if chunk.is_empty() {
                 self.drained = true;
@@ -238,7 +237,9 @@ impl Runner {
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
+                Ok(None) if !deadline.saturating_duration_since(Instant::now()).is_zero() => {
+                    thread::sleep(EXIT_POLL);
+                }
                 Ok(None) | Err(_) => return false,
             }
         }
@@ -278,8 +279,36 @@ impl Drop for Runner {
             }
         }
         let stopped = kill_process_group(group, Signal::KILL);
-        if matches!(stopped, Ok(()) | Err(Errno::SRCH)) || self.child.kill().is_ok() {
-            let _ = self.child.wait();
+        stop_and_reap(&mut self.child, stopped);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadErrorAction {
+    Retry,
+    Stop,
+    Eof,
+    Propagate,
+}
+
+const fn classify_read_error(kind: io::ErrorKind, exited: bool) -> ReadErrorAction {
+    match kind {
+        io::ErrorKind::Interrupted => ReadErrorAction::Retry,
+        io::ErrorKind::WouldBlock if !exited => ReadErrorAction::Stop,
+        io::ErrorKind::WouldBlock => ReadErrorAction::Eof,
+        _ => ReadErrorAction::Propagate,
+    }
+}
+
+fn stop_and_reap(child: &mut Child, stopped: Result<(), Errno>) {
+    match stopped {
+        Ok(()) | Err(Errno::SRCH) => {
+            let _ = child.wait();
+        }
+        Err(_) => {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -461,6 +490,72 @@ mod tests {
         let mut unset_lines = Vec::new();
         assert_eq!(finish(&mut without_target, &mut unset_lines), Outcome::Done);
         assert_eq!(unset_lines, vec!["UNSET"]);
+    }
+
+    #[test]
+    fn pending_line_keeps_up_to_8kib_and_read_error_classification_covers_all_cases() {
+        let mut pending = PendingLine::default();
+        let long = vec![b'x'; 2_000];
+        pending.append(&long);
+        assert_eq!(pending.take().len(), 2_000);
+
+        assert_eq!(
+            classify_read_error(io::ErrorKind::Interrupted, false),
+            ReadErrorAction::Retry
+        );
+        assert_eq!(
+            classify_read_error(io::ErrorKind::WouldBlock, false),
+            ReadErrorAction::Stop
+        );
+        assert_eq!(
+            classify_read_error(io::ErrorKind::WouldBlock, true),
+            ReadErrorAction::Eof
+        );
+        assert_eq!(
+            classify_read_error(io::ErrorKind::BrokenPipe, false),
+            ReadErrorAction::Propagate
+        );
+    }
+
+    #[test]
+    fn poll_signal_outcome_exits_within_and_stop_and_reap() {
+        let tmp = TempDir::new().unwrap();
+
+        // Signal-terminated command reports 128 + signal (SIGTERM = 15 -> 143).
+        let mut signaled = start(
+            &tmp,
+            "exec env --default-signal=TERM sh -c 'kill -TERM $$'",
+            &[],
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut signaled, &mut lines), Outcome::Failed(143));
+
+        // Non-deployment command with descendant holding pipe open is not reaped before EOF,
+        // so `interrupt()` still signals the process group instead of returning early.
+        let mut held = start(&tmp, "sleep 15 & echo ready; exit 0", &[]).unwrap();
+        wait_for_ready(&mut held);
+        thread::sleep(Duration::from_millis(30));
+        let poll = held.poll(|_| {}).unwrap();
+        assert_eq!(poll.outcome, None);
+        let hint = held.interrupt().unwrap();
+        assert!(hint.contains("Press Ctrl-C again"), "{hint}");
+        drop(held);
+
+        // `exits_within` returns false immediately on zero timeout for a live child,
+        // and true when a child exits within the window.
+        let mut sleeper = start(&tmp, "sleep 15", &[]).unwrap();
+        assert!(!sleeper.exits_within(Duration::ZERO));
+        drop(sleeper);
+
+        let mut quick = start(&tmp, "sleep 0.05", &[]).unwrap();
+        assert!(quick.exits_within(Duration::from_secs(2)));
+        drop(quick);
+
+        // `stop_and_reap` falls back to `child.kill()` when group kill returns EPERM.
+        let mut child = Command::new("sleep").arg("15").spawn().unwrap();
+        stop_and_reap(&mut child, Err(Errno::PERM));
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {

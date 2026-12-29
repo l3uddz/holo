@@ -345,4 +345,19 @@ mod tests {
         );
         assert_eq!(logs.banner(), "holo docker logs --follow apps/web");
     }
+
+    #[test]
+    fn builtin_redacts_only_docker_exec_with_command_words() {
+        let exec_single = Action::builtin("docker exec", vec![], vec!["apps/web".into()]);
+        assert_eq!(exec_single.redact_from, None);
+        assert_eq!(exec_single.banner(), "holo docker exec apps/web");
+
+        let logs_two = Action::builtin(
+            "docker logs",
+            vec![],
+            vec!["apps/web".into(), "extra".into()],
+        );
+        assert_eq!(logs_two.redact_from, None);
+        assert_eq!(logs_two.banner(), "holo docker logs apps/web extra");
+    }
 }

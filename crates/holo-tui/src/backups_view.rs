@@ -192,3 +192,128 @@ fn backup_row(row: &RunRow, widths: [u16; 5]) -> Row<'static> {
         row.place.label().into(),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use holo_backup::overview::{LocalRun, LocalRunState, RemoteList};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    use super::*;
+    use crate::app::PaneFilter;
+    use crate::backups::RemoteReport;
+
+    fn render_pane(
+        app: &mut App,
+        width: u16,
+        height: u16,
+        theme: Theme,
+    ) -> (ratatui::buffer::Buffer, PaneArea) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut area_out = PaneArea::default();
+        terminal
+            .draw(|frame| {
+                area_out = draw_backups(frame, frame.area(), app, theme);
+            })
+            .unwrap();
+        (terminal.backend().buffer().clone(), area_out)
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn sample_backups_app() -> App {
+        let mut app = App {
+            backups: Backups::new(|| Ok(None)),
+            show_backups: true,
+            focus: Pane::Backups,
+            ..App::default()
+        };
+        let facts = BackupFacts {
+            local_enabled: true,
+            folder: Some(PathBuf::from("/srv/backups/repo")),
+            host: Some("host-a".into()),
+            remote_location: Some("r2:bucket/host-a".into()),
+            local: Ok(vec![LocalRun {
+                name: "20261201T030000Z".into(),
+                state: LocalRunState::Complete,
+                apps: 2,
+                bytes: 100 * 1024 * 1024,
+                modes: "snapshot".into(),
+            }]),
+            schedule: Ok(ScheduleStatus::Off),
+        };
+        app.backups.refresh(facts, None, false);
+        app
+    }
+
+    #[test]
+    fn draw_backups_tracks_focus_remote_age_and_table_width() {
+        let mut app = sample_backups_app();
+        let mut report = RemoteReport::for_test(Ok(Some(RemoteList {
+            location: "r2:bucket/host-a".into(),
+            runs: Vec::new(),
+        })));
+        report.at = Instant::now()
+            .checked_sub(Duration::from_secs(125))
+            .unwrap();
+        app.backups.last_remote = Some(report);
+
+        // Width 52 -> inner width 50 -> table width 49 -> SIZE column width = 49 - 42 = 7.
+        let (focused_buf, area) = render_pane(&mut app, 52, 10, Theme::color());
+        assert_eq!(focused_buf[(0, 0)].fg, Color::Cyan);
+        assert_eq!(area.content.width, 49);
+        let text = buffer_text(&focused_buf);
+        assert!(text.contains("listed 2 min ago"), "{text}");
+        assert!(text.contains("100.0 …"), "{text}");
+        let where_header: String = (44..49).map(|x| focused_buf[(x, 4)].symbol()).collect();
+        assert_eq!(where_header, "WHERE", "{text}");
+        assert!(!text.contains("No matching runs"), "{text}");
+
+        app.focus = Pane::Output;
+        let (unfocused_buf, _) = render_pane(&mut app, 52, 10, Theme::color());
+        assert_ne!(unfocused_buf[(0, 0)].fg, Color::Cyan);
+    }
+
+    #[test]
+    fn draw_backups_shows_empty_notice_only_for_unmatched_non_empty_filter() {
+        let mut app = sample_backups_app();
+
+        app.filter = Some(PaneFilter {
+            pane: Pane::Backups,
+            query: "20261201".into(),
+            editing: false,
+        });
+        let (matched_buf, _) = render_pane(&mut app, 60, 10, Theme::plain());
+        assert!(!buffer_text(&matched_buf).contains("No matching runs"));
+
+        app.filter = Some(PaneFilter {
+            pane: Pane::Backups,
+            query: "zzz".into(),
+            editing: false,
+        });
+        let (unmatched_buf, _) = render_pane(&mut app, 60, 10, Theme::plain());
+        assert!(buffer_text(&unmatched_buf).contains("No matching runs"));
+
+        app.backups.rows.clear();
+        app.filter = Some(PaneFilter {
+            pane: Pane::Backups,
+            query: String::new(),
+            editing: true,
+        });
+        let (empty_q_buf, _) = render_pane(&mut app, 60, 10, Theme::plain());
+        assert!(!buffer_text(&empty_q_buf).contains("No matching runs"));
+    }
+}

@@ -71,3 +71,20 @@ impl Theme {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_maps_each_holo_log_mark_to_its_theme_style() {
+        let theme = Theme::color();
+        assert_eq!(theme.log("→ starting"), theme.accent);
+        assert_eq!(theme.log("✓ finished"), theme.good);
+        assert_eq!(theme.log("· skipped"), Theme::DIM);
+        assert_eq!(theme.log("! warning"), theme.warning);
+        assert_eq!(theme.log("✗ failed"), theme.error);
+        assert_eq!(theme.log("  detail"), Style::new());
+        assert_eq!(theme.log("plain line"), Style::new());
+    }
+}

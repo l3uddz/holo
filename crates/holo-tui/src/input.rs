@@ -221,9 +221,12 @@ fn editing(app: &App) -> bool {
         ) || app.is_editing_filter())
 }
 
+const DISALLOWED_MODIFIERS: KeyModifiers = KeyModifiers::CONTROL
+    .union(KeyModifiers::ALT)
+    .union(KeyModifiers::SUPER);
+
 fn accepts_key(app: &App, key: KeyEvent) -> bool {
-    !key.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    !key.modifiers.intersects(DISALLOWED_MODIFIERS)
         || (key.code == KeyCode::Char('u')
             && key.modifiers == KeyModifiers::CONTROL
             && editing(app))
@@ -245,9 +248,6 @@ fn filter_key(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::Down => app.move_selection(pane, Move::Down),
         KeyCode::Home => app.move_selection(pane, Move::First),
         KeyCode::End => app.move_selection(pane, Move::Last),
-        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-            edit_filter_query(app, pane, String::clear);
-        }
         _ => edit_filter_query(app, pane, |query| {
             let _ = edit_text(query, key);
         }),
@@ -1658,6 +1658,222 @@ mod tests {
             "stale confirmation for remote-a must close once remote-b listing completes"
         );
         assert_eq!(app.hint.as_deref(), Some(crate::app::REPO_CHANGED));
+    }
+
+    #[test]
+    fn accepts_key_rejects_disallowed_modifiers_except_ctrl_u_while_editing() {
+        let mut app = example();
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            assert!(!accepts_key(
+                &app,
+                KeyEvent::new(KeyCode::Char('x'), modifiers)
+            ));
+        }
+        assert!(!accepts_key(
+            &app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ));
+        app.start_filter();
+        assert!(accepts_key(
+            &app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ));
+        assert!(!accepts_key(
+            &app,
+            KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )
+        ));
+    }
+
+    #[test]
+    fn mouse_scroll_keeps_filter_scrolls_dialogs_and_empty_backup_menu_hints() {
+        let mut app = example();
+        app.refresh(Ok(view(&["infra", "media"])));
+        app.start_filter();
+        mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(app.is_editing_filter());
+
+        app.clear_filter();
+        app.overlay = Some(Overlay::Confirm {
+            action: Action::plugin(vec!["a".into()]),
+            scroll: 2,
+            return_to: None,
+        });
+        mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.confirmation_scroll(), Some(1));
+
+        app.overlay = None;
+        app.show_backups = true;
+        app.focus = Pane::Backups;
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(app.hint.as_deref(), Some(SELECT_RUN));
+    }
+
+    fn repeat_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat)
+    }
+
+    #[test]
+    fn filter_key_handles_ctrl_u_and_repeat_guards() {
+        let mut app = example();
+        app.refresh(Ok(view(&["alpha", "beta", "gamma"])));
+        app.start_filter();
+        send(&mut app, KeyCode::Char('a'));
+        send(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.filter_query(Pane::Stacks), Some("au"));
+
+        key(&mut app, repeat_key(KeyCode::Esc));
+        key(&mut app, repeat_key(KeyCode::Enter));
+        assert!(app.is_editing_filter());
+
+        key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.filter_query(Pane::Stacks), None);
+
+        send(&mut app, KeyCode::Char('a'));
+        send(&mut app, KeyCode::Enter);
+        assert!(!app.is_editing_filter());
+        app.start_filter();
+        send(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_none());
+    }
+
+    #[test]
+    fn filter_key_navigates_rows_while_editing() {
+        let mut app = example();
+        app.refresh(Ok(view(&["alpha", "beta", "gamma"])));
+        app.start_filter();
+        for (code, expected) in [
+            (KeyCode::Down, "beta"),
+            (KeyCode::End, "gamma"),
+            (KeyCode::Up, "beta"),
+            (KeyCode::Home, "alpha"),
+        ] {
+            send(&mut app, code);
+            assert_eq!(app.selected_stack().unwrap().name, expected);
+        }
+    }
+
+    #[test]
+    fn menu_and_palette_keys_handle_up_and_repeat_guards() {
+        let mut app = example();
+        app.refresh(Ok(view(&["alpha", "beta"])));
+        app.pane_areas.stacks = PaneArea {
+            bounds: Rect::new(0, 0, 20, 6),
+            content: Rect::new(1, 1, 18, 4),
+            offset: 0,
+            row_count: 2,
+        };
+
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
+        assert_eq!(app.menu().unwrap().selection.selected(), Some(1));
+        send(&mut app, KeyCode::Up);
+        assert_eq!(app.menu().unwrap().selection.selected(), Some(0));
+        key(&mut app, repeat_key(KeyCode::Esc));
+        key(&mut app, repeat_key(KeyCode::Enter));
+        assert!(app.menu().is_some());
+        send(&mut app, KeyCode::Esc);
+
+        send(&mut app, KeyCode::Char(':'));
+        send(&mut app, KeyCode::Down);
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(1));
+        send(&mut app, KeyCode::Up);
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(0));
+        key(&mut app, repeat_key(KeyCode::Enter));
+        assert!(app.palette().is_some());
+    }
+
+    #[test]
+    fn confirm_key_handles_up_home_and_repeat_guards() {
+        let mut app = example();
+        app.overlay = Some(Overlay::Confirm {
+            action: Action::plugin(vec!["x".into()]),
+            scroll: 3,
+            return_to: None,
+        });
+        send(&mut app, KeyCode::Up);
+        assert_eq!(app.confirmation_scroll(), Some(2));
+        send(&mut app, KeyCode::Home);
+        assert_eq!(app.confirmation_scroll(), Some(0));
+        key(&mut app, repeat_key(KeyCode::Char('n')));
+        key(&mut app, repeat_key(KeyCode::Char('y')));
+        assert!(app.pending().is_some());
+    }
+
+    #[test]
+    fn navigate_handles_up_paging_repeat_guards_and_backups_focus() {
+        let mut app = example();
+        app.refresh(Ok(view(&["alpha", "beta"])));
+        for i in 0..10 {
+            app.output.push(&format!("out {i}"));
+        }
+        let _ = app.output.visible(2).count();
+
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Up);
+        assert_eq!(app.selected_stack().unwrap().name, "alpha");
+        send(&mut app, KeyCode::PageUp);
+        assert_eq!(
+            app.output.visible(2).collect::<Vec<_>>(),
+            ["out 6", "out 7"]
+        );
+        send(&mut app, KeyCode::PageDown);
+        assert_eq!(
+            app.output.visible(2).collect::<Vec<_>>(),
+            ["out 8", "out 9"]
+        );
+
+        app.hint = Some("keep".into());
+        send(&mut app, KeyCode::Esc);
+        assert_eq!(app.hint.as_deref(), Some("keep"));
+
+        app.pane_areas.stacks = PaneArea {
+            bounds: Rect::new(0, 0, 20, 6),
+            content: Rect::new(1, 1, 18, 4),
+            offset: 0,
+            row_count: 2,
+        };
+        for code in [
+            KeyCode::Char('b'),
+            KeyCode::Char('?'),
+            KeyCode::Char('/'),
+            KeyCode::Enter,
+            KeyCode::Char(':'),
+        ] {
+            key(&mut app, repeat_key(code));
+        }
+        assert!(!app.show_backups && app.overlay.is_none() && app.filter.is_none());
+
+        app.show_backups = true;
+        app.focus = Pane::Backups;
+        send(&mut app, KeyCode::Left);
+        send(&mut app, KeyCode::Right);
+        assert_eq!(app.focus, Pane::Backups);
     }
 
     fn view(names: &[&str]) -> Overview {

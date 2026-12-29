@@ -453,3 +453,214 @@ fn template_text(template: &Template) -> String {
         current
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use holo_docker::overview::{Containers, Directory};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    use super::*;
+    use crate::app::{Pane, PaneFilter};
+
+    fn make_row(
+        name: &str,
+        enabled: bool,
+        state: ContainerState,
+        running: usize,
+        total: usize,
+    ) -> ServiceRow {
+        ServiceRow {
+            name: name.into(),
+            directory: Some(Directory {
+                enabled,
+                local: false,
+                template: None,
+            }),
+            containers: Some(Containers {
+                state,
+                running,
+                total,
+                route: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn stack_status_service_width_take_padding_and_container_styles() {
+        let base = StackOverview {
+            name: "apps".into(),
+            path: PathBuf::from("/srv/apps"),
+            enabled: true,
+            issue: None,
+            rows: vec![
+                make_row("web", true, ContainerState::Running, 1, 2),
+                make_row("api", true, ContainerState::Running, 2, 3),
+            ],
+        };
+        assert_eq!(stack_status(&base, true), ("3/5".into(), Style::new()));
+        assert_eq!(stack_status(&base, false), ("?".into(), Theme::DIM));
+
+        let disabled = StackOverview {
+            enabled: false,
+            ..StackOverview {
+                name: "apps".into(),
+                path: PathBuf::from("/srv/apps"),
+                enabled: false,
+                issue: None,
+                rows: Vec::new(),
+            }
+        };
+        assert_eq!(
+            stack_status(&disabled, true),
+            ("disabled".into(), Theme::DIM)
+        );
+
+        let empty = StackOverview {
+            name: "apps".into(),
+            path: PathBuf::from("/srv/apps"),
+            enabled: true,
+            issue: None,
+            rows: Vec::new(),
+        };
+        assert_eq!(stack_status(&empty, true), ("–".into(), Theme::DIM));
+
+        // `free = 30, name_needed = 12, route_needed = 40`: `free * 2 / 5 = 12` wins over
+        // proportional (7) and `free - route_needed` (0).
+        assert_eq!(service_width(30, 12, 40), 12);
+
+        let mut width = 19;
+        let mut remaining = 10;
+        take_padding(&mut width, &mut remaining, "TEMPLATE", std::iter::empty());
+        assert_eq!((width, remaining), (9, 0));
+
+        let style = ServiceStyle {
+            focused: true,
+            docker: true,
+            theme: Theme::color(),
+        };
+        let enabled_exited = make_row("a", true, ContainerState::Exited, 0, 1);
+        let disabled_exited = make_row("b", false, ContainerState::Exited, 0, 1);
+        assert_eq!(
+            container(&enabled_exited, &style).style,
+            Theme::color().warning
+        );
+        assert_eq!(container(&disabled_exited, &style).style, Theme::DIM);
+    }
+
+    fn render_body(
+        app: &mut App,
+        width: u16,
+        height: u16,
+        theme: Theme,
+    ) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_body(frame, frame.area(), app, theme))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buf_text(buffer: &ratatui::buffer::Buffer) -> String {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn draw_body_tracks_focus_stack_truncation_and_empty_filter_notices() {
+        let mut app = App {
+            backups: crate::backups::Backups::new(|| Ok(None)),
+            focus: Pane::Stacks,
+            ..App::default()
+        };
+        app.refresh(Ok(Overview {
+            stacks: vec![StackOverview {
+                name: "abcdefghij".into(),
+                path: PathBuf::from("/srv/a"),
+                enabled: true,
+                issue: None,
+                rows: vec![make_row("web", true, ContainerState::Running, 1, 1)],
+            }],
+            docker_available: true,
+        }));
+
+        // Focused stacks border uses accent color; unfocused does not.
+        let focused = render_body(&mut app, 80, 10, Theme::color());
+        assert_eq!(focused[(0, 0)].fg, Color::Cyan);
+        app.focus = Pane::Services;
+        let unfocused = render_body(&mut app, 80, 10, Theme::color());
+        assert_ne!(unfocused[(0, 0)].fg, Color::Cyan);
+
+        // `stack_list` inner width 8 with status "1/1" (len 3): name_width = 8 - (3 + 1) = 4.
+        let stack_ref = &app.view.as_ref().unwrap().stacks[0];
+        let mut list_term = Terminal::new(TestBackend::new(8, 2)).unwrap();
+        list_term
+            .draw(|frame| {
+                frame.render_widget(stack_list(8, &[stack_ref], true, false), frame.area());
+            })
+            .unwrap();
+        assert!(buf_text(list_term.backend().buffer()).starts_with("abcd 1/1"));
+
+        // Stacks filter: matched shows no notice, unmatched shows "No matching stacks",
+        // empty query shows no notice.
+        app.filter = Some(PaneFilter {
+            pane: Pane::Stacks,
+            query: "abc".into(),
+            editing: false,
+        });
+        assert!(
+            !buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
+                .contains("No matching stacks")
+        );
+
+        app.filter = Some(PaneFilter {
+            pane: Pane::Stacks,
+            query: "zzz".into(),
+            editing: false,
+        });
+        assert!(
+            buf_text(&render_body(&mut app, 80, 10, Theme::plain())).contains("No matching stacks")
+        );
+
+        app.view.as_mut().unwrap().stacks[0].name = "other".into();
+        app.filter = Some(PaneFilter {
+            pane: Pane::Stacks,
+            query: String::new(),
+            editing: true,
+        });
+        assert!(
+            !buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
+                .contains("No matching stacks")
+        );
+
+        // Services filter: matched shows no notice, unmatched shows "No matching services".
+        app.filter = Some(PaneFilter {
+            pane: Pane::Services,
+            query: "web".into(),
+            editing: false,
+        });
+        assert!(
+            !buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
+                .contains("No matching services")
+        );
+
+        app.filter = Some(PaneFilter {
+            pane: Pane::Services,
+            query: "zzz".into(),
+            editing: false,
+        });
+        assert!(
+            buf_text(&render_body(&mut app, 80, 10, Theme::plain()))
+                .contains("No matching services")
+        );
+    }
+}
