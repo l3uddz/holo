@@ -813,24 +813,52 @@ mod tests {
     fn fingerprint_distinguishes_entry_types_and_entry_meta_handles_files_and_symlinks() {
         let tmp = crate::test_support::clean_tempdir();
         let root = tmp.path().canonicalize().unwrap();
-        let dir_a = root.join("a");
-        let dir_b = root.join("b");
-        let dir_c = root.join("c");
-        for d in [&dir_a, &dir_b, &dir_c] {
-            fs::create_dir(d).unwrap();
-        }
-        fs::create_dir(dir_a.join("item")).unwrap();
-        fs::write(dir_b.join("item"), b"").unwrap();
-        symlink("target", dir_c.join("item")).unwrap();
+        let sample_dir = root.join("tree");
+        fs::create_dir(&sample_dir).unwrap();
+        let dir_fd = File::open(&sample_dir).unwrap();
+        let dev = fstat(&dir_fd).unwrap().st_dev;
 
-        let fp = |d: &Path| {
-            let fd = File::open(d).unwrap();
-            let dev = fstat(&fd).unwrap().st_dev;
-            source_fingerprint(fd.as_fd(), d, dev).unwrap()
+        let fp_dir = || {
+            let mut hasher = Sha256::new();
+            fingerprint_dir(dir_fd.as_fd(), &sample_dir, dev, &mut hasher).unwrap();
+            hex(&hasher.finalize())
         };
-        let (fa, fb, fc) = (fp(&dir_a), fp(&dir_b), fp(&dir_c));
-        assert!(fa != fb && fb != fc && fa != fc);
-        verify_entry_meta_on_file_and_symlink(&root, &dir_b.join("item"), &dir_c.join("item"));
+        let empty = fp_dir();
+        let expected_tag = |tag: u8, name: &[u8], stat: &Stat| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"{");
+            hash_entry(&mut hasher, tag, name, stat);
+            hasher.update(b"}");
+            hex(&hasher.finalize())
+        };
+
+        // Regular file must be hashed with tag `F`.
+        let file = sample_dir.join("item");
+        fs::write(&file, b"hi").unwrap();
+        let file_stat = at::statat(dir_fd.as_fd(), "item", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let fp_file = fp_dir();
+        assert_ne!(fp_file, empty);
+        assert_eq!(fp_file, expected_tag(b'F', b"item", &file_stat));
+
+        // Symlink must be hashed with tag `L`.
+        fs::remove_file(&file).unwrap();
+        let link = sample_dir.join("item");
+        symlink("target", &link).unwrap();
+        let link_stat = at::statat(dir_fd.as_fd(), "item", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(fp_dir(), expected_tag(b'L', b"item", &link_stat));
+
+        // Directory must be hashed with tag `D` and recursively descend into children.
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&file).unwrap();
+        let fp_empty_sub = fp_dir();
+        fs::write(file.join("leaf"), b"1").unwrap();
+        assert_ne!(fp_dir(), fp_empty_sub);
+
+        let meta_file = root.join("meta-file");
+        let meta_link = root.join("meta-link");
+        fs::write(&meta_file, b"").unwrap();
+        symlink("target", &meta_link).unwrap();
+        verify_entry_meta_on_file_and_symlink(&root, &meta_file, &meta_link);
     }
 
     fn verify_entry_meta_on_file_and_symlink(root: &Path, file: &Path, link: &Path) {

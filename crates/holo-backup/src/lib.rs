@@ -375,14 +375,26 @@ pub(crate) mod test_support {
         std::process::id().to_string()
     }
 
-    /// Returns `true` only when `env_name` matches this process's parent PID,
-    /// preventing an inherited environment variable from hijacking a test run.
+    /// Returns `true` only when `env_name` matches this process's parent PID
+    /// AND the parent process runs the same executable as this test binary,
+    /// preventing an inherited env var (even set to the runner's PID) from
+    /// bypassing probe isolation.
     pub(crate) fn is_probe_child(env_name: &str) -> bool {
         let Some(ppid) = rustix::process::getppid() else {
             return false;
         };
-        let expected = ppid.as_raw_nonzero().get().to_string();
-        std::env::var_os(env_name).as_deref() == Some(OsStr::new(&expected))
+        let raw_ppid = ppid.as_raw_nonzero().get();
+        let expected = raw_ppid.to_string();
+        if std::env::var_os(env_name).as_deref() != Some(OsStr::new(&expected)) {
+            return false;
+        }
+        let Ok(self_exe) = std::fs::read_link("/proc/self/exe") else {
+            return false;
+        };
+        let Ok(parent_exe) = std::fs::read_link(format!("/proc/{raw_ppid}/exe")) else {
+            return false;
+        };
+        self_exe == parent_exe
     }
 
     /// Sets a shared stop flag on drop so background test listener threads
@@ -395,15 +407,16 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Captures all `tracing` event messages emitted while `operation` runs.
-    /// Use inside a `--test-threads=1` probe process when other unit tests may
-    /// execute the same callsites concurrently without a subscriber.
-    pub(crate) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+    /// Captures all `tracing` events with their severity level while
+    /// `operation` runs.
+    pub(crate) fn capture_log_events<T>(
+        operation: impl FnOnce() -> T,
+    ) -> (T, Vec<(tracing::Level, String)>) {
         use std::fmt::{self, Write as _};
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
-        use tracing::{Event, Metadata, Subscriber};
+        use tracing::{Event, Level, Metadata, Subscriber};
 
         struct Msg(String);
         impl Visit for Msg {
@@ -418,7 +431,7 @@ pub(crate) mod test_support {
                 }
             }
         }
-        struct Collect(Arc<Mutex<Vec<String>>>);
+        struct Collect(Arc<Mutex<Vec<(Level, String)>>>);
         impl Subscriber for Collect {
             fn enabled(&self, _: &Metadata<'_>) -> bool {
                 true
@@ -431,16 +444,32 @@ pub(crate) mod test_support {
             fn event(&self, event: &Event<'_>) {
                 let mut msg = Msg(String::new());
                 event.record(&mut msg);
-                self.0.lock().unwrap().push(msg.0);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), msg.0));
             }
             fn enter(&self, _: &Id) {}
             fn exit(&self, _: &Id) {}
         }
 
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sub = Collect(Arc::clone(&lines));
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let sub = Collect(Arc::clone(&entries));
         let value = tracing::subscriber::with_default(sub, operation);
-        let text = lines.lock().unwrap().join("\n");
+        let events = entries.lock().unwrap().clone();
+        (value, events)
+    }
+
+    /// Captures all `tracing` event messages emitted while `operation` runs.
+    /// Use inside a `--test-threads=1` probe process when other unit tests may
+    /// execute the same callsites concurrently without a subscriber.
+    pub(crate) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+        let (value, events) = capture_log_events(operation);
+        let text = events
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect::<Vec<_>>()
+            .join("\n");
         (value, text)
     }
 

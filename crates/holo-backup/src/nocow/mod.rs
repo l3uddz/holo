@@ -844,8 +844,32 @@ mod tests {
         }
     }
 
+    fn run_isolated_nocow_probe(test_name: &str, probe_env: &str) {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env(probe_env, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn partition_binds_overlaps_free_space_and_unique_run_id_enforce_rules() {
+        const PROBE_ENV: &str = "HOLO_TEST_NOCOW_RULES_PROBE";
+        if !crate::test_support::is_probe_child(PROBE_ENV) {
+            run_isolated_nocow_probe(
+                "nocow::tests::partition_binds_overlaps_free_space_and_unique_run_id_enforce_rules",
+                PROBE_ENV,
+            );
+            return;
+        }
         let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let data = root.join("data");
@@ -886,6 +910,7 @@ mod tests {
             scan: sample_scan(true, 1, 400),
         };
         assert_overlaps_and_free_space(&cfg, &data, &bak, clean);
+        assert_unique_run_id_collision(&data);
     }
 
     fn assert_overlaps_and_free_space(cfg: &Config, data: &Path, bak: &Path, clean: PlannedTarget) {
@@ -909,15 +934,35 @@ mod tests {
             scan: sample_scan(true, 1, 1001),
         };
         assert!(check_free_space(&host, &[too_big]).is_err());
+    }
 
-        let (id1, old1) = unique_run_id(data, "plex").unwrap();
-        fs::create_dir(&old1).unwrap();
-        let (id2, _) = unique_run_id(data, "plex").unwrap();
-        assert_eq!(id2, format!("{id1}-1"));
+    fn assert_unique_run_id_collision(data: &Path) {
+        // Retry if the 1-second wall-clock timestamp ticks between the two calls.
+        let mut collided = false;
+        for _ in 0..3 {
+            let (id1, old1) = unique_run_id(data, "plex").unwrap();
+            fs::create_dir(&old1).unwrap();
+            let (id2, old2) = unique_run_id(data, "plex").unwrap();
+            assert_ne!(id2, id1);
+            if id2 == format!("{id1}-1") {
+                assert_eq!(old2, data.join(format!(".plex.nocow-old-{id1}-1")));
+                collided = true;
+                break;
+            }
+        }
+        assert!(collided, "unique_run_id never produced -1 suffix");
     }
 
     #[test]
     fn check_scan_result_accepts_skips_and_rejects_all_preconditions() {
+        const PROBE_ENV: &str = "HOLO_TEST_NOCOW_SCAN_RESULT_PROBE";
+        if !crate::test_support::is_probe_child(PROBE_ENV) {
+            run_isolated_nocow_probe(
+                "nocow::tests::check_scan_result_accepts_skips_and_rejects_all_preconditions",
+                PROBE_ENV,
+            );
+            return;
+        }
         let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let cfg = Config::load_from(root.join("config.toml"), |_| None).unwrap();

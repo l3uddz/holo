@@ -1033,6 +1033,11 @@ exit 1
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "stderr:\n{stderr}");
         assert!(stderr.contains(WALK_WARNINGS_PREFIX), "{stderr}");
+        assert!(
+            std::fs::read_to_string(tmp_dir.join("excludes"))
+                .unwrap()
+                .contains("drop.tmp")
+        );
         assert_eq!(
             std::fs::read_to_string(app_dir.join("raced/new.txt")).unwrap(),
             "hello"
@@ -1083,7 +1088,7 @@ exit 1
             &seed_dir,
             &repo_dir,
             &state,
-            None,
+            Some("104857600"),
             ok_env,
             &ok_payload,
         );

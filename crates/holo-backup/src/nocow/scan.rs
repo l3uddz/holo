@@ -391,8 +391,33 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
+    fn run_isolated_scan_probe(test_name: &str, probe_env: &str) {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env(probe_env, crate::test_support::probe_token())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
     fn scan_target_handles_statuses_non_btrfs_and_boundaries() {
+        const PROBE_ENV: &str = "HOLO_TEST_SCAN_BOUNDARIES_PROBE";
+        if !crate::test_support::is_probe_child(PROBE_ENV) {
+            run_isolated_scan_probe(
+                "nocow::scan::tests::scan_target_handles_statuses_non_btrfs_and_boundaries",
+                PROBE_ENV,
+            );
+            return;
+        }
         let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let btrfs_dir = root.join("btrfs");
@@ -471,6 +496,14 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn scan_target_reports_clean_boundary_when_no_subvolumes_exist() {
+        const PROBE_ENV: &str = "HOLO_TEST_SCAN_CLEAN_PROBE";
+        if !crate::test_support::is_probe_child(PROBE_ENV) {
+            run_isolated_scan_probe(
+                "nocow::scan::tests::scan_target_reports_clean_boundary_when_no_subvolumes_exist",
+                PROBE_ENV,
+            );
+            return;
+        }
         let dir = crate::test_support::clean_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let db = root.join("db");

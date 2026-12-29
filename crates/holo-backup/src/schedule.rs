@@ -801,8 +801,9 @@ mod tests {
         let foreign = dir.path().join("foreign.timer");
         fs::write(&foreign, "[Timer]\n").unwrap();
         assert!(read_managed(&foreign).is_err());
-        let bad_link = dir.path().join("link.timer");
-        std::os::unix::fs::symlink(&foreign, &bad_link).unwrap();
+        // Symlink pointing to a valid managed file must still be rejected.
+        let bad_link = dir.path().join("link.service");
+        std::os::unix::fs::symlink(units.folder.join(SERVICE), &bad_link).unwrap();
         assert!(read_managed(&bad_link).is_err());
     }
 
@@ -955,7 +956,38 @@ exit 1
     }
 
     fn verify_schedule_off_and_linger(cfg: &Config, xdg: &Path) {
-        // Test enable_linger when already yes vs failing enable-linger.
+        verify_linger_paths(xdg);
+
+        // Off removes both unit files and logs systemctl enable/disable/clean/daemon-reload.
+        assert_eq!(run(cfg, &ScheduleCommand::Off).unwrap(), ExitCode::SUCCESS);
+        assert!(matches!(status(None).unwrap(), ScheduleStatus::Off));
+        let sys_log = fs::read_to_string(xdg.join("systemctl.log")).unwrap();
+        for expected in [
+            "enable --now holo-backup.timer",
+            "disable --now holo-backup.timer",
+            "clean --what=state holo-backup.timer",
+            "daemon-reload",
+        ] {
+            assert!(
+                sys_log.lines().any(|line| line == expected),
+                "missing {expected} in:\n{sys_log}"
+            );
+        }
+
+        // Single-unit remnants (only service or only timer) still run off().
+        let units = UnitFiles::new().unwrap();
+        fs::write(units.folder.join(SERVICE), format!("{HEADER}\n[Service]\n")).unwrap();
+        units.off().unwrap();
+        assert!(!units.folder.join(SERVICE).exists());
+
+        fs::write(units.folder.join(TIMER), render_timer("*-*-* 03:00:00")).unwrap();
+        units.off().unwrap();
+        assert!(!units.folder.join(TIMER).exists());
+
+        assert!(check_calendar("bad").is_err());
+    }
+
+    fn verify_linger_paths(xdg: &Path) {
         fs::write(xdg.join("linger-yes"), "").unwrap();
         let before = fs::read_to_string(xdg.join("loginctl.log")).unwrap();
         enable_linger();
@@ -974,21 +1006,5 @@ exit 1
             warn_logs.contains("sudo loginctl enable-linger"),
             "{warn_logs}"
         );
-
-        // Off removes both unit files and logs systemctl disable/clean/daemon-reload.
-        assert_eq!(run(cfg, &ScheduleCommand::Off).unwrap(), ExitCode::SUCCESS);
-        assert!(matches!(status(None).unwrap(), ScheduleStatus::Off));
-
-        // Single-unit remnants (only service or only timer) still run off().
-        let units = UnitFiles::new().unwrap();
-        fs::write(units.folder.join(SERVICE), format!("{HEADER}\n[Service]\n")).unwrap();
-        units.off().unwrap();
-        assert!(!units.folder.join(SERVICE).exists());
-
-        fs::write(units.folder.join(TIMER), render_timer("*-*-* 03:00:00")).unwrap();
-        units.off().unwrap();
-        assert!(!units.folder.join(TIMER).exists());
-
-        assert!(check_calendar("bad").is_err());
     }
 }

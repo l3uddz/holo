@@ -1189,13 +1189,15 @@ mod tests {
 
     #[test]
     fn send_json_stdin_handles_normal_write_and_broken_pipe() {
-        let mut cat = Command::new("/bin/sh")
-            .args(["-c", "cat > /dev/null"])
+        let mut cat = Command::new("/bin/cat")
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         send_json_stdin(cat.stdin.take().unwrap(), &serde_json::json!({"ok": 1})).unwrap();
-        assert!(cat.wait().unwrap().success());
+        let out = cat.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, br#"{"ok":1}"#);
 
         // Child exits immediately before reading stdin -> BrokenPipe is tolerated.
         let mut closed = Command::new("/bin/sh")
@@ -1253,6 +1255,7 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   exit 1
 fi
 if [ "$1" = "import" ]; then
+  /bin/cat > "$HOLO_BACKUP_DIR/import.tar"
   printf '1' > "$HOLO_BACKUP_DIR/has-image"
   exit 0
 fi
@@ -1334,6 +1337,10 @@ exit 1
             .unwrap()
             .with_extra_mask(Some(&extra_cfg));
         assert!(bak.join("has-image").exists());
+        assert_eq!(
+            std::fs::metadata(bak.join("import.tar")).unwrap().len(),
+            10_240
+        );
         assert_eq!(helper.mask("a tok-one b tok-two"), "a ******** b ********");
         assert_ne!(helper.next_name(), helper.next_name());
 

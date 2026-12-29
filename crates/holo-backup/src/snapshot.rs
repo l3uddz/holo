@@ -529,14 +529,29 @@ exit 0
             "{fail_logs}"
         );
 
-        // Direct log_stderr filters default warning from detail output.
-        let ((), stderr_logs) = crate::test_support::capture_logs(|| {
+        assert_log_stderr_levels();
+    }
+
+    fn assert_log_stderr_levels() {
+        // Direct log_stderr routes the expected warning to DEBUG and other lines to INFO.
+        let ((), events) = crate::test_support::capture_log_events(|| {
             log_stderr(
                 &format!("{DEFAULT_SUBVOLUME_WARNING}\nvisible pw-snap\n"),
                 |s| mask_list(&["pw-snap".to_owned()], s),
             );
         });
-        assert!(stderr_logs.contains("visible ********"), "{stderr_logs}");
+        assert!(
+            events.iter().any(|(lvl, msg)| {
+                *lvl == tracing::Level::DEBUG && msg == DEFAULT_SUBVOLUME_WARNING
+            }),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(lvl, msg)| *lvl == tracing::Level::INFO && msg == "visible ********"),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -582,9 +597,10 @@ exit 0
                 .env(PROBE_ENV, crate::test_support::probe_token())
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(
-                out.status.success(),
-                "{kind} failed:\n{}",
+                out.status.success() && stdout.contains("1 passed"),
+                "{kind} failed:\nstdout:\n{stdout}\nstderr:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }

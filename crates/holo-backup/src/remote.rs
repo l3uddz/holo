@@ -655,7 +655,7 @@ remaining:            30 blobs / 40.1 MiB
     }
 
     #[test]
-    fn filter_readable_host_runs_and_write_ls_output_handle_table_and_json() {
+    fn filter_readable_host_runs_drops_unreadable_and_other_hosts() {
         let good = serde_json::from_str::<crate::restic::Snapshot>(
             r#"{"id":"c1","hostname":"nuc","tags":["holo","run:20261220T030000Z","kind:config","state:complete","apps:1","complete_apps:1","bytes:100","modes:live"]}"#,
         )
@@ -722,9 +722,10 @@ remaining:            30 blobs / 40.1 MiB
                 .env(PROBE_ENV, crate::test_support::probe_token())
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(
-                out.status.success(),
-                "{kind} failed:\n{}",
+                out.status.success() && stdout.contains("1 passed"),
+                "{kind} failed:\nstdout:\n{stdout}\nstderr:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
@@ -741,6 +742,8 @@ remaining:            30 blobs / 40.1 MiB
         let exe = std::env::current_exe().unwrap();
         let bin_dir = crate::test_support::exec_tempdir();
         let bin_root = bin_dir.path().canonicalize().unwrap();
+        let cache_dir = bin_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
         crate::test_support::write_exec_script(&bin_root.join("restic"), FAKE_REMOTE_RESTIC);
         crate::test_support::write_exec_script(
             &bin_root.join("rclone"),
@@ -756,7 +759,7 @@ remaining:            30 blobs / 40.1 MiB
             ])
             .env_clear()
             .env("PATH", &bin_root)
-            .env("XDG_CACHE_HOME", bin_root.join("cache"))
+            .env("XDG_CACHE_HOME", &cache_dir)
             .env("RESTIC_PASSWORD", "remote-pw")
             .env(PROBE_ENV, crate::test_support::probe_token())
             .output()
@@ -767,15 +770,34 @@ remaining:            30 blobs / 40.1 MiB
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let ls_all_section = stdout
+            .split("---LS-ALL-START---\n")
+            .nth(1)
+            .and_then(|s| s.split("---LS-ALL-END---\n").next())
+            .unwrap();
         assert!(
-            stdout.contains("1 app") && stdout.contains("1 run"),
-            "{stdout}"
+            ls_all_section.lines().any(|line| {
+                line.contains("20261220T030000Z")
+                    && line.contains("local+remote")
+                    && !line.contains("local+remote(incomplete)")
+                    && line.contains("complete")
+            }),
+            "expected synced local+remote run in ls --all:\n{ls_all_section}"
+        );
+        let fmt_section = stdout
+            .split("---WRITE-LS-START---\n")
+            .nth(1)
+            .and_then(|s| s.split("---WRITE-LS-END---\n").next())
+            .unwrap();
+        assert!(
+            fmt_section.contains(" 1 app ")
+                && fmt_section.contains("total  1 run  100 B (50 B stored)"),
+            "expected exact singular nouns in write_ls_output:\n{fmt_section}"
         );
         assert!(
-            stdout.contains("2 apps") && stdout.contains("2 runs"),
-            "{stdout}"
+            fmt_section.contains(" 2 apps ") && fmt_section.contains("total  2 runs  300 B"),
+            "expected exact plural nouns in write_ls_output:\n{fmt_section}"
         );
-        assert!(stdout.contains("local+remote"), "{stdout}");
         assert!(stdout.contains("\"total_bytes\""), "{stdout}");
     }
 
@@ -784,17 +806,36 @@ if [ "$1" = "version" ]; then printf 'restic 0.18.0\n'; exit 0; fi
 cmd=""
 repo=""
 prev=""
+last=""
 for a in "$@"; do
   if [ "$prev" = "-r" ]; then repo="$a"; fi
   case "$a" in
     cat|check|prune|snapshots|stats|forget|copy|unlock|cache|dump|list) cmd="$a" ;;
   esac
   prev="$a"
+  last="$a"
 done
-bak="${repo%/repo}"
-if [ -n "$bak" ] && [ -d "$bak" ]; then
-  printf '%s\n' "$cmd" >> "$bak/ops.log"
-fi
+case "$repo" in
+  /*)
+    bak="${repo%/repo}"
+    if [ -d "$bak" ]; then
+      printf 'local:%s\n' "$cmd" >> "$bak/ops.log"
+    fi
+    ;;
+  rclone:r2:bucket/*)
+    case "$XDG_CACHE_HOME" in
+      /*)
+        if [ -d "$XDG_CACHE_HOME" ]; then
+          if [ "$cmd" = "forget" ]; then
+            printf 'remote:forget:%s\n' "$last" >> "$XDG_CACHE_HOME/remote-ops.log"
+          else
+            printf 'remote:%s\n' "$cmd" >> "$XDG_CACHE_HOME/remote-ops.log"
+          fi
+        fi
+        ;;
+    esac
+    ;;
+esac
 case "$cmd" in
   cat) printf '{"version":2,"id":"id-rem"}\n'; exit 0 ;;
   check|unlock|cache|forget|copy|list) exit 0 ;;
@@ -832,22 +873,22 @@ exit 1
 
     fn run_remote_cmds_probe(root: &std::path::Path) {
         let bak = root.join("bak");
+        let rem = std::path::PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
         std::fs::create_dir_all(bak.join("repo")).unwrap();
         std::fs::write(bak.join("repo/config"), "{}").unwrap();
         let cfg = Config::load_from(root.join("config.toml"), |k| match k {
             "HOLO_BACKUP_DIR" => Some(bak.display().to_string()),
-            "HOLO_BACKUP_KEEP_LOCAL" => Some("1".to_owned()),
+            "HOLO_BACKUP_KEEP_LOCAL" | "HOLO_BACKUP_KEEP_REMOTE" => Some("1".to_owned()),
             "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
             "HOLO_HOSTNAME" => Some("nuc".to_owned()),
-            "HOLO_BACKUP_RETENTION" => Some("last 1".to_owned()),
             _ => None,
         })
         .unwrap();
         let direct_cfg = Config::load_from(root.join("direct.toml"), |k| match k {
             "HOLO_BACKUP_KEEP_LOCAL" => Some("0".to_owned()),
+            "HOLO_BACKUP_KEEP_REMOTE" => Some("1".to_owned()),
             "HOLO_BACKUP_REMOTE" => Some("r2:bucket".to_owned()),
             "HOLO_HOSTNAME" => Some("nuc".to_owned()),
-            "HOLO_BACKUP_RETENTION" => Some("last 1".to_owned()),
             _ => None,
         })
         .unwrap();
@@ -871,24 +912,26 @@ exit 1
         );
         assert!(!state::is_prune_pending(&cfg, false));
 
-        verify_remote_ls_and_upload(&cfg, &direct_cfg);
+        verify_remote_ls_and_upload(&cfg, &direct_cfg, &rem);
     }
 
-    fn verify_remote_ls_and_upload(cfg: &Config, direct_cfg: &Config) {
+    fn verify_remote_ls_and_upload(cfg: &Config, direct_cfg: &Config, rem: &std::path::Path) {
         assert_eq!(
             ls_cmd(cfg, false, None, false, false).unwrap(),
             ExitCode::SUCCESS
         );
+        println!("---LS-ALL-START---");
         assert_eq!(
             ls_cmd(cfg, false, None, true, false).unwrap(),
             ExitCode::SUCCESS
         );
+        println!("---LS-ALL-END---");
         assert_eq!(
             ls_cmd(cfg, false, None, true, true).unwrap(),
             ExitCode::SUCCESS
         );
 
-        // Exercise singular/plural and stored/unstored formatting in write_ls_output.
+        println!("---WRITE-LS-START---");
         let one_row = vec![LsRow {
             name: "20261220T030000Z".into(),
             place: "local",
@@ -918,6 +961,7 @@ exit 1
         ];
         write_ls_output(&two_rows, true, None, false).unwrap();
         write_ls_output(&[], false, None, false).unwrap();
+        println!("---WRITE-LS-END---");
 
         let ((), prune_logs) = crate::test_support::capture_logs(|| {
             report_prune_result("done\n", true);
@@ -931,15 +975,22 @@ exit 1
 
         assert_eq!(upload(direct_cfg).unwrap(), ExitCode::SUCCESS);
         assert_eq!(upload(cfg).unwrap(), ExitCode::SUCCESS);
-        assert_remote_ops_log(cfg);
+        assert_remote_ops_log(cfg, rem);
     }
 
-    fn assert_remote_ops_log(cfg: &Config) {
-        let ops = std::fs::read_to_string(cfg.backup_dir().unwrap().join("ops.log")).unwrap();
-        for expected in ["check", "prune"] {
+    fn assert_remote_ops_log(cfg: &Config, rem: &std::path::Path) {
+        let local_ops = std::fs::read_to_string(cfg.backup_dir().unwrap().join("ops.log")).unwrap();
+        for expected in ["local:check", "local:prune"] {
             assert!(
-                ops.lines().any(|line| line == expected),
-                "missing {expected} in:\n{ops}"
+                local_ops.lines().any(|line| line == expected),
+                "missing {expected} in:\n{local_ops}"
+            );
+        }
+        let remote_ops = std::fs::read_to_string(rem.join("remote-ops.log")).unwrap();
+        for expected in ["remote:forget:rc2", "remote:prune"] {
+            assert!(
+                remote_ops.lines().any(|line| line == expected),
+                "missing {expected} in:\n{remote_ops}"
             );
         }
     }
