@@ -512,14 +512,15 @@ locally:
   changes, or `mise run mutants:pkg <crate>` to audit one crate in full.
 - **Auditable escape hatches only**: Strictly for non-property-testable
   wiring (for example CLI dispatch or interactive terminal handoff) or
-  untestable OS/error paths, annotate the line, block, or function with
-  `//noprop: <reason>` (inline or immediately above the item with no blank
-  line). For equivalent or genuinely untestable mutants, add an entry to
-  `.cargo/mutants.toml` (`exclude_globs` or `exclude_re`) with a mandatory
-  `# <reason>` comment directly above or inline (or pair `#[mutants::skip]`
-  with an adjacent `//nomutant: <reason>`). Bare, empty, or dangling
-  annotations fail `mise run check`, `mise run proptest:diff`, and
-  `mise run mutants`.
+  untestable OS/error paths, annotate the code with `//noprop: <reason>`. An
+  inline `//noprop: <reason>` exempts only that single line; to exempt a whole
+  statement, block, or function, place `//noprop: <reason>` on its own line
+  immediately above the item (with no blank line). For equivalent or genuinely
+  untestable mutants, add an entry to `.cargo/mutants.toml` (`exclude_globs`
+  or `exclude_re`) with a mandatory `# <reason>` comment directly above or
+  inline (or pair `#[mutants::skip]` with an adjacent `//nomutant: <reason>`).
+  Bare, empty, or dangling annotations fail `mise run check`,
+  `mise run proptest:diff`, and `mise run mutants`.
 
 `.github/workflows/docker.yml` runs `mise run test:docker` against real
 daemons: the newest Docker release, once with the classic image store and

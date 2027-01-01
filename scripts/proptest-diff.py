@@ -2,12 +2,10 @@
 """Property-test diff coverage and testing-policy enforcement gate for holo.
 
 Modes:
-  default         Run static policy audit + diff-scoped LLVM property-test
-                  coverage gate (Pass 1 owning crate, Pass 2 consuming crates).
-  --audit-only    Run only the static policy audit (property naming/skips,
-                  //noprop and //nomutant reasons, .cargo/mutants.toml reasons).
-  --audit-mutants Run only the mutation escape-hatch audit (.cargo/mutants.toml
-                  and //nomutant / #[mutants::skip] annotations).
+  default       Run static policy audit + diff-scoped LLVM property-test
+                coverage gate (Pass 1 owning crate, Pass 2 consuming crates).
+  --audit-only  Run only the static policy audit (property naming/skips/cfg,
+                //noprop and //nomutant reasons, .cargo/mutants.toml reasons).
 """
 
 from __future__ import annotations
@@ -41,6 +39,17 @@ BLOCK_ANNOTATION_RE = re.compile(r"^/\*\s*(?:noprop|nomutant)\b", re.IGNORECASE)
 # Unified diff hunk header (`-U0` format).
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
+# TOML exclusion array header supporting bare, double-quoted, or single-quoted keys.
+MUTANTS_KEY_RE = re.compile(
+    r"""^(?:"(exclude_globs|exclude_re)"|'(exclude_globs|exclude_re)'|(exclude_globs|exclude_re))\s*=\s*\[(.*)$"""
+)
+
+# Longest-first Rust integer type suffixes for literal parsing.
+RUST_INT_SUFFIXES = (
+    "u128", "i128", "usize", "isize",
+    "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+)
+
 # Rust keywords that introduce braced items or control-flow blocks.
 BRACED_START_KEYWORDS = frozenset(
     {"fn", "impl", "mod", "if", "else", "match", "for", "while", "loop", "unsafe", "async", "const"}
@@ -62,12 +71,24 @@ DEBUG_LINUX_CFG_ENV: dict[str, bool] = {
     'target_family="windows"': False,
 }
 
+GIT_SIMPLE_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "t": 0x09,
+    "n": 0x0A,
+    "v": 0x0B,
+    "f": 0x0C,
+    "r": 0x0D,
+    '"': ord('"'),
+    "\\": ord("\\"),
+}
+
 
 @dataclasses.dataclass(frozen=True)
 class Token:
     """Single lexical token from a Rust source file."""
 
-    kind: str  # "ident", "punct", "comment", "string", "char"
+    kind: str  # "ident", "number", "punct", "comment", "string", "char"
     text: str
     line: int
     col: int
@@ -96,10 +117,15 @@ class FileAnalysis:
     code_lines: frozenset[int]
     noprop_exempt_lines: frozenset[int]
     fn_spans: tuple[FnSpan, ...]
-    has_proptest: bool
+    property_test_names: frozenset[str]
     property_violations: tuple[str, ...]
     noprop_violations: tuple[str, ...]
     mutant_violations: tuple[str, ...]
+
+    @property
+    def has_proptest(self) -> bool:
+        """Return True when this file defines at least one audited property test."""
+        return bool(self.property_test_names)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,6 +147,17 @@ class WorkspaceInfo:
 
 
 @dataclasses.dataclass(frozen=True)
+class CompiledTestTarget:
+    """Metadata for one compiled Cargo test executable."""
+
+    pkg: str
+    kind: str
+    name: str
+    rel_src: str
+    executable: str
+
+
+@dataclasses.dataclass(frozen=True)
 class CoverageEnv:
     """Shared context for compiling and exporting LLVM property-test coverage."""
 
@@ -138,6 +175,30 @@ def has_valid_reason(text: str) -> bool:
     return REASON_WORD_RE.search(text.strip()) is not None
 
 
+def parse_rust_int_literal(text: str) -> int | None:
+    """Parse a Rust integer literal (decimal, 0x, 0o, 0b, underscores, type suffix)."""
+    cleaned = text.replace("_", "")
+    if not cleaned:
+        return None
+    for suffix in RUST_INT_SUFFIXES:
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    base = 10
+    if cleaned.startswith(("0x", "0X")):
+        base, cleaned = 16, cleaned[2:]
+    elif cleaned.startswith(("0o", "0O")):
+        base, cleaned = 8, cleaned[2:]
+    elif cleaned.startswith(("0b", "0B")):
+        base, cleaned = 2, cleaned[2:]
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned, base)
+    except ValueError:
+        return None
+
+
 def _scan_raw_string(source: str, idx: int, line: int, col: int) -> tuple[int, int, int]:
     """Scan a Rust raw string starting at `r`, `br`, or `cr`."""
     n = len(source)
@@ -146,7 +207,7 @@ def _scan_raw_string(source: str, idx: int, line: int, col: int) -> tuple[int, i
     while p < n and source[p] == "#":
         hashes += 1
         p += 1
-    p += 1  # opening quote
+    p += 1
     end_line = line
     end_col = col + (p - idx)
     closing = '"' + ("#" * hashes)
@@ -266,8 +327,17 @@ def _scan_ident_end(source: str, start: int) -> int:
     return p
 
 
+def _scan_number_end(source: str, start: int) -> int:
+    """Return index past a Rust numeric literal starting at `start`."""
+    n = len(source)
+    p = start + 1
+    while p < n and (source[p].isalnum() or source[p] == "_"):
+        p += 1
+    return p
+
+
 def tokenize_rust(source: str) -> list[Token]:
-    """Tokenize Rust source with accurate comments, strings, char literals, and delimiters."""
+    """Tokenize Rust source with accurate comments, strings, numbers, char literals, and delimiters."""
     tokens: list[Token] = []
     n = len(source)
     i = 0
@@ -315,6 +385,12 @@ def tokenize_rust(source: str) -> list[Token]:
                 tokens.append(Token("char", source[i:char_end], line, col, line))
                 i, col = char_end, col + (char_end - i)
                 continue
+
+        if ch.isdigit():
+            end = _scan_number_end(source, i)
+            tokens.append(Token("number", source[i:end], line, col, line))
+            i, col = end, col + (end - i)
+            continue
 
         is_raw_ident = ch == "r" and i + 2 < n and source[i + 1] == "#" and (
             source[i + 2].isalpha() or source[i + 2] == "_"
@@ -628,16 +704,102 @@ def _is_proptest_macro_at(tokens: Sequence[Token], idx: int) -> int | None:
     return opener
 
 
+def _is_zero_case_proptest_config(tokens: Sequence[Token], open_b: int, close_b: int) -> bool:
+    """Return True if an inner `#![proptest_config(...)]` configures zero cases."""
+    code = [t for t in tokens[open_b + 1 : close_b] if t.kind != "comment"]
+    if not any(t.kind == "ident" and t.text == "proptest_config" for t in code):
+        return False
+    for idx, tok in enumerate(code):
+        if tok.kind != "ident":
+            continue
+        if (
+            tok.text == "cases"
+            and idx + 2 < len(code)
+            and code[idx + 1].text == ":"
+            and code[idx + 2].kind == "number"
+            and parse_rust_int_literal(code[idx + 2].text) == 0
+        ):
+            return True
+        if (
+            tok.text == "with_cases"
+            and idx + 3 < len(code)
+            and code[idx + 1].text == "("
+            and code[idx + 2].kind == "number"
+            and code[idx + 3].text == ")"
+            and parse_rust_int_literal(code[idx + 2].text) == 0
+        ):
+            return True
+    return False
+
+
+def _audit_proptest_macro_fn(
+    rel_path: str,
+    tokens: Sequence[Token],
+    bounds: tuple[int, int],
+    flags: tuple[bool, frozenset[int]],
+) -> tuple[int, str | None, list[str]]:
+    """Validate one `fn` inside `proptest!`, returning `(next_idx, valid_name, violations)`."""
+    fn_idx, close_idx = bounds
+    is_ignored, compiled_out_lines = flags
+    violations: list[str] = []
+
+    name_idx = _next_code_idx(tokens, fn_idx + 1)
+    if name_idx is None or name_idx >= close_idx or tokens[name_idx].kind != "ident":
+        return fn_idx + 1, None, violations
+
+    fn_name = tokens[name_idx].text
+    fn_line = tokens[name_idx].line
+    if not fn_name.startswith("proptest_"):
+        violations.append(
+            f"{rel_path}:{fn_line}: property test `{fn_name}` inside `proptest!` "
+            "must start with `proptest_` so `mise run proptest` and diff coverage run it"
+        )
+    if is_ignored:
+        violations.append(
+            f"{rel_path}:{fn_line}: property test `{fn_name}` must not be marked `#[ignore]`"
+        )
+    if fn_line in compiled_out_lines or tokens[fn_idx].line in compiled_out_lines:
+        violations.append(
+            f"{rel_path}:{fn_line}: property test `{fn_name}` is compiled out by `#[cfg(...)]`"
+        )
+
+    lparen = _next_code_idx(tokens, name_idx + 1)
+    if lparen is None or lparen >= close_idx or tokens[lparen].text != "(":
+        return name_idx + 1, None, violations
+    rparen = _find_matching_delim(tokens, lparen)
+    if not any(t.kind != "comment" for t in tokens[lparen + 1 : rparen]):
+        violations.append(
+            f"{rel_path}:{fn_line}: property test `{fn_name}` has no generated inputs"
+        )
+
+    next_idx = rparen + 1
+    after = _next_code_idx(tokens, rparen + 1)
+    while after is not None and after < close_idx:
+        if tokens[after].kind == "punct" and tokens[after].text == "{":
+            next_idx = _find_matching_delim(tokens, after) + 1
+            break
+        if tokens[after].kind == "punct" and tokens[after].text == ";":
+            next_idx = after + 1
+            break
+        after += 1
+
+    valid_name = fn_name if not violations else None
+    return next_idx, valid_name, violations
+
+
 def _scan_proptest_block(
     rel_path: str,
     tokens: Sequence[Token],
     span: tuple[int, int],
-    outer_ignored: bool,
-) -> tuple[list[str], set[int]]:
-    """Audit one `proptest! { ... }` block for naming, ignores, empty inputs, and 0 cases."""
+    flags: tuple[bool, frozenset[int]],
+) -> tuple[list[str], set[int], set[str]]:
+    """Audit one `proptest! { ... }` block and return `(violations, fn_indices, valid_names)`."""
     open_idx, close_idx = span
+    outer_ignored, compiled_out_lines = flags
     violations: list[str] = []
     macro_fn_indices: set[int] = set()
+    valid_names: set[str] = set()
+    has_zero_cases = False
     i = open_idx + 1
     pending_ignore = outer_ignored
 
@@ -654,6 +816,7 @@ def _scan_proptest_block(
                 if _attr_has_ignore(tokens, attr_open, attr_close):
                     pending_ignore = True
                 if is_inner and _is_zero_case_proptest_config(tokens, attr_open, attr_close):
+                    has_zero_cases = True
                     violations.append(
                         f"{rel_path}:{tok.line}: proptest_config sets 0 cases "
                         "(property tests must execute generated cases)"
@@ -663,7 +826,12 @@ def _scan_proptest_block(
 
         if tok.kind == "ident" and tok.text == "fn":
             macro_fn_indices.add(i)
-            i = _audit_proptest_macro_fn(rel_path, tokens, i, close_idx, pending_ignore, violations)
+            i, valid_name, fn_violations = _audit_proptest_macro_fn(
+                rel_path, tokens, (i, close_idx), (pending_ignore, compiled_out_lines)
+            )
+            violations.extend(fn_violations)
+            if valid_name is not None and not has_zero_cases:
+                valid_names.add(valid_name)
             pending_ignore = outer_ignored
             continue
 
@@ -673,64 +841,123 @@ def _scan_proptest_block(
 
         i += 1
 
-    return violations, macro_fn_indices
+    return violations, macro_fn_indices, (set() if has_zero_cases else valid_names)
 
 
-def _is_zero_case_proptest_config(tokens: Sequence[Token], open_b: int, close_b: int) -> bool:
-    """Return True if an inner `#![proptest_config(...)]` configures zero cases."""
-    attr_text = " ".join(t.text for t in tokens[open_b + 1 : close_b] if t.kind != "comment")
-    return "proptest_config" in attr_text and (
-        re.search(r"\bcases\s*:\s*0\b|\bwith_cases\s*\(\s*0\s*\)", attr_text) is not None
-    )
+def _call_has_at_least_two_args(tokens: Sequence[Token], lparen: int, rparen: int) -> bool:
+    """Return True if a parenthesized argument list has >= 2 non-empty arguments."""
+    depth = 0
+    saw_before = False
+    saw_comma = False
+    saw_after = False
+    for idx in range(lparen + 1, rparen):
+        tok = tokens[idx]
+        if tok.kind == "comment":
+            continue
+        if tok.kind == "punct":
+            if tok.text in ("(", "[", "{"):
+                depth += 1
+            elif tok.text in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif tok.text == "," and depth == 0:
+                saw_comma = True
+                continue
+        if saw_comma:
+            saw_after = True
+        else:
+            saw_before = True
+    return saw_before and saw_comma and saw_after
 
 
-def _audit_proptest_macro_fn(
-    rel_path: str,
+def _collect_test_runner_vars(tokens: Sequence[Token], body_open: int, body_close: int) -> set[str]:
+    """Collect local variable names initialized from or typed with `TestRunner`."""
+    runner_vars: set[str] = set()
+    i = body_open + 1
+    while i < body_close:
+        if tokens[i].kind == "ident" and tokens[i].text == "let":
+            j = _next_code_idx(tokens, i + 1)
+            if j is not None and j < body_close and tokens[j].kind == "ident" and tokens[j].text == "mut":
+                j = _next_code_idx(tokens, j + 1)
+            if j is not None and j < body_close and tokens[j].kind == "ident":
+                var_name = tokens[j].text
+                stmt_end = _item_or_stmt_end_idx(tokens, i)
+                if any(
+                    t.kind == "ident" and t.text == "TestRunner"
+                    for t in tokens[j + 1 : min(stmt_end + 1, body_close)]
+                ):
+                    runner_vars.add(var_name)
+                i = stmt_end + 1
+                continue
+        i += 1
+    return runner_vars
+
+
+def _receiver_is_test_runner(
     tokens: Sequence[Token],
-    fn_idx: int,
-    close_idx: int,
-    is_ignored: bool,
-    violations: list[str],
-) -> int:
-    """Validate one `fn` inside `proptest!` and return the token index past its body."""
-    name_idx = _next_code_idx(tokens, fn_idx + 1)
-    if name_idx is None or name_idx >= close_idx or tokens[name_idx].kind != "ident":
-        return fn_idx + 1
-    fn_name = tokens[name_idx].text
-    fn_line = tokens[name_idx].line
-    if not fn_name.startswith("proptest_"):
-        violations.append(
-            f"{rel_path}:{fn_line}: property test `{fn_name}` inside `proptest!` "
-            "must start with `proptest_` so `mise run proptest` and diff coverage run it"
-        )
-    if is_ignored:
-        violations.append(
-            f"{rel_path}:{fn_line}: property test `{fn_name}` must not be marked `#[ignore]`"
-        )
-    lparen = _next_code_idx(tokens, name_idx + 1)
-    if lparen is None or lparen >= close_idx or tokens[lparen].text != "(":
-        return name_idx + 1
-    rparen = _find_matching_delim(tokens, lparen)
-    if not any(t.kind != "comment" for t in tokens[lparen + 1 : rparen]):
-        violations.append(
-            f"{rel_path}:{fn_line}: property test `{fn_name}` has no generated inputs"
-        )
-    after = _next_code_idx(tokens, rparen + 1)
-    while after is not None and after < close_idx:
-        if tokens[after].kind == "punct" and tokens[after].text == "{":
-            return _find_matching_delim(tokens, after) + 1
-        if tokens[after].kind == "punct" and tokens[after].text == ";":
-            return after + 1
-        after += 1
-    return rparen + 1
+    body_open: int,
+    dot_idx: int,
+    runner_vars: set[str],
+) -> bool:
+    """Return True if the call receiver immediately before `.` or `::` is a `TestRunner`."""
+    prev = _prev_code_idx(tokens, dot_idx - 1)
+    if prev is None or prev <= body_open:
+        return False
+    if tokens[dot_idx].text == "::":
+        return tokens[prev].kind == "ident" and tokens[prev].text == "TestRunner"
+    if tokens[prev].kind == "ident" and tokens[prev].text in runner_vars:
+        return True
+    # Chained call such as `TestRunner::default().run(...)` or `TestRunner::new(cfg).run(...)`.
+    if tokens[prev].kind == "punct" and tokens[prev].text == ")":
+        depth = 1
+        k = prev - 1
+        while k > body_open and depth > 0:
+            if tokens[k].kind == "punct":
+                if tokens[k].text == ")":
+                    depth += 1
+                elif tokens[k].text == "(":
+                    depth -= 1
+            k -= 1
+        # Scan backward over the callee path before `(`.
+        while k > body_open:
+            if tokens[k].kind == "comment":
+                k -= 1
+                continue
+            if tokens[k].kind == "ident" and tokens[k].text == "TestRunner":
+                return True
+            if tokens[k].kind == "ident" or tokens[k].text == "::":
+                k -= 1
+                continue
+            break
+    return False
 
 
 def _fn_body_uses_proptest(tokens: Sequence[Token], body_open: int, body_close: int) -> bool:
-    """Return True if a function body invokes `proptest!` or `TestRunner`."""
+    """Return True if a function body executes generated cases via `proptest!` or `TestRunner::run`."""
+    runner_vars = _collect_test_runner_vars(tokens, body_open, body_close)
     for idx in range(body_open + 1, body_close):
         tok = tokens[idx]
-        if (tok.kind == "ident" and tok.text == "TestRunner") or _is_proptest_macro_at(tokens, idx) is not None:
-            return True
+        if tok.kind == "comment":
+            continue
+        opener = _is_proptest_macro_at(tokens, idx)
+        if opener is not None:
+            closer = _find_matching_delim(tokens, opener)
+            if any(t.kind != "comment" for t in tokens[opener + 1 : closer]):
+                return True
+        if tok.kind == "ident" and tok.text == "run":
+            prev = _prev_code_idx(tokens, idx - 1)
+            lparen = _next_code_idx(tokens, idx + 1)
+            if (
+                prev is not None
+                and prev > body_open
+                and tokens[prev].text in (".", "::")
+                and lparen is not None
+                and lparen < body_close
+                and tokens[lparen].text == "("
+                and _receiver_is_test_runner(tokens, body_open, prev, runner_vars)
+            ):
+                rparen = _find_matching_delim(tokens, lparen)
+                if rparen < body_close and _call_has_at_least_two_args(tokens, lparen, rparen):
+                    return True
     return False
 
 
@@ -758,6 +985,30 @@ def _line_has_nomutant_reason(tokens: Sequence[Token], attr_idx: int, lines: Seq
             continue
         if stripped.startswith("#[") or stripped.startswith("]"):
             cur_line -= 1
+            continue
+        return False
+    return False
+
+
+def _nomutant_attaches_to_skip(
+    comment_line: int,
+    lines: Sequence[str],
+    mutants_skip_lines: set[int],
+    attr_lines: set[int],
+) -> bool:
+    """Return True if a valid `//nomutant:` comment attaches to a `#[mutants::skip]` attribute."""
+    if comment_line in mutants_skip_lines:
+        return True
+    cur = comment_line + 1
+    total = len(lines)
+    while cur <= total:
+        stripped = lines[cur - 1].strip()
+        if not stripped:
+            return False
+        if cur in mutants_skip_lines:
+            return True
+        if stripped.startswith("//") or cur in attr_lines:
+            cur += 1
             continue
         return False
     return False
@@ -792,9 +1043,10 @@ def _audit_comment_annotations(
     rel_path: str,
     tokens: Sequence[Token],
     lines: Sequence[str],
-    code_lines: set[int],
+    line_sets: tuple[set[int], set[int], set[int]],
 ) -> tuple[set[int], list[str], list[str]]:
     """Validate `//noprop` and `//nomutant` comments and resolve exempted lines."""
+    code_lines, mutants_skip_lines, attr_lines = line_sets
     exempt_lines: set[int] = set()
     noprop_violations: list[str] = []
     mutant_violations: list[str] = []
@@ -833,6 +1085,11 @@ def _audit_comment_annotations(
                     f"{rel_path}:{tok.line}: bare or empty `//nomutant` annotation; "
                     "use `//nomutant: <reason>` with a concrete explanation"
                 )
+            elif not _nomutant_attaches_to_skip(tok.line, lines, mutants_skip_lines, attr_lines):
+                mutant_violations.append(
+                    f"{rel_path}:{tok.line}: dangling `//nomutant` annotation "
+                    "(must be inline or immediately above a `#[mutants::skip]` attribute)"
+                )
 
     return exempt_lines, noprop_violations, mutant_violations
 
@@ -841,10 +1098,12 @@ def _collect_cfg_and_skip_lines(
     rel_path: str,
     tokens: Sequence[Token],
     lines: Sequence[str],
-) -> tuple[set[int], set[int], list[str]]:
-    """Resolve test-only and compiled-out `#[cfg(...)]` spans and audit `#[mutants::skip]`."""
+) -> tuple[set[int], set[int], set[int], set[int], list[str]]:
+    """Resolve `#[cfg(...)]` spans, attribute lines, and `#[mutants::skip]` spans."""
     test_only: set[int] = set()
     compiled_out: set[int] = set()
+    mutants_skip_lines: set[int] = set()
+    attr_lines: set[int] = set()
     mutant_violations: list[str] = []
     total_lines = len(lines)
 
@@ -855,8 +1114,11 @@ def _collect_cfg_and_skip_lines(
         if parsed is None:
             continue
         is_inner, open_b, close_b = parsed
+        attr_span = range(tok.line, tokens[close_b].end_line + 1)
+        attr_lines.update(attr_span)
 
         if _attr_has_mutants_skip(tokens, open_b, close_b):
+            mutants_skip_lines.update(attr_span)
             if not _line_has_nomutant_reason(tokens, idx, lines):
                 mutant_violations.append(
                     f"{rel_path}:{tok.line}: `#[mutants::skip]` requires an adjacent "
@@ -885,18 +1147,54 @@ def _collect_cfg_and_skip_lines(
         if is_compiled_out:
             compiled_out.update(range(scope_start, scope_end + 1))
 
-    return test_only, compiled_out, mutant_violations
+    return test_only, compiled_out, mutants_skip_lines, attr_lines, mutant_violations
+
+
+def _audit_standalone_proptest_fn(
+    rel_path: str,
+    tokens: Sequence[Token],
+    fn_idx: int,
+    context: tuple[Sequence[tuple[int, int]], set[int], frozenset[int]],
+) -> tuple[str | None, list[str]]:
+    """Validate a standalone `fn proptest_*` outside `proptest!`."""
+    pending_attrs, macro_fn_indices, compiled_out_lines = context
+    violations: list[str] = []
+    name_idx = _next_code_idx(tokens, fn_idx + 1)
+    if name_idx is None or tokens[name_idx].kind != "ident":
+        return None, violations
+    fn_name = tokens[name_idx].text
+    fn_line = tokens[name_idx].line
+    if not fn_name.startswith("proptest_") or fn_idx in macro_fn_indices:
+        return None, violations
+
+    if any(_attr_has_ignore(tokens, ob, cb) for ob, cb in pending_attrs):
+        violations.append(
+            f"{rel_path}:{fn_line}: property test `{fn_name}` must not be marked `#[ignore]`"
+        )
+    if not any(_attr_has_test(tokens, ob, cb) for ob, cb in pending_attrs):
+        return None, violations
+    if fn_line in compiled_out_lines or tokens[fn_idx].line in compiled_out_lines:
+        violations.append(
+            f"{rel_path}:{fn_line}: property test `{fn_name}` is compiled out by `#[cfg(...)]`"
+        )
+    body_pair = _find_fn_body_braces(tokens, name_idx + 1)
+    if body_pair is None or not _fn_body_uses_proptest(tokens, body_pair[0], body_pair[1]):
+        violations.append(
+            f"{rel_path}:{fn_line}: test `{fn_name}` uses the `proptest_` prefix "
+            "outside `proptest!` without executing generated cases via `proptest!` or `TestRunner::run`"
+        )
+    return (fn_name if not violations else None), violations
 
 
 def _audit_proptest_definitions(
     rel_path: str,
     tokens: Sequence[Token],
-    compiled_out_lines: set[int],
-) -> tuple[bool, list[str]]:
+    compiled_out_lines: frozenset[int],
+) -> tuple[frozenset[str], list[str]]:
     """Audit all `proptest!` blocks and `fn proptest_*` definitions in one file."""
     violations: list[str] = []
     macro_fn_indices: set[int] = set()
-    has_proptest = False
+    property_names: set[str] = set()
     pending_attrs: list[tuple[int, int]] = []
     i = 0
 
@@ -922,24 +1220,25 @@ def _audit_proptest_definitions(
                 violations.append(
                     f"{rel_path}:{tok.line}: `proptest!` block is compiled out by `#[cfg(...)]`"
                 )
-            has_proptest = True
             outer_ignored = any(_attr_has_ignore(tokens, ob, cb) for ob, cb in pending_attrs)
-            block_violations, block_fns = _scan_proptest_block(
-                rel_path, tokens, (opener, closer), outer_ignored
+            block_violations, block_fns, block_names = _scan_proptest_block(
+                rel_path, tokens, (opener, closer), (outer_ignored, compiled_out_lines)
             )
             violations.extend(block_violations)
             macro_fn_indices.update(block_fns)
+            if tok.line not in compiled_out_lines:
+                property_names.update(block_names)
             pending_attrs.clear()
             i = closer + 1
             continue
 
         if tok.kind == "ident" and tok.text == "fn":
-            has_proptest = (
-                _audit_standalone_proptest_fn(
-                    rel_path, tokens, i, pending_attrs, macro_fn_indices, violations
-                )
-                or has_proptest
+            valid_name, fn_violations = _audit_standalone_proptest_fn(
+                rel_path, tokens, i, (pending_attrs, macro_fn_indices, compiled_out_lines)
             )
+            violations.extend(fn_violations)
+            if valid_name is not None:
+                property_names.add(valid_name)
             pending_attrs.clear()
             i += 1
             continue
@@ -954,39 +1253,7 @@ def _audit_proptest_definitions(
         pending_attrs.clear()
         i += 1
 
-    return has_proptest, violations
-
-
-def _audit_standalone_proptest_fn(
-    rel_path: str,
-    tokens: Sequence[Token],
-    fn_idx: int,
-    pending_attrs: Sequence[tuple[int, int]],
-    macro_fn_indices: set[int],
-    violations: list[str],
-) -> bool:
-    """Validate a `fn proptest_*` outside `proptest!` and return True if it is a test."""
-    name_idx = _next_code_idx(tokens, fn_idx + 1)
-    if name_idx is None or tokens[name_idx].kind != "ident":
-        return False
-    fn_name = tokens[name_idx].text
-    fn_line = tokens[name_idx].line
-    if not fn_name.startswith("proptest_") or fn_idx in macro_fn_indices:
-        return False
-
-    if any(_attr_has_ignore(tokens, ob, cb) for ob, cb in pending_attrs):
-        violations.append(
-            f"{rel_path}:{fn_line}: property test `{fn_name}` must not be marked `#[ignore]`"
-        )
-    if not any(_attr_has_test(tokens, ob, cb) for ob, cb in pending_attrs):
-        return False
-    body_pair = _find_fn_body_braces(tokens, name_idx + 1)
-    if body_pair is None or not _fn_body_uses_proptest(tokens, body_pair[0], body_pair[1]):
-        violations.append(
-            f"{rel_path}:{fn_line}: test `{fn_name}` uses the `proptest_` prefix "
-            "outside `proptest!` without invoking `proptest!` or `TestRunner`"
-        )
-    return True
+    return frozenset(property_names), violations
 
 
 def analyze_rust_file(rel_path: str, source: str) -> FileAnalysis:
@@ -1000,14 +1267,14 @@ def analyze_rust_file(rel_path: str, source: str) -> FileAnalysis:
         for ln in range(tok.line, tok.end_line + 1)
     }
 
+    test_only_lines, compiled_out_lines, mutants_skip_lines, attr_lines, skip_mutant_violations = (
+        _collect_cfg_and_skip_lines(rel_path, tokens, lines)
+    )
     exempt_lines, noprop_violations, comment_mutant_violations = _audit_comment_annotations(
-        rel_path, tokens, lines, code_lines
+        rel_path, tokens, lines, (code_lines, mutants_skip_lines, attr_lines)
     )
-    test_only_lines, compiled_out_lines, skip_mutant_violations = _collect_cfg_and_skip_lines(
-        rel_path, tokens, lines
-    )
-    has_proptest, property_violations = _audit_proptest_definitions(
-        rel_path, tokens, compiled_out_lines
+    property_names, property_violations = _audit_proptest_definitions(
+        rel_path, tokens, frozenset(compiled_out_lines)
     )
     fn_spans = _collect_fn_spans(tokens, test_only_lines, compiled_out_lines)
 
@@ -1018,7 +1285,7 @@ def analyze_rust_file(rel_path: str, source: str) -> FileAnalysis:
         code_lines=frozenset(code_lines),
         noprop_exempt_lines=frozenset(exempt_lines),
         fn_spans=tuple(fn_spans),
-        has_proptest=has_proptest,
+        property_test_names=property_names,
         property_violations=tuple(property_violations),
         noprop_violations=tuple(noprop_violations),
         mutant_violations=tuple(comment_mutant_violations + skip_mutant_violations),
@@ -1115,31 +1382,47 @@ def _collect_fn_spans(
     return spans
 
 
-def find_test_only_module_files(repo_root: pathlib.Path) -> set[str]:
-    """Resolve external module files declared under test-only `#[cfg(...)] mod name;`."""
-    excluded: set[str] = set()
-    crates_dir = repo_root / "crates"
-    if not crates_dir.is_dir():
-        return excluded
+def _resolve_external_mod_file(
+    scope_base_dir: pathlib.Path,
+    mod_name: str,
+    path_override: str | None,
+) -> pathlib.Path | None:
+    """Resolve `mod <mod_name>;` inside `scope_base_dir` to an existing `.rs` file."""
+    candidates = (
+        [(scope_base_dir / path_override).resolve()]
+        if path_override is not None
+        else [scope_base_dir / f"{mod_name}.rs", scope_base_dir / mod_name / "mod.rs"]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
-    for rs_path in sorted(crates_dir.glob("*/src/**/*.rs")):
-        tokens = tokenize_rust(rs_path.read_text(encoding="utf-8"))
-        _collect_test_only_mods_from_tokens(repo_root, rs_path, tokens, excluded)
-    return excluded
+
+@dataclasses.dataclass
+class _ModuleWalkState:
+    """Mutable traversal accumulator for recursive Rust module resolution."""
+
+    repo_root: pathlib.Path
+    all_files: set[str]
+    test_only_files: set[str]
+    visited: set[tuple[str, bool]]
 
 
-def _collect_test_only_mods_from_tokens(
-    repo_root: pathlib.Path,
-    rs_path: pathlib.Path,
+def _walk_mod_scope(
+    state: _ModuleWalkState,
     tokens: Sequence[Token],
-    excluded: set[str],
+    span: tuple[int, int],
+    scope: tuple[pathlib.Path, bool],
 ) -> None:
-    """Record external module files declared via test-only `#[cfg(...)] mod name;`."""
+    """Walk one Rust module token range, carrying inline and external test-only scopes."""
+    start_idx, end_idx = span
+    scope_base_dir, scope_test_only = scope
     pending_test_only = False
     pending_path: str | None = None
-    i = 0
+    i = start_idx
 
-    while i < len(tokens):
+    while i < end_idx:
         tok = tokens[i]
         if tok.kind == "comment":
             i += 1
@@ -1148,11 +1431,15 @@ def _collect_test_only_mods_from_tokens(
             parsed = _parse_attribute(tokens, i)
             if parsed is not None:
                 is_inner, open_b, close_b = parsed
-                if not is_inner:
-                    cfg_slice = _attr_cfg_inner_slice(tokens, open_b, close_b)
-                    if cfg_slice is not None and (
-                        _eval_cfg_tokens(tokens, cfg_slice[0], cfg_slice[1], TEST_ONLY_CFG_ENV) is False
-                    ):
+                cfg_slice = _attr_cfg_inner_slice(tokens, open_b, close_b)
+                is_test_cfg = (
+                    cfg_slice is not None
+                    and _eval_cfg_tokens(tokens, cfg_slice[0], cfg_slice[1], TEST_ONLY_CFG_ENV) is False
+                )
+                if is_inner and is_test_cfg:
+                    scope_test_only = True
+                elif not is_inner:
+                    if is_test_cfg:
                         pending_test_only = True
                     path_val = _attr_path_value(tokens, open_b, close_b)
                     if path_val is not None:
@@ -1163,40 +1450,124 @@ def _collect_test_only_mods_from_tokens(
             nxt = _next_code_idx(tokens, i + 1)
             i = _find_matching_delim(tokens, nxt) + 1 if nxt is not None and tokens[nxt].text == "(" else i + 1
             continue
-        if tok.kind == "ident" and tok.text == "mod" and pending_test_only:
+        if tok.kind == "ident" and tok.text == "mod":
             name_idx = _next_code_idx(tokens, i + 1)
-            semi_idx = _next_code_idx(tokens, name_idx + 1) if name_idx is not None else None
+            after_idx = _next_code_idx(tokens, name_idx + 1) if name_idx is not None else None
             if (
                 name_idx is not None
+                and name_idx < end_idx
                 and tokens[name_idx].kind == "ident"
-                and semi_idx is not None
-                and tokens[semi_idx].text == ";"
+                and after_idx is not None
+                and after_idx < end_idx
             ):
-                for target in _resolve_mod_targets(rs_path, tokens[name_idx].text, pending_path):
-                    if target.is_file():
-                        excluded.add(target.relative_to(repo_root).as_posix())
-                    elif target.is_dir():
-                        for child in target.rglob("*.rs"):
-                            excluded.add(child.relative_to(repo_root).as_posix())
+                mod_name = tokens[name_idx].text
+                child_test_only = scope_test_only or pending_test_only
+                after_tok = tokens[after_idx]
+                if after_tok.text == ";":
+                    target = _resolve_external_mod_file(scope_base_dir, mod_name, pending_path)
+                    if target is not None:
+                        _walk_module_file(state, target, is_crate_root=False, in_test_only=child_test_only)
+                    pending_test_only = False
+                    pending_path = None
+                    i = after_idx + 1
+                    continue
+                if after_tok.text == "{":
+                    close_brace = _find_matching_delim(tokens, after_idx)
+                    child_dir = (
+                        (scope_base_dir / pending_path).resolve()
+                        if pending_path is not None
+                        else scope_base_dir / mod_name
+                    )
+                    _walk_mod_scope(
+                        state,
+                        tokens,
+                        (after_idx + 1, close_brace),
+                        (child_dir, child_test_only),
+                    )
+                    pending_test_only = False
+                    pending_path = None
+                    i = close_brace + 1
+                    continue
+
+        if tok.kind == "punct" and tok.text in ("{", "(", "["):
+            # Skip non-module bodies (`fn`, `impl`, `struct`, macros) at this level.
+            pending_test_only = False
+            pending_path = None
+            i = _find_matching_delim(tokens, i) + 1
+            continue
+
         pending_test_only = False
         pending_path = None
         i += 1
 
 
-def _resolve_mod_targets(
-    parent_file: pathlib.Path,
-    mod_name: str,
-    path_override: str | None,
-) -> list[pathlib.Path]:
-    """Return candidate file/directory paths for `mod <mod_name>;` inside `parent_file`."""
-    if path_override is not None:
-        return [(parent_file.parent / path_override).resolve()]
+def _walk_module_file(
+    state: _ModuleWalkState,
+    file_path: pathlib.Path,
+    *,
+    is_crate_root: bool,
+    in_test_only: bool,
+) -> None:
+    """Register `file_path` and recursively walk its declared child modules."""
+    resolved = file_path.resolve()
+    try:
+        rel = resolved.relative_to(state.repo_root.resolve()).as_posix()
+    except ValueError:
+        return
+    visit_key = (rel, in_test_only)
+    if visit_key in state.visited:
+        return
+    state.visited.add(visit_key)
+    state.all_files.add(rel)
+    if in_test_only:
+        state.test_only_files.add(rel)
+
+    tokens = tokenize_rust(resolved.read_text(encoding="utf-8"))
     base_dir = (
-        parent_file.parent
-        if parent_file.name in ("lib.rs", "main.rs", "mod.rs")
-        else parent_file.parent / parent_file.stem
+        resolved.parent
+        if is_crate_root or resolved.name in ("lib.rs", "main.rs", "mod.rs")
+        else resolved.parent / resolved.stem
     )
-    return [base_dir / f"{mod_name}.rs", base_dir / mod_name]
+    _walk_mod_scope(state, tokens, (0, len(tokens)), (base_dir, in_test_only))
+
+
+def collect_target_module_files(repo_root: pathlib.Path, rel_root_src: str) -> set[str]:
+    """Return every `.rs` file in the Rust module tree rooted at crate target `rel_root_src`."""
+    root_path = repo_root / rel_root_src
+    if not root_path.is_file():
+        return set()
+    state = _ModuleWalkState(
+        repo_root=repo_root,
+        all_files=set(),
+        test_only_files=set(),
+        visited=set(),
+    )
+    _walk_module_file(state, root_path, is_crate_root=True, in_test_only=False)
+    return state.all_files
+
+
+def find_test_only_module_files(repo_root: pathlib.Path) -> set[str]:
+    """Resolve all external module files declared under test-only scopes (inline or external)."""
+    crates_dir = repo_root / "crates"
+    if not crates_dir.is_dir():
+        return set()
+
+    state = _ModuleWalkState(
+        repo_root=repo_root,
+        all_files=set(),
+        test_only_files=set(),
+        visited=set(),
+    )
+    for rs_path in sorted(crates_dir.glob("*/src/**/*.rs")):
+        is_root = rs_path.name in ("lib.rs", "main.rs") or rs_path.parent.name == "bin"
+        if is_root:
+            _walk_module_file(state, rs_path, is_crate_root=True, in_test_only=False)
+    # Also visit any orphaned `.rs` file not reached from a crate root.
+    for rs_path in sorted(crates_dir.glob("*/src/**/*.rs")):
+        rel = rs_path.resolve().relative_to(repo_root.resolve()).as_posix()
+        if rel not in state.all_files:
+            _walk_module_file(state, rs_path, is_crate_root=False, in_test_only=False)
+    return state.test_only_files
 
 
 def _extract_toml_array_line(text: str) -> tuple[list[str], bool, str | None]:
@@ -1272,12 +1643,12 @@ def parse_mutants_toml(
     for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = raw.strip()
         if current_key is None:
-            m = re.match(r"^(exclude_globs|exclude_re)\s*=\s*\[(.*)$", stripped)
+            m = MUTANTS_KEY_RE.match(stripped)
             if not m:
                 continue
-            current_key = m.group(1)
+            current_key = m.group(1) or m.group(2) or m.group(3)
             pending_reason = False
-            rest = m.group(2).strip()
+            rest = m.group(4).strip()
             if rest and record_items(line_no, rest, reason_above=False):
                 current_key = None
             continue
@@ -1301,6 +1672,31 @@ def parse_mutants_toml(
     )
 
 
+def decode_git_path(raw: str) -> str:
+    """Decode a Git diff path, handling C-quoted octal-escaped UTF-8 paths."""
+    if len(raw) < 2 or not (raw.startswith('"') and raw.endswith('"')):
+        return raw
+    inner = raw[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in GIT_SIMPLE_ESCAPES:
+                out.append(GIT_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                out.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
 def parse_unified_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     """Parse `git diff -U0` output into `{rel_path: set_of_added_or_modified_lines}`."""
     changed: dict[str, set[int]] = {}
@@ -1309,7 +1705,10 @@ def parse_unified_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     for line in diff_text.splitlines():
         if line.startswith("+++ "):
             target = line[4:].strip()
-            current_file = None if target == "/dev/null" else target.removeprefix("b/")
+            if target == "/dev/null":
+                current_file = None
+            else:
+                current_file = decode_git_path(target).removeprefix("b/")
             continue
         if current_file is None or not line.startswith("@@ "):
             continue
@@ -1433,6 +1832,22 @@ def compute_reverse_dependencies(
     return sorted(consumers)
 
 
+def filter_exact_property_tests(list_output: str, audited_names: frozenset[str]) -> list[str]:
+    """Select exact libtest test paths whose final component is in `audited_names`."""
+    if not audited_names:
+        return []
+    matched: list[str] = []
+    for raw in list_output.splitlines():
+        line = raw.strip()
+        if not line.endswith(": test"):
+            continue
+        full_name = line[: -len(": test")]
+        leaf_name = full_name.rsplit("::", 1)[-1]
+        if leaf_name in audited_names:
+            matched.append(full_name)
+    return matched
+
+
 def matches_any_glob(rel_path: str, globs: Sequence[str]) -> bool:
     """Return True if `rel_path` matches any exclusion glob from `.cargo/mutants.toml`."""
     return any(fnmatch.fnmatch(rel_path, pattern) for pattern in globs)
@@ -1486,6 +1901,7 @@ def load_workspace_info(repo_root: pathlib.Path) -> WorkspaceInfo:
         raise RuntimeError(f"cargo metadata failed:\n{res.stderr.strip()}")
     meta = json.loads(res.stdout)
     workspace_names = {pkg["name"] for pkg in meta["packages"]}
+    root_resolved = repo_root.resolve()
 
     pkg_roots: dict[str, str] = {}
     pkg_deps: dict[str, set[str]] = {}
@@ -1493,12 +1909,12 @@ def load_workspace_info(repo_root: pathlib.Path) -> WorkspaceInfo:
     for pkg in meta["packages"]:
         name = pkg["name"]
         manifest_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
-        pkg_roots[name] = manifest_dir.relative_to(repo_root).as_posix()
+        pkg_roots[name] = manifest_dir.relative_to(root_resolved).as_posix()
         pkg_deps[name] = {
             dep["name"] for dep in pkg.get("dependencies", []) if dep["name"] in workspace_names
         }
         targets = [
-            (kind, target["name"], pathlib.Path(target["src_path"]).resolve().relative_to(repo_root).as_posix())
+            (kind, target["name"], pathlib.Path(target["src_path"]).resolve().relative_to(root_resolved).as_posix())
             for target in pkg.get("targets", [])
             for kind in target.get("kind", [])
             if kind in ("lib", "bin", "test")
@@ -1519,22 +1935,35 @@ def owner_package_for_file(rel_path: str, pkg_roots: dict[str, str]) -> str | No
     return best_pkg
 
 
-def _select_cargo_target_args(
+def target_property_names(
+    repo_root: pathlib.Path,
+    rel_src: str,
+    analyses: dict[str, FileAnalysis],
+) -> frozenset[str]:
+    """Return all audited `proptest_*` names across a Cargo target's module tree."""
+    names: set[str] = set()
+    for mod_file in collect_target_module_files(repo_root, rel_src):
+        analysis = analyses.get(mod_file)
+        if analysis is not None:
+            names.update(analysis.property_test_names)
+    return frozenset(names)
+
+
+def select_cargo_target_args(
+    repo_root: pathlib.Path,
     pkg: str,
     ws: WorkspaceInfo,
     analyses: dict[str, FileAnalysis],
 ) -> list[str]:
-    """Select `--lib`, `--bin`, and only `--test` targets that define a property test."""
+    """Select `--lib`, `--bin`, and any `--test` target whose module tree defines property tests."""
     args: list[str] = []
     for kind, name, rel_src in ws.pkg_targets.get(pkg, ()):
         if kind == "lib":
             args.append("--lib")
         elif kind == "bin":
             args.extend(["--bin", name])
-        elif kind == "test":
-            analysis = analyses.get(rel_src)
-            if analysis is not None and analysis.has_proptest:
-                args.extend(["--test", name])
+        elif kind == "test" and target_property_names(repo_root, rel_src, analyses):
+            args.extend(["--test", name])
     return args
 
 
@@ -1550,13 +1979,56 @@ def _coverage_subprocess_env(cov_env: CoverageEnv) -> dict[str, str]:
     return env
 
 
+def _cargo_target_flag(kind: str, name: str) -> list[str]:
+    """Convert one target `(kind, name)` into its Cargo target selector flag."""
+    if kind == "lib":
+        return ["--lib"]
+    if kind == "bin":
+        return ["--bin", name]
+    return ["--test", name]
+
+
+def _extract_compiled_targets(
+    cov_env: CoverageEnv,
+    stdout: str,
+) -> list[CompiledTestTarget]:
+    """Parse Cargo JSON build output into compiled test target descriptors."""
+    root_resolved = cov_env.repo_root.resolve()
+    compiled: list[CompiledTestTarget] = []
+    seen_exes: set[str] = set()
+    for raw_line in stdout.splitlines():
+        if not raw_line.startswith("{"):
+            continue
+        msg = json.loads(raw_line)
+        exe = msg.get("executable")
+        if msg.get("reason") != "compiler-artifact" or msg.get("profile", {}).get("test") is not True or not exe:
+            continue
+        if exe in seen_exes:
+            continue
+        seen_exes.add(exe)
+        target = msg.get("target", {})
+        src_path = target.get("src_path")
+        if not src_path:
+            continue
+        rel_src = pathlib.Path(src_path).resolve().relative_to(root_resolved).as_posix()
+        pkg = owner_package_for_file(rel_src, cov_env.ws.pkg_roots)
+        kinds = [k for k in target.get("kind", []) if k in ("lib", "bin", "test")]
+        name = target.get("name")
+        if pkg is None or not kinds or not name:
+            continue
+        compiled.append(
+            CompiledTestTarget(pkg=pkg, kind=kinds[0], name=name, rel_src=rel_src, executable=exe)
+        )
+    return compiled
+
+
 def _build_and_run_cargo_batch(
     cov_env: CoverageEnv,
     pkg_args: Sequence[str],
     target_args: Sequence[str],
     label: str,
 ) -> list[str]:
-    """Compile one Cargo package/target batch with coverage and execute `proptest_` tests."""
+    """Compile one Cargo batch with coverage and run only exact audited property tests."""
     env = _coverage_subprocess_env(cov_env)
     build_res = _run_cmd(
         ["cargo", "test", "--locked", "--no-run", "--message-format=json", *pkg_args, *target_args],
@@ -1567,24 +2039,46 @@ def _build_and_run_cargo_batch(
         raise RuntimeError(
             f"failed to compile coverage test targets for `{label}`:\n{build_res.stderr.strip()}"
         )
-    executables: list[str] = []
-    for raw_line in build_res.stdout.splitlines():
-        if not raw_line.startswith("{"):
-            continue
-        msg = json.loads(raw_line)
-        exe = msg.get("executable")
-        if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test") is True and exe:
-            if exe not in executables:
-                executables.append(exe)
 
-    run_res = _run_cmd(
-        ["cargo", "test", "--locked", *pkg_args, *target_args, "--", "proptest_"],
-        cwd=cov_env.repo_root,
-        env=env,
-    )
-    if run_res.returncode != 0:
-        details = (run_res.stdout + "\n" + run_res.stderr).strip()
-        raise RuntimeError(f"property tests failed for `{label}`:\n{details}")
+    compiled = _extract_compiled_targets(cov_env, build_res.stdout)
+    executables: list[str] = []
+    for item in compiled:
+        executables.append(item.executable)
+        # Running `--list` also writes a zero-count `.profraw` so crates with zero
+        # property tests still export full zero-hit line mappings in `llvm-cov`.
+        list_res = _run_cmd(
+            [item.executable, "--list", "--format", "terse"],
+            cwd=cov_env.repo_root,
+            env=env,
+        )
+        if list_res.returncode != 0:
+            raise RuntimeError(
+                f"failed to enumerate tests for `{item.pkg}` ({item.kind} {item.name}):\n"
+                f"{list_res.stderr.strip()}"
+            )
+        audited_names = target_property_names(cov_env.repo_root, item.rel_src, cov_env.analyses)
+        exact_names = filter_exact_property_tests(list_res.stdout, audited_names)
+        if not exact_names:
+            continue
+        run_res = _run_cmd(
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                item.pkg,
+                *_cargo_target_flag(item.kind, item.name),
+                "--",
+                "--exact",
+                *exact_names,
+            ],
+            cwd=cov_env.repo_root,
+            env=env,
+        )
+        if run_res.returncode != 0:
+            details = (run_res.stdout + "\n" + run_res.stderr).strip()
+            raise RuntimeError(f"property tests failed for `{item.pkg}`:\n{details}")
+
     return executables
 
 
@@ -1592,14 +2086,14 @@ def build_and_run_proptests_with_coverage(
     cov_env: CoverageEnv,
     packages: Sequence[str],
 ) -> list[str]:
-    """Compile selected packages with LLVM coverage and run their `proptest_` tests."""
+    """Compile selected packages with LLVM coverage and run exact audited property tests."""
     if not packages:
         return []
 
     lib_only_pkgs: list[str] = []
     custom_pkgs: list[tuple[str, list[str]]] = []
     for pkg in packages:
-        target_args = _select_cargo_target_args(pkg, cov_env.ws, cov_env.analyses)
+        target_args = select_cargo_target_args(cov_env.repo_root, pkg, cov_env.ws, cov_env.analyses)
         if not target_args:
             continue
         if target_args == ["--lib"]:
@@ -1665,41 +2159,26 @@ def export_llvm_coverage(
     return per_file
 
 
-def _scan_repository_files(repo_root: pathlib.Path) -> tuple[MutantsConfigAudit, dict[str, FileAnalysis]]:
-    """Parse `.cargo/mutants.toml` and analyze every Rust file under `crates/`."""
+def audit_all_policies(
+    repo_root: pathlib.Path,
+) -> tuple[MutantsConfigAudit, dict[str, FileAnalysis], list[str]]:
+    """Run all property and mutation testing static policy audits across the workspace."""
     mutants_audit = parse_mutants_toml(
         repo_root / ".cargo" / "mutants.toml",
         display_path=".cargo/mutants.toml",
     )
     analyses: dict[str, FileAnalysis] = {}
+    violations: list[str] = list(mutants_audit.violations)
     crates_dir = repo_root / "crates"
     if crates_dir.is_dir():
         for rs_path in sorted(crates_dir.rglob("*.rs")):
             rel = rs_path.relative_to(repo_root).as_posix()
-            analyses[rel] = analyze_rust_file(rel, rs_path.read_text(encoding="utf-8"))
-    return mutants_audit, analyses
-
-
-def audit_all_policies(
-    repo_root: pathlib.Path,
-) -> tuple[MutantsConfigAudit, dict[str, FileAnalysis], list[str]]:
-    """Run all property and mutation testing static policy audits across the workspace."""
-    mutants_audit, analyses = _scan_repository_files(repo_root)
-    violations: list[str] = list(mutants_audit.violations)
-    for analysis in analyses.values():
-        violations.extend(analysis.mutant_violations)
-        violations.extend(analysis.property_violations)
-        violations.extend(analysis.noprop_violations)
+            analysis = analyze_rust_file(rel, rs_path.read_text(encoding="utf-8"))
+            analyses[rel] = analysis
+            violations.extend(analysis.mutant_violations)
+            violations.extend(analysis.property_violations)
+            violations.extend(analysis.noprop_violations)
     return mutants_audit, analyses, violations
-
-
-def audit_mutant_policies(repo_root: pathlib.Path) -> list[str]:
-    """Run only the mutation escape-hatch audit (`.cargo/mutants.toml` and `//nomutant`)."""
-    mutants_audit, analyses = _scan_repository_files(repo_root)
-    violations: list[str] = list(mutants_audit.violations)
-    for analysis in analyses.values():
-        violations.extend(analysis.mutant_violations)
-    return violations
 
 
 def collect_diff_lines(repo_root: pathlib.Path, base_ref: str) -> dict[str, set[int]]:
@@ -1711,7 +2190,7 @@ def collect_diff_lines(repo_root: pathlib.Path, base_ref: str) -> dict[str, set[
         )
 
     untracked = _run_cmd(
-        ["git", "ls-files", "--others", "--exclude-standard", "--", "*.rs"],
+        ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", "*.rs"],
         cwd=repo_root,
     )
     if untracked.returncode != 0:
@@ -1733,6 +2212,8 @@ def collect_diff_lines(repo_root: pathlib.Path, base_ref: str) -> dict[str, set[
     diff = _run_cmd(
         [
             "git",
+            "-c",
+            "core.quotepath=false",
             "-c",
             "diff.mnemonicPrefix=false",
             "-c",
@@ -1813,8 +2294,8 @@ def _run_coverage_passes(
     )
     pkgs_with_proptests = {
         pkg
-        for rel, analysis in cov_env.analyses.items()
-        if analysis.has_proptest and (pkg := owner_package_for_file(rel, cov_env.ws.pkg_roots)) is not None
+        for pkg, targets in cov_env.ws.pkg_targets.items()
+        if any(target_property_names(cov_env.repo_root, rel_src, cov_env.analyses) for _, _, rel_src in targets)
     }
 
     print(
@@ -1961,11 +2442,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Run only static property/mutation policy checks without coverage execution",
     )
-    parser.add_argument(
-        "--audit-mutants",
-        action="store_true",
-        help="Run only mutation escape-hatch checks (.cargo/mutants.toml and //nomutant)",
-    )
     args = parser.parse_args(argv)
 
     root_res = _run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=pathlib.Path.cwd())
@@ -1975,16 +2451,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root = pathlib.Path(root_res.stdout.strip()).resolve()
 
     try:
-        if args.audit_mutants:
-            violations = audit_mutant_policies(repo_root)
-            if violations:
-                print("error: mutation escape-hatch policy violations found:", file=sys.stderr)
-                for v in violations:
-                    print(f"  {v}", file=sys.stderr)
-                return 1
-            print("Mutation escape-hatch audit passed.")
-            return 0
-
         if args.audit_only:
             _, _, violations = audit_all_policies(repo_root)
             if violations:

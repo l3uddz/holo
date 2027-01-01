@@ -488,10 +488,10 @@ validate_requested_packages
 
 audit_mutants_policy() {
     if ! command -v python3 >/dev/null 2>&1; then
-        printf 'error: python3 is required to audit mutation exclusions\n' >&2
+        printf 'error: python3 is required to audit testing policy and mutation exclusions\n' >&2
         exit 1
     fi
-    python3 "$script_dir/proptest-diff.py" --audit-mutants
+    python3 "$script_dir/proptest-diff.py" --audit-only
 }
 
 audit_mutants_policy
