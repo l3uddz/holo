@@ -4,6 +4,7 @@
 //! tokens and origins.
 
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,13 +141,36 @@ pub fn describe(err: &ureq::Error) -> String {
         ureq::Error::HostNotFound => "the host was not found".to_owned(),
         ureq::Error::ConnectionFailed => "the connection failed".to_owned(),
         ureq::Error::BodyExceedsLimit(limit) => format!("it is larger than {limit} bytes"),
-        ureq::Error::Io(err) => format!("{}", err.kind()),
+        ureq::Error::Io(err) => describe_io(err),
         ureq::Error::Tls(reason) => format!("TLS failed: {reason}"),
         ureq::Error::Rustls(err) => format!("TLS failed: {err}"),
         ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => {
             "the proxy failed".to_owned()
         }
         _ => "the request failed".to_owned(),
+    }
+}
+
+/// Maps `getaddrinfo` lookup failures (which `std` reports with an
+/// uncategorized `ErrorKind`) to fixed, URL-safe reasons, falling back to
+/// `ErrorKind` for every other I/O error.
+fn describe_io(err: &io::Error) -> String {
+    if let Some(detail) = err
+        .to_string()
+        .strip_prefix("failed to lookup address information: ")
+    {
+        return describe_dns_detail(detail).to_owned();
+    }
+    format!("{}", err.kind())
+}
+
+fn describe_dns_detail(detail: &str) -> &'static str {
+    match detail {
+        "Temporary failure in name resolution" | "Try again" => "temporary DNS lookup failure",
+        "Name or service not known"
+        | "No address associated with hostname"
+        | "Name does not resolve" => "the host was not found",
+        _ => "DNS lookup failed",
     }
 }
 
@@ -224,6 +248,42 @@ mod tests {
             let address = format!("http://{prefix}.{label}.example.com:{port}");
             assert!(test_origin("TEST_ORIGIN", &address).is_err());
             assert!(check_transport(&uri(&address), true, "API").is_err());
+        }
+
+        #[test]
+        fn proptest_describe_io_maps_dns_errors_without_leaking_payloads(
+            secret in "[a-z0-9]{4,16}",
+            kind_idx in 0usize..4,
+            dns_idx in 0usize..6,
+        ) {
+            let token = format!("tok_{secret}");
+            let url = format!("https://{secret}.example.com/?token={token}");
+            let kinds = [
+                io::ErrorKind::BrokenPipe,
+                io::ErrorKind::ConnectionRefused,
+                io::ErrorKind::ConnectionReset,
+                io::ErrorKind::TimedOut,
+            ];
+            let kind = kinds[kind_idx];
+            let io_text = describe(&ureq::Error::Io(io::Error::new(kind, url.clone())));
+            assert_eq!(io_text, format!("{kind}"));
+            assert!(!io_text.contains(&token));
+            assert!(!io_text.contains("example.com"));
+
+            let dns_cases: [(&str, &str); 6] = [
+                ("Temporary failure in name resolution", "temporary DNS lookup failure"),
+                ("Try again", "temporary DNS lookup failure"),
+                ("Name or service not known", "the host was not found"),
+                ("No address associated with hostname", "the host was not found"),
+                ("Name does not resolve", "the host was not found"),
+                (&url, "DNS lookup failed"),
+            ];
+            let (detail, expected) = dns_cases[dns_idx];
+            let msg = format!("failed to lookup address information: {detail}");
+            let dns_text = describe(&ureq::Error::Io(io::Error::other(msg)));
+            assert_eq!(dns_text, expected);
+            assert!(!dns_text.contains(&token));
+            assert!(!dns_text.contains("example.com"));
         }
     }
 
@@ -305,11 +365,47 @@ mod tests {
                 "it is larger than 4096 bytes",
             ),
             (
-                ureq::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
+                ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
                     "https://secret.example.com/?token=leak",
                 )),
                 "broken pipe",
+            ),
+            (
+                ureq::Error::Io(io::Error::other(
+                    "failed to lookup address information: Temporary failure in name resolution",
+                )),
+                "temporary DNS lookup failure",
+            ),
+            (
+                ureq::Error::Io(io::Error::other(
+                    "failed to lookup address information: Try again",
+                )),
+                "temporary DNS lookup failure",
+            ),
+            (
+                ureq::Error::Io(io::Error::other(
+                    "failed to lookup address information: Name or service not known",
+                )),
+                "the host was not found",
+            ),
+            (
+                ureq::Error::Io(io::Error::other(
+                    "failed to lookup address information: No address associated with hostname",
+                )),
+                "the host was not found",
+            ),
+            (
+                ureq::Error::Io(io::Error::other(
+                    "failed to lookup address information: Name does not resolve",
+                )),
+                "the host was not found",
+            ),
+            (
+                ureq::Error::Io(io::Error::other(
+                    "failed to lookup address information: Non-recoverable error",
+                )),
+                "DNS lookup failed",
             ),
             (
                 ureq::Error::Tls("handshake rejected"),
@@ -330,6 +426,22 @@ mod tests {
         ));
         let text = describe(&rustls_err);
         assert!(text.starts_with("TLS failed: "), "{text}");
+    }
+
+    #[test]
+    fn describes_real_dns_lookup_failure_without_uncategorized_error() {
+        // Regression: std::net::ToSocketAddrs wraps getaddrinfo errors in
+        // io::ErrorKind::Uncategorized, which previously printed as
+        // "uncategorized error" on DNS timeouts and lookup failures.
+        let err = std::net::ToSocketAddrs::to_socket_addrs("a..b:443").unwrap_err();
+        let text = describe(&ureq::Error::Io(err));
+        assert!(
+            matches!(
+                text.as_str(),
+                "the host was not found" | "DNS lookup failed"
+            ),
+            "unexpected DNS description: {text}"
+        );
     }
 
     #[test]
