@@ -33,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -41,6 +42,10 @@ jobs:
         env:
           PROPTEST_RNG_SEED: ${{ github.run_id }}
         run: mise run test
+      - name: Check property-test diff coverage
+        env:
+          PROPTEST_DIFF_BASE: origin/${{ github.base_ref || 'main' }}
+        run: mise run proptest:diff
 
   deny:
     name: deny

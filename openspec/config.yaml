@@ -32,15 +32,16 @@ rules:
     - Say how secrets stay out of logs, errors, and command output, for example by passing them on stdin.
   tasks:
     - 'Plan one commit for each task, with a subject in the Conventional Commits format of AGENTS.md: `<type>(<scope>)[!]: <summary>`, for example `fix(docker): keep the network on down`. Mark a breaking change with `!` and explain it in a `BREAKING CHANGE:` footer.'
-    - Add or update unit tests and the end-to-end tests in crates/holo/tests/cli.rs for every behaviour change.
+    - 'Require unit tests, `proptest_*` property tests covering every added or modified executable production line (or an explicit `//noprop: <reason>` strictly for untestable wiring/OS paths), and end-to-end tests in crates/holo/tests/cli.rs for every behaviour change.'
     - Include the updates of the pages in docs/ for user-facing changes, and of AGENTS.md for new crates, modules, or rules.
-    - End with `mise run ci`.
+    - 'End with the verification order: `mise run check`, `mise run test`, `mise run proptest:diff`, `mise run proptest`, `mise run mutants` (zero surviving or uncovered mutants), and `mise run ci`.'
 
 # Per-operation guidance.
 operations:
   apply:
     guidance:
       - Check new behaviour with the tests and their fake `docker`. A real `docker compose config` check in a temporary stack is fine. Run no `docker` command that changes containers, images, or networks unless the maintainer asks for it.
+      - Every production Rust change must satisfy both `mise run proptest:diff` (property-test diff coverage) and `mise run mutants` (zero surviving or uncovered mutants).
       - When the behaviour of the code differs from a spec, update the spec in the same branch.
   archive:
     guidance:

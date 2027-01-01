@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Local pre-push gate: runs the fast property-test diff coverage and policy
+# audit before commits leave this machine. Configured by `mise run setup`.
+
+set -euo pipefail
+
+remote_name="${1:-origin}"
+
+# Git sends `<local_ref> <local_oid> <remote_ref> <remote_oid>` on stdin.
+# Skip when every pushed ref is a branch/tag deletion (all-zero local OID).
+saw_ref=0
+has_non_delete=0
+if [ ! -t 0 ]; then
+    while read -r _local_ref local_oid _remote_ref _remote_oid; do
+        [ -n "${local_oid:-}" ] || continue
+        saw_ref=1
+        case "$local_oid" in
+            *[1-9a-fA-F]*) has_non_delete=1 ;;
+        esac
+    done
+fi
+if [ "$saw_ref" -eq 1 ] && [ "$has_non_delete" -eq 0 ]; then
+    exit 0
+fi
+
+repo_root=$(git rev-parse --show-toplevel)
+
+# Prefer explicit PROPTEST_DIFF_BASE, then `<remote>/main` if present, else `origin/main`.
+base_ref="${PROPTEST_DIFF_BASE:-}"
+if [ -z "$base_ref" ]; then
+    if git rev-parse --verify --quiet "${remote_name}/main" >/dev/null 2>&1; then
+        base_ref="${remote_name}/main"
+    else
+        base_ref="origin/main"
+    fi
+fi
+
+exec python3 "$repo_root/scripts/proptest-diff.py" --base "$base_ref"

@@ -53,8 +53,16 @@ reviews:
         must not use unsafe. Libraries return anyhow::Result and only the
         binary prints errors. Flag a log line, error or Debug output that can
         show a token, a holo env value, an unmasked email, a header or a
-        signed download URL. Do not ask for doc comments and do not report
-        what rustfmt or clippy already checks.
+        signed download URL. Flag unjustified `//noprop: <reason>` or
+        `//nomutant: <reason>` annotations on testable logic, and verify that
+        changed production behavior is covered by `proptest_*` tests and kills
+        mutants. Do not ask for doc comments and do not report what rustfmt or
+        clippy already checks.
+    - path: ".cargo/mutants.toml"
+      instructions: >-
+        Every `exclude_globs` and `exclude_re` entry must have a concrete
+        `# <reason>` comment directly above or inline, and must only exclude
+        debug-only test seams or genuinely equivalent/untestable mutants.
     - path: "crates/holo/tests/**"
       instructions: >-
         Check that each test asserts behavior and fails without the change.

@@ -11,9 +11,10 @@
 ## Verification
 
 <!--
-Commands and checks that actually ran, and their results (e.g. `mise run ci`,
-`openspec validate --all --strict`). Keep local checks, checks against a real
-Docker, and acceptance that is still open apart.
+Commands and checks that actually ran, and their results (e.g. `mise run check`,
+`mise run test`, `mise run proptest:diff`, `mise run proptest`, `mise run mutants`,
+`mise run ci`, `openspec validate --all --strict`). Keep local checks, checks
+against a real Docker, and acceptance that is still open apart.
 -->
 
 ## Notes

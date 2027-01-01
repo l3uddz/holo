@@ -67,22 +67,27 @@ in plain English and lists the words holo uses.
 
 ## Development
 
+Run `mise run setup` once per clone to install the pinned Rust toolchain (including `llvm-tools`) and configure the local `.githooks/pre-push` hook.
+
 [mise.toml](mise.toml) defines the development tasks, and CI runs the same ones:
 
 ```sh
-mise run check   # fmt, clippy, docs, typos, links, actionlint
-mise run test    # unit, property and integration tests
-mise run mutants # mutation tests on changes against origin/main
-mise run deny    # advisories, licenses, bans, sources
-mise run msrv    # build on the minimum supported Rust version
-mise run build-musl  # build the static release target
-mise run ci      # all of the above (except mutants)
-mise run dist    # release archive and SHA256SUMS in dist/
+mise run setup          # configure .githooks and install the pinned toolchain
+mise run check          # fmt, clippy, proptest:audit, doc, docs, typos, links, actionlint
+mise run test           # unit, property, integration, and enforcement script tests
+mise run proptest:diff  # check that changed production code is covered by property tests
+mise run proptest       # run the full property-test suite
+mise run mutants        # mutation tests on changes against origin/main
+mise run deny           # advisories, licenses, bans, sources
+mise run msrv           # build on the minimum supported Rust version
+mise run build-musl     # build the static release target
+mise run ci             # all of the above (except setup, proptest alone, and mutants)
+mise run dist           # release archive and SHA256SUMS in dist/
 ```
 
-Run `mise run proptest` to check just the properties against your code. Proptest generates 256 cases per property by default and shrinks failures to a small example. The CI test job uses its GitHub Actions run ID as the seed. To replay a failure, replace `12345` in `PROPTEST_RNG_SEED=12345 mise run proptest` with that ID. Set `PROPTEST_CASES` to explore more inputs.
+Every added or modified executable production line must be covered by a `proptest_*` property test (`mise run proptest:diff`, enforced in the `pre-push` hook and PR CI) and kill all mutants (`mise run mutants`, enforced in [mutants.yml](.github/workflows/mutants.yml)). Proptest generates 256 cases per property by default and shrinks failures to a small example. The CI test job uses its GitHub Actions run ID as the seed. To replay a failure, replace `12345` in `PROPTEST_RNG_SEED=12345 mise run proptest` with that ID. Set `PROPTEST_CASES` to explore more inputs. Strictly for non-property-testable wiring or untestable OS/error paths, annotate the line, block, or function with `//noprop: <reason>`.
 
-`mise run mutants` runs `cargo-mutants` in two passes on code changed against `origin/main`. The first pass runs each affected crate's unit tests, including its properties. By default, the baseline and every mutant get the same 32 cases per property (seed 42). The second pass runs mapped integration tests for surviving mutants. Run `mise run mutants:pkg <crate>` to test one crate in full. The [mutants.yml](.github/workflows/mutants.yml) workflow runs `mise run mutants` on pull requests.
+`mise run mutants` runs `cargo-mutants` in two passes on code changed against `origin/main`. The first pass runs each affected crate's unit tests, including its properties. By default, the baseline and every mutant get the same 32 cases per property (seed 42). The second pass runs mapped integration tests for surviving mutants. Run `mise run mutants:pkg <crate>` to test one crate in full. The [mutants.yml](.github/workflows/mutants.yml) workflow runs `mise run mutants` on pull requests. Every exclusion in `.cargo/mutants.toml` requires an adjacent `# <reason>` comment.
 
 `mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon (background service). It creates and removes containers, images, and networks on that host. For that reason, only the [docker.yml](.github/workflows/docker.yml) workflow runs it on throwaway CI runners.
 
