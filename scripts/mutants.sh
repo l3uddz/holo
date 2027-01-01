@@ -10,6 +10,8 @@
 
 set -euo pipefail
 
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
 # Give the baseline and every mutant the same small set of cases. A failure
 # on a mutant is expected, so don't shrink it or save it as a regression.
 export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-42}"
@@ -483,6 +485,16 @@ validate_requested_packages() {
 }
 
 validate_requested_packages
+
+audit_mutants_policy() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf 'error: python3 is required to audit testing policy and mutation exclusions\n' >&2
+        exit 1
+    fi
+    python3 "$script_dir/proptest-diff.py" --audit-only
+}
+
+audit_mutants_policy
 
 diff_args=()
 prepare_diff() {

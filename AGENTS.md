@@ -238,7 +238,11 @@ Cargo workspace; run commands from the repository root.
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
   calls them, `.github/workflows/docker.yml` calls `test:docker`, and
   `.github/workflows/mutants.yml` calls `mutants`. `.cargo/mutants.toml` and
-  `scripts/mutants.sh` configure and drive two-pass `cargo-mutants` runs. `.github/workflows/release.yml` runs on a `v<version>` tag: it
+  `scripts/mutants.sh` configure and drive two-pass `cargo-mutants` runs.
+  `scripts/proptest-diff.py` (tested by `scripts/test_proptest_diff.py`)
+  enforces property-test diff coverage, property naming/skip hygiene, and
+  reasoned escape hatches; `.githooks/pre-push` runs it locally before push
+  once configured with `mise run setup`. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
   publishes the archive and `SHA256SUMS` that `mise run dist` builds. Release
   asset names carry no version, so `holo update` can always fetch `latest`.
@@ -392,15 +396,32 @@ Use documentation values such as `example.com` and `192.0.2.0/24`.
 
 ## Checks
 
-Run `mise run ci` before pushing; it runs exactly what `ci.yml` runs, and
-needs no Docker:
+Run `mise run setup` once per clone to install the pinned Rust toolchain
+(including `llvm-tools`) and configure `core.hooksPath` to `.githooks`.
+The `pre-push` hook runs `mise run proptest:diff` before commits leave the
+machine.
+
+Before pushing, run the required verification sequence in order:
+
+```sh
+mise run check          # fmt, clippy, proptest:audit, doc, docs, typos, links, actionlint
+mise run test           # unit, property, integration, and scripts/ enforcement tests
+mise run proptest:diff  # LLVM diff-scoped property-test coverage gate (Pass 1 + Pass 2)
+mise run proptest       # full workspace property-test suite
+mise run mutants        # diff-scoped mutation tests (Pass 1 unit + Pass 2 integration)
+mise run ci             # full CI pipeline (check, test, proptest:diff, deny, msrv, build-musl)
+```
 
 - `mise run check`: `cargo fmt --check` and `taplo fmt --check`, clippy
   (`-D warnings`, pedantic and cargo groups, and cognitive complexity
-  below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`,
-  `mise run docs` to build the site and check its sidebar, and
+  below 10 per function), `mise run proptest:audit` (rejects unprefixed,
+  `#[ignore]`d, zero-case, or fake `proptest_*` tests, bare or dangling
+  `//noprop`/`//nomutant` annotations, unreasoned `#[mutants::skip]`, and
+  unreasoned `.cargo/mutants.toml` entries), rustdoc (`-D warnings`), `typos`,
+  `actionlint`, `mise run docs` to build the site and check its sidebar, and
   `mise run links` to check links and headings offline with `lychee`.
-- `mise run test`: unit tests, property tests and the end-to-end tests in
+- `mise run test`: unit tests, property tests, the enforcement script unit
+  tests in `scripts/test_proptest_diff.py`, and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/images.rs`, which run the image step of
   `holo docker up` against a fake `docker` that models containers and
@@ -444,29 +465,62 @@ needs no Docker:
   verified static backup tools for real-Docker helper tests. The `holo-tui`
   tests use the `ratatui` test backend and shell scripts. They need no terminal
   or Docker.
+- `mise run proptest:diff`: hard, diff-scoped property-test coverage gate
+  (`scripts/proptest-diff.py`). It fails if any added or modified executable
+  production line since the merge base with `origin/main` (or
+  `PROPTEST_DIFF_BASE`) is not executed by at least one `proptest_*` test.
+  Pass 1 runs the owning crate's property tests under LLVM source-based
+  coverage (`-C instrument-coverage`); Pass 2 falls back to transitive
+  consuming workspace crates if uncovered lines remain. Files excluded via
+  `.cargo/mutants.toml` `exclude_globs` and test-only `#[cfg(...)]` code are
+  shared and excluded. Both the local `pre-push` hook and the required `test`
+  CI job run this gate.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
   tracks a recent stable release.
 - `mise run build-musl`: builds the static release target, which needs
   `musl-tools` for `ring`.
 
-Write properties with `proptest::proptest!` in the crate's unit tests and
-prefix their names with `proptest_` so `mise run proptest` can run them alone.
-Use bounded inputs and check a rule that callers rely on. The CI test job
-sets `PROPTEST_RNG_SEED` to the GitHub Actions run ID for replay. Keep a
-small regression test for any real bug a generated case exposes.
+### Property and mutation testing requirements (hard gates)
 
-`.github/workflows/mutants.yml` runs `mise run mutants` on every pull request.
-It uses `cargo-mutants --in-diff` (configured in `.cargo/mutants.toml` with
-the debug-less `[profile.mutants]` profile and `error_values` enabled) via
-`scripts/mutants.sh`: Pass 1 runs each affected crate's unit tests, and Pass 2
-re-tests only surviving mutants (`--iterate --baseline=skip`) against the
-mapped integration test binaries in `crates/holo/tests/` (using `cargo-nextest`
-fail-fast for `holo-backup` survivors). For mutation testing, the runner sets
-a fixed seed and a small case count and disables shrinking and persistence
-so artificial failures do not become regressions. Run `mise run mutants`
-locally before pushing changes to Rust code, or `mise run mutants:pkg <crate>`
-to audit one crate in full.
+Adding or updating property tests and killing every surviving or uncovered
+mutant in changed production code is mandatory for every Rust production
+change—not optional guidance. Both are enforced mechanically in PR CI and
+locally:
+
+- **Property-test coverage (`mise run proptest:diff` and `mise run proptest`)**:
+  Every added or modified executable production line must be exercised by at
+  least one `proptest::proptest!` test whose function name starts with
+  `proptest_` and takes bounded generated inputs checking a rule callers rely
+  on. Never mark a property test `#[ignore]`, never set `cases: 0`, and never
+  use the `proptest_` prefix on a plain non-property unit test. The CI `test`
+  job runs both `mise run test` (with `PROPTEST_RNG_SEED` set to the GitHub
+  Actions run ID for replay) and `mise run proptest:diff`. Keep a small
+  regression test for any real bug a generated case exposes.
+- **Mutation coverage (`mise run mutants`)**: `.github/workflows/mutants.yml`
+  runs `mise run mutants` on every pull request and fails on any surviving,
+  uncovered, or timed-out mutant in changed production code. It uses
+  `cargo-mutants --in-diff` (configured in `.cargo/mutants.toml` with the
+  debug-less `[profile.mutants]` profile and `error_values` enabled) via
+  `scripts/mutants.sh`: Pass 1 runs each affected crate's unit and property
+  tests, and Pass 2 re-tests only surviving mutants (`--iterate
+  --baseline=skip`) against the mapped integration test binaries in
+  `crates/holo/tests/` (using `cargo-nextest` fail-fast for `holo-backup`
+  survivors). For mutation testing, the runner sets a fixed seed and a small
+  case count and disables shrinking and persistence so artificial failures do
+  not become regressions. Run `mise run mutants` locally before pushing Rust
+  changes, or `mise run mutants:pkg <crate>` to audit one crate in full.
+- **Auditable escape hatches only**: Strictly for non-property-testable
+  wiring (for example CLI dispatch or interactive terminal handoff) or
+  untestable OS/error paths, annotate the code with `//noprop: <reason>`. An
+  inline `//noprop: <reason>` exempts only that single line; to exempt a whole
+  statement, block, or function, place `//noprop: <reason>` on its own line
+  immediately above the item (with no blank line). For equivalent or genuinely
+  untestable mutants, add an entry to `.cargo/mutants.toml` (`exclude_globs`
+  or `exclude_re`) with a mandatory `# <reason>` comment directly above or
+  inline (or pair `#[mutants::skip]` with an adjacent `//nomutant: <reason>`).
+  Bare, empty, or dangling annotations fail `mise run check`,
+  `mise run proptest:diff`, and `mise run mutants`.
 
 `.github/workflows/docker.yml` runs `mise run test:docker` against real
 daemons: the newest Docker release, once with the classic image store and

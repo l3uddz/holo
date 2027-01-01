@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Local pre-push gate: runs the fast property-test diff coverage and policy
+# audit before commits leave this machine. Configured by `mise run setup`.
+
+set -euo pipefail
+
+remote_name="${1:-origin}"
+repo_root=$(git rev-parse --show-toplevel)
+head_oid=$(git -C "$repo_root" rev-parse HEAD)
+
+# Git sends `<local_ref> <local_oid> <remote_ref> <remote_oid>` on stdin.
+# Skip when every pushed ref is a branch/tag deletion (all-zero local OID).
+# Reject pushes whose non-deleted commit OID does not match HEAD so unchecked
+# commits cannot bypass the local gate.
+saw_ref=0
+has_non_delete=0
+if [ ! -t 0 ]; then
+    while read -r local_ref local_oid _remote_ref _remote_oid; do
+        [ -n "${local_oid:-}" ] || continue
+        saw_ref=1
+        case "$local_oid" in
+            *[1-9a-fA-F]*)
+                has_non_delete=1
+                pushed_commit=$(git -C "$repo_root" rev-parse --verify --quiet "${local_oid}^{commit}" 2>/dev/null || printf '%s' "$local_oid")
+                if [ "$pushed_commit" != "$head_oid" ]; then
+                    printf 'error: pre-push gate checks HEAD (%s), not pushed %s (%s); check out that commit before pushing\n' \
+                        "$head_oid" "$local_ref" "$local_oid" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    done
+fi
+if [ "$saw_ref" -eq 1 ] && [ "$has_non_delete" -eq 0 ]; then
+    exit 0
+fi
+
+# Reject uncommitted changes to Rust sources, manifests, or `.cargo/mutants.toml`
+# so the checked tree matches the pushed HEAD commit.
+dirty_files=$(git -C "$repo_root" status --porcelain -- '*.rs' '.cargo/mutants.toml' 'Cargo.toml' 'Cargo.lock' 'crates/*/Cargo.toml')
+if [ -n "$dirty_files" ]; then
+    printf 'error: pre-push gate requires a clean worktree for Rust sources, Cargo manifests, and .cargo/mutants.toml so checked code matches HEAD:\n%s\n' \
+        "$dirty_files" >&2
+    exit 1
+fi
+
+# Prefer explicit PROPTEST_DIFF_BASE, then `<remote>/main` if present, else `origin/main`.
+base_ref="${PROPTEST_DIFF_BASE:-}"
+if [ -z "$base_ref" ]; then
+    if git -C "$repo_root" rev-parse --verify --quiet "${remote_name}/main" >/dev/null 2>&1; then
+        base_ref="${remote_name}/main"
+    else
+        base_ref="origin/main"
+    fi
+fi
+
+exec python3 "$repo_root/scripts/proptest-diff.py" --base "$base_ref"

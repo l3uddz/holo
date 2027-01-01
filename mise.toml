@@ -17,6 +17,11 @@ typos = "1.52.2"
 hide = true
 run = "rustc --version"
 
+[tasks.setup]
+description = "Configure local git hooks and install the pinned Rust toolchain"
+depends = ["rust:setup"]
+run = "git config core.hooksPath .githooks"
+
 [tasks.fmt]
 description = "Format Rust (rustfmt) and TOML (taplo) files"
 run = ["cargo fmt --all", "taplo fmt"]
@@ -32,13 +37,22 @@ depends = ["rust:setup"]
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
 [tasks.test]
-description = "Run all tests including property tests"
+description = "Run all tests including property tests and enforcement script tests"
 depends = ["rust:setup"]
-run = "cargo test --workspace --locked"
+run = ["cargo test --workspace --locked", "python3 -m unittest discover -s scripts -p 'test_*.py'"]
 
 [tasks.proptest]
 description = "Run just the property tests across all workspace crates"
 run = "cargo test --workspace --locked --tests proptest_"
+
+[tasks."proptest:audit"]
+description = "Audit property-test naming/skips and escape-hatch annotations"
+run = "python3 scripts/proptest-diff.py --audit-only"
+
+[tasks."proptest:diff"]
+description = "Check that changed production code is covered by property tests"
+depends = ["rust:setup"]
+run = "python3 scripts/proptest-diff.py"
 
 [tasks.mutants]
 description = "Run mutation tests on changes against the base branch"
@@ -108,12 +122,12 @@ cargo "+$msrv" check --workspace --all-targets --locked
 '''
 
 [tasks.check]
-description = "Static checks: format, lint, docs, spelling, links, workflows"
-depends = ["fmt:check", "lint", "doc", "docs", "typos", "links", "actionlint"]
+description = "Static checks: format, lint, policy audit, docs, spelling, links, workflows"
+depends = ["fmt:check", "lint", "proptest:audit", "doc", "docs", "typos", "links", "actionlint"]
 
 [tasks.ci]
 description = "Everything CI runs"
-depends = ["check", "test", "deny", "msrv", "build-musl"]
+depends = ["check", "test", "proptest:diff", "deny", "msrv", "build-musl"]
 
 [tasks.build-musl]
 description = "Check the static musl build of the release target"
