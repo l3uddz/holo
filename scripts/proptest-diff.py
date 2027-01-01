@@ -601,6 +601,10 @@ def _preceding_opens_braced_item(tokens: Sequence[Token], start_idx: int, brace_
     code = [t for t in tokens[start_idx:brace_idx] if t.kind != "comment"]
     if not code or (code[-1].kind == "punct" and code[-1].text == "!"):
         return True
+    # Statements starting with `return`, `break`, or `let` end at `;` (or enclosing `}`),
+    # even when their expression contains `if ... { ... } else { ... }` or `match ... { ... }`.
+    if code[0].kind == "ident" and code[0].text in ("return", "break", "let"):
+        return False
     item_keywords = {
         "fn", "struct", "enum", "trait", "union", "mod", "impl",
         "match", "if", "else", "for", "while", "loop",
@@ -869,25 +873,111 @@ def _call_has_at_least_two_args(tokens: Sequence[Token], lparen: int, rparen: in
     return saw_before and saw_comma and saw_after
 
 
+def _split_top_level_commas(code: Sequence[Token]) -> list[list[Token]]:
+    """Split a token slice on depth-0 commas (for tuple patterns, types, and initializers)."""
+    parts: list[list[Token]] = []
+    cur: list[Token] = []
+    depth = 0
+    for tok in code:
+        if tok.kind == "punct":
+            if tok.text in ("(", "[", "{"):
+                depth += 1
+            elif tok.text in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif tok.text == "," and depth == 0:
+                parts.append(cur)
+                cur = []
+                continue
+        cur.append(tok)
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def _unwrap_paren_group(code: Sequence[Token]) -> list[Token] | None:
+    """If `code` is a single matching `(...)` group, return its inner tokens."""
+    if len(code) < 2 or code[0].text != "(" or code[-1].text != ")":
+        return None
+    if _find_matching_delim(code, 0) != len(code) - 1:
+        return None
+    return list(code[1:-1])
+
+
+def _bind_runner_pattern(
+    pat: Sequence[Token],
+    ty: Sequence[Token],
+    init: Sequence[Token],
+    runner_vars: set[str],
+) -> None:
+    """Pair a `let` pattern (simple or tuple) with its type/initializer to record `TestRunner` vars."""
+    if not pat:
+        return
+    pat_inner = _unwrap_paren_group(pat)
+    if pat_inner is not None:
+        pat_parts = _split_top_level_commas(pat_inner)
+        ty_inner = _unwrap_paren_group(ty)
+        ty_parts = _split_top_level_commas(ty_inner) if ty_inner is not None else []
+        init_inner = _unwrap_paren_group(init)
+        init_parts = _split_top_level_commas(init_inner) if init_inner is not None else []
+        for idx, sub_pat in enumerate(pat_parts):
+            sub_ty = ty_parts[idx] if idx < len(ty_parts) else ()
+            sub_init = init_parts[idx] if idx < len(init_parts) else ()
+            _bind_runner_pattern(sub_pat, sub_ty, sub_init, runner_vars)
+        return
+
+    # Simple binding: `[ref] [mut] <ident>`.
+    p = 0
+    while p < len(pat) and pat[p].kind == "ident" and pat[p].text in ("ref", "mut"):
+        p += 1
+    if p < len(pat) and pat[p].kind == "ident":
+        has_runner = any(
+            t.kind == "ident" and t.text == "TestRunner" for t in (*ty, *init)
+        )
+        if has_runner:
+            runner_vars.add(pat[p].text)
+
+
+def _split_let_binding(stmt_code: Sequence[Token]) -> tuple[list[Token], list[Token], list[Token]]:
+    """Split tokens after `let` into `(pattern, type_tokens, init_tokens)`."""
+    depth = 0
+    colon_idx: int | None = None
+    eq_idx: int | None = None
+    for idx, tok in enumerate(stmt_code):
+        if tok.kind == "punct":
+            if tok.text in ("(", "[", "{"):
+                depth += 1
+            elif tok.text in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if tok.text == ":" and colon_idx is None and eq_idx is None:
+                    colon_idx = idx
+                elif tok.text == "=" and eq_idx is None:
+                    eq_idx = idx
+                    break
+    if eq_idx is None:
+        pat_end = colon_idx if colon_idx is not None else len(stmt_code)
+        ty = list(stmt_code[colon_idx + 1 :]) if colon_idx is not None else []
+        return list(stmt_code[:pat_end]), ty, []
+    pat_end = colon_idx if colon_idx is not None else eq_idx
+    ty = list(stmt_code[colon_idx + 1 : eq_idx]) if colon_idx is not None else []
+    init = list(stmt_code[eq_idx + 1 :])
+    if init and init[-1].text == ";":
+        init.pop()
+    return list(stmt_code[:pat_end]), ty, init
+
+
 def _collect_test_runner_vars(tokens: Sequence[Token], body_open: int, body_close: int) -> set[str]:
-    """Collect local variable names initialized from or typed with `TestRunner`."""
+    """Collect local variable names bound to or typed with `TestRunner` (simple and tuple `let`)."""
     runner_vars: set[str] = set()
     i = body_open + 1
     while i < body_close:
         if tokens[i].kind == "ident" and tokens[i].text == "let":
-            j = _next_code_idx(tokens, i + 1)
-            if j is not None and j < body_close and tokens[j].kind == "ident" and tokens[j].text == "mut":
-                j = _next_code_idx(tokens, j + 1)
-            if j is not None and j < body_close and tokens[j].kind == "ident":
-                var_name = tokens[j].text
-                stmt_end = _item_or_stmt_end_idx(tokens, i)
-                if any(
-                    t.kind == "ident" and t.text == "TestRunner"
-                    for t in tokens[j + 1 : min(stmt_end + 1, body_close)]
-                ):
-                    runner_vars.add(var_name)
-                i = stmt_end + 1
-                continue
+            stmt_end = min(_item_or_stmt_end_idx(tokens, i), body_close - 1)
+            stmt_code = [t for t in tokens[i + 1 : stmt_end + 1] if t.kind != "comment"]
+            pat, ty, init = _split_let_binding(stmt_code)
+            _bind_runner_pattern(pat, ty, init, runner_vars)
+            i = stmt_end + 1
+            continue
         i += 1
     return runner_vars
 
@@ -1386,15 +1476,16 @@ def _collect_fn_spans(
 
 
 def _resolve_external_mod_file(
-    scope_base_dir: pathlib.Path,
+    default_dir: pathlib.Path,
+    explicit_dir: pathlib.Path,
     mod_name: str,
     path_override: str | None,
 ) -> pathlib.Path | None:
-    """Resolve `mod <mod_name>;` inside `scope_base_dir` to an existing `.rs` file."""
+    """Resolve `mod <mod_name>;` using `explicit_dir` for `#[path]` and `default_dir` otherwise."""
     candidates = (
-        [(scope_base_dir / path_override).resolve()]
+        [(explicit_dir / path_override).resolve()]
         if path_override is not None
-        else [scope_base_dir / f"{mod_name}.rs", scope_base_dir / mod_name / "mod.rs"]
+        else [default_dir / f"{mod_name}.rs", default_dir / mod_name / "mod.rs"]
     )
     for candidate in candidates:
         if candidate.is_file():
@@ -1408,19 +1499,45 @@ class _ModuleWalkState:
 
     repo_root: pathlib.Path
     all_files: set[str]
+    prod_files: set[str]
     test_only_files: set[str]
     visited: set[tuple[str, bool]]
+
+
+def _file_has_test_only_inner_cfg(tokens: Sequence[Token]) -> bool:
+    """Return True if a top-level `#![cfg(...)]` inner attribute marks the file test-only."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.kind == "comment":
+            i += 1
+            continue
+        if tok.kind == "punct" and tok.text == "#":
+            parsed = _parse_attribute(tokens, i)
+            if parsed is not None:
+                is_inner, open_b, close_b = parsed
+                if is_inner:
+                    cfg_slice = _attr_cfg_inner_slice(tokens, open_b, close_b)
+                    if (
+                        cfg_slice is not None
+                        and _eval_cfg_tokens(tokens, cfg_slice[0], cfg_slice[1], TEST_ONLY_CFG_ENV) is False
+                    ):
+                        return True
+                    i = close_b + 1
+                    continue
+        break
+    return False
 
 
 def _walk_mod_scope(
     state: _ModuleWalkState,
     tokens: Sequence[Token],
     span: tuple[int, int],
-    scope: tuple[pathlib.Path, bool],
+    scope: tuple[pathlib.Path, pathlib.Path, bool],
 ) -> None:
-    """Walk one Rust module token range, carrying inline and external test-only scopes."""
+    """Walk one Rust module token range, keeping separate default and explicit `#[path]` bases."""
     start_idx, end_idx = span
-    scope_base_dir, scope_test_only = scope
+    default_dir, explicit_dir, scope_test_only = scope
     pending_test_only = False
     pending_path: str | None = None
     i = start_idx
@@ -1467,7 +1584,9 @@ def _walk_mod_scope(
                 child_test_only = scope_test_only or pending_test_only
                 after_tok = tokens[after_idx]
                 if after_tok.text == ";":
-                    target = _resolve_external_mod_file(scope_base_dir, mod_name, pending_path)
+                    target = _resolve_external_mod_file(
+                        default_dir, explicit_dir, mod_name, pending_path
+                    )
                     if target is not None:
                         _walk_module_file(state, target, is_crate_root=False, in_test_only=child_test_only)
                     pending_test_only = False
@@ -1477,15 +1596,15 @@ def _walk_mod_scope(
                 if after_tok.text == "{":
                     close_brace = _find_matching_delim(tokens, after_idx)
                     child_dir = (
-                        (scope_base_dir / pending_path).resolve()
+                        (explicit_dir / pending_path).resolve()
                         if pending_path is not None
-                        else scope_base_dir / mod_name
+                        else default_dir / mod_name
                     )
                     _walk_mod_scope(
                         state,
                         tokens,
                         (after_idx + 1, close_brace),
-                        (child_dir, child_test_only),
+                        (child_dir, child_dir, child_test_only),
                     )
                     pending_test_only = False
                     pending_path = None
@@ -1517,21 +1636,25 @@ def _walk_module_file(
         rel = resolved.relative_to(state.repo_root.resolve()).as_posix()
     except ValueError:
         return
-    visit_key = (rel, in_test_only)
+    tokens = tokenize_rust(resolved.read_text(encoding="utf-8"))
+    effective_test_only = in_test_only or _file_has_test_only_inner_cfg(tokens)
+    visit_key = (rel, effective_test_only)
     if visit_key in state.visited:
         return
     state.visited.add(visit_key)
     state.all_files.add(rel)
-    if in_test_only:
+    if effective_test_only:
         state.test_only_files.add(rel)
+    else:
+        state.prod_files.add(rel)
 
-    tokens = tokenize_rust(resolved.read_text(encoding="utf-8"))
-    base_dir = (
+    explicit_dir = resolved.parent
+    default_dir = (
         resolved.parent
         if is_crate_root or resolved.name in ("lib.rs", "main.rs", "mod.rs")
         else resolved.parent / resolved.stem
     )
-    _walk_mod_scope(state, tokens, (0, len(tokens)), (base_dir, in_test_only))
+    _walk_mod_scope(state, tokens, (0, len(tokens)), (default_dir, explicit_dir, effective_test_only))
 
 
 def collect_target_module_files(repo_root: pathlib.Path, rel_root_src: str) -> set[str]:
@@ -1542,6 +1665,7 @@ def collect_target_module_files(repo_root: pathlib.Path, rel_root_src: str) -> s
     state = _ModuleWalkState(
         repo_root=repo_root,
         all_files=set(),
+        prod_files=set(),
         test_only_files=set(),
         visited=set(),
     )
@@ -1550,7 +1674,7 @@ def collect_target_module_files(repo_root: pathlib.Path, rel_root_src: str) -> s
 
 
 def find_test_only_module_files(repo_root: pathlib.Path) -> set[str]:
-    """Resolve all external module files declared under test-only scopes (inline or external)."""
+    """Resolve external module files reachable exclusively through test-only scopes."""
     crates_dir = repo_root / "crates"
     if not crates_dir.is_dir():
         return set()
@@ -1558,6 +1682,7 @@ def find_test_only_module_files(repo_root: pathlib.Path) -> set[str]:
     state = _ModuleWalkState(
         repo_root=repo_root,
         all_files=set(),
+        prod_files=set(),
         test_only_files=set(),
         visited=set(),
     )
@@ -1570,7 +1695,7 @@ def find_test_only_module_files(repo_root: pathlib.Path) -> set[str]:
         rel = rs_path.resolve().relative_to(repo_root.resolve()).as_posix()
         if rel not in state.all_files:
             _walk_module_file(state, rs_path, is_crate_root=False, in_test_only=False)
-    return state.test_only_files
+    return state.test_only_files - state.prod_files
 
 
 def _extract_toml_array_line(text: str) -> tuple[list[str], bool, str | None]:

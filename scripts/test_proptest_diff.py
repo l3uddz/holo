@@ -181,6 +181,34 @@ pub fn only_for_tests() -> u32 {
                 },
             )
 
+    def test_explicit_path_resolves_relative_to_declaring_file_and_keeps_shared_prod_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "crates" / "demo" / "src"
+            (src / "tests").mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                (
+                    'mod parent;\n'
+                    'mod shared;\n'
+                    '#[cfg(test)]\n'
+                    'mod tests {\n'
+                    '    #[path = "../shared.rs"]\n'
+                    '    mod same;\n'
+                    '}\n'
+                ),
+                encoding="utf-8",
+            )
+            (src / "parent.rs").write_text(
+                '#[cfg(test)]\n#[path = "helper.rs"]\nmod tests;\n',
+                encoding="utf-8",
+            )
+            (src / "helper.rs").write_text("pub fn test_only_helper() {}\n", encoding="utf-8")
+            (src / "shared.rs").write_text("pub fn prod_fn() -> u32 { 1 }\n", encoding="utf-8")
+
+            found = gate.find_test_only_module_files(root)
+            self.assertIn("crates/demo/src/helper.rs", found)
+            self.assertNotIn("crates/demo/src/shared.rs", found)
+
 
 class TestEscapeHatchAnnotations(unittest.TestCase):
     """Verify auditable `//noprop`, `//nomutant`, and `.cargo/mutants.toml` rules."""
@@ -228,6 +256,28 @@ pub fn wiring() -> u32 {
         self.assertNotIn(3, analysis.noprop_exempt_lines)
         self.assertIn(5, analysis.noprop_exempt_lines)
         self.assertNotIn(6, analysis.noprop_exempt_lines)
+
+    def test_noprop_return_if_else_exempts_both_branches(self) -> None:
+        source = '''pub fn pick(flag: bool) -> u32 {
+    //noprop: kernel signal dispatch branches
+    return if flag {
+        1
+    } else {
+        2
+    };
+}
+'''
+        analysis = gate.analyze_rust_file("crates/demo/src/lib.rs", source)
+        self.assertEqual(analysis.noprop_violations, ())
+        for ln in range(2, 8):
+            self.assertIn(ln, analysis.noprop_exempt_lines)
+        # Neither branch should remain a candidate after filtering.
+        remaining = {
+            ln
+            for ln in range(3, 8)
+            if ln in analysis.code_lines and ln not in analysis.noprop_exempt_lines
+        }
+        self.assertEqual(remaining, set())
 
     def test_rejects_bare_empty_dangling_and_block_noprop(self) -> None:
         cases = [
@@ -357,6 +407,12 @@ mod tests {
     fn proptest_runner_chained() {
         TestRunner::default().run(&(0u32..10), |_| Ok(())).unwrap();
     }
+
+    #[test]
+    fn proptest_runner_tuple_binding() {
+        let (mut runner, strategy) = (TestRunner::default(), 0u32..10);
+        runner.run(&strategy, |_| Ok(())).unwrap();
+    }
 }
 '''
         analysis = gate.analyze_rust_file("crates/demo/src/lib.rs", source)
@@ -368,6 +424,7 @@ mod tests {
                 "proptest_valid_two",
                 "proptest_runner_direct",
                 "proptest_runner_chained",
+                "proptest_runner_tuple_binding",
             }),
         )
 
@@ -446,6 +503,15 @@ mod tests {
     fn proptest_runner_unused() {
         let _runner = proptest::test_runner::TestRunner::default();
         other_thing.run(1, 2);
+    }
+}
+''',
+            "tuple_runner_wrong_var_called": '''#[cfg(test)]
+mod tests {
+    #[test]
+    fn proptest_tuple_wrong_receiver() {
+        let (_runner, strategy) = (TestRunner::default(), 0u32..10);
+        strategy.run(1, 2);
     }
 }
 ''',
