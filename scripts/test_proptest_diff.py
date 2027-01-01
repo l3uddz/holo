@@ -268,6 +268,11 @@ pub fn ok2() {}
             "cfg_attr_skip_without_reason": "#[cfg_attr(test, mutants::skip)]\npub fn a() {}\n",
             "dangling_eof": "pub fn a() {}\n//nomutant: untestable OS branch\n",
             "dangling_on_plain_fn": "//nomutant: untestable OS branch\npub fn a() {}\n",
+            "dangling_inline_before_skip": (
+                "fn a() {} //nomutant: untestable OS branch\n"
+                "#[mutants::skip] //nomutant: untestable kernel branch\n"
+                "fn b() {}\n"
+            ),
         }
         for name, source in invalid_cases.items():
             with self.subTest(case=name):

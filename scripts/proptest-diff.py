@@ -993,12 +993,15 @@ def _line_has_nomutant_reason(tokens: Sequence[Token], attr_idx: int, lines: Seq
 def _nomutant_attaches_to_skip(
     comment_line: int,
     lines: Sequence[str],
-    mutants_skip_lines: set[int],
-    attr_lines: set[int],
+    line_sets: tuple[set[int], set[int], set[int]],
 ) -> bool:
     """Return True if a valid `//nomutant:` comment attaches to a `#[mutants::skip]` attribute."""
+    code_lines, mutants_skip_lines, attr_lines = line_sets
     if comment_line in mutants_skip_lines:
         return True
+    if comment_line in code_lines:
+        # An inline `//nomutant:` on ordinary code cannot attach to a following attribute.
+        return False
     cur = comment_line + 1
     total = len(lines)
     while cur <= total:
@@ -1046,7 +1049,7 @@ def _audit_comment_annotations(
     line_sets: tuple[set[int], set[int], set[int]],
 ) -> tuple[set[int], list[str], list[str]]:
     """Validate `//noprop` and `//nomutant` comments and resolve exempted lines."""
-    code_lines, mutants_skip_lines, attr_lines = line_sets
+    code_lines = line_sets[0]
     exempt_lines: set[int] = set()
     noprop_violations: list[str] = []
     mutant_violations: list[str] = []
@@ -1085,7 +1088,7 @@ def _audit_comment_annotations(
                     f"{rel_path}:{tok.line}: bare or empty `//nomutant` annotation; "
                     "use `//nomutant: <reason>` with a concrete explanation"
                 )
-            elif not _nomutant_attaches_to_skip(tok.line, lines, mutants_skip_lines, attr_lines):
+            elif not _nomutant_attaches_to_skip(tok.line, lines, line_sets):
                 mutant_violations.append(
                     f"{rel_path}:{tok.line}: dangling `//nomutant` annotation "
                     "(must be inline or immediately above a `#[mutants::skip]` attribute)"
